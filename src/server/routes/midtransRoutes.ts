@@ -2301,7 +2301,7 @@ export function createMidtransRouter(deps: MidtransRouterDeps): Router {
   const aiMidtransAssistantState = {
     isActive: true,
     isRunning: false,
-    intervalSeconds: 45,
+    intervalSeconds: 43200, // 12 Jam (12 * 3600 detik)
     lastRunTime: "",
     nextRunTime: "",
     totalScansRun: 0,
@@ -3062,7 +3062,7 @@ Berikan Laporan Hasil Rekonsiliasi dan Validasi yang jelas, tegas, dan terstrukt
     console.error("[AI MIDTRANS ASSISTANT] Init restore waived SPP error:", e);
   }
 
-  // Jalankan AI Asisten secara OTOMATIS tanpa perintah saat startup (setelah 5 detik) dan setiap 45 detik di latar belakang
+  // Jalankan AI Asisten secara OTOMATIS tanpa perintah saat startup (setelah 5 detik) dan setiap 12 Jam sekali di latar belakang
   setTimeout(() => {
     runAutomatedMidtransReconciliation("startup").catch(err =>
       console.error("[AI MIDTRANS ASSISTANT] Startup scan error:", err)
@@ -3075,7 +3075,7 @@ Berikan Laporan Hasil Rekonsiliasi dan Validasi yang jelas, tegas, dan terstrukt
         console.error("[AI MIDTRANS ASSISTANT] Periodic auto-scan error:", err)
       );
     }
-  }, 45000);
+  }, 12 * 60 * 60 * 1000); // 12 Jam sekali (43.200.000 ms)
 
   // =========================================================================
   // API ROUTE DEFINITIONS

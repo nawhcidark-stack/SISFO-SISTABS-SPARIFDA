@@ -92,7 +92,16 @@ export const AiMidtransReconciliationAssistant: React.FC<AiMidtransReconciliatio
   const [isScanningNow, setIsScanningNow] = useState(false);
   const [isExpanded, setIsExpanded] = useState(!compact);
   const [activeReportTab, setActiveReportTab] = useState<'validation_table' | 'reconciled_items' | 'audit_logs'>('validation_table');
-  const [countdownSec, setCountdownSec] = useState<number>(45);
+  const TWELVE_HOURS_SECONDS = 12 * 3600; // 43.200 detik (12 Jam)
+  const [countdownSec, setCountdownSec] = useState<number>(TWELVE_HOURS_SECONDS);
+
+  const formatCountdown12h = (totalSeconds: number) => {
+    const safeSec = Math.max(0, Math.floor(totalSeconds));
+    const hours = Math.floor(safeSec / 3600);
+    const minutes = Math.floor((safeSec % 3600) / 60);
+    const seconds = safeSec % 60;
+    return `${String(hours).padStart(2, '0')}j ${String(minutes).padStart(2, '0')}m ${String(seconds).padStart(2, '0')}d`;
+  };
 
   const runAutonomousScan = useCallback(async (trigger: 'auto_daemon' | 'manual' = 'auto_daemon') => {
     setIsScanningNow(true);
@@ -124,9 +133,9 @@ export const AiMidtransReconciliationAssistant: React.FC<AiMidtransReconciliatio
       // silent background check
     } finally {
       setIsScanningNow(false);
-      setCountdownSec(45);
+      setCountdownSec(TWELVE_HOURS_SECONDS);
     }
-  }, [onReconciled]);
+  }, [onReconciled, TWELVE_HOURS_SECONDS]);
 
   const fetchAssistantStatus = useCallback(async (triggerAutoRunIfNeverRan = false) => {
     try {
@@ -137,6 +146,13 @@ export const AiMidtransReconciliationAssistant: React.FC<AiMidtransReconciliatio
         const prevFixed = aiState?.totalSettledFixedLifetime || 0;
         const nextFixed = data.aiAssistant.totalSettledFixedLifetime || 0;
         setAiState(data.aiAssistant);
+
+        if (data.aiAssistant.nextRunTime) {
+          const remainingMs = new Date(data.aiAssistant.nextRunTime).getTime() - Date.now();
+          if (remainingMs > 0) {
+            setCountdownSec(Math.ceil(remainingMs / 1000));
+          }
+        }
 
         if (nextFixed > prevFixed && onReconciled) {
           onReconciled();
@@ -156,28 +172,28 @@ export const AiMidtransReconciliationAssistant: React.FC<AiMidtransReconciliatio
     }
   }, [aiState?.totalSettledFixedLifetime, onReconciled, runAutonomousScan]);
 
-  // Saat komponen dimuat, langsung ambil status dan jalankan auto-check otomatis tanpa perintah
+  // Saat komponen dimuat, langsung ambil status dan pantau status server secara berkala
   useEffect(() => {
     fetchAssistantStatus(true);
     const pollInterval = setInterval(() => {
       fetchAssistantStatus(false);
-    }, 15000);
+    }, 60000);
     return () => clearInterval(pollInterval);
   }, [fetchAssistantStatus]);
 
-  // Hitung mundur menuju siklus pengecekan otomatis berikutnya
+  // Hitung mundur menuju siklus pengecekan otomatis berikutnya (setiap 12 Jam sekali)
   useEffect(() => {
     const timer = setInterval(() => {
       setCountdownSec((prev) => {
         if (prev <= 1) {
           runAutonomousScan('auto_daemon');
-          return 45;
+          return TWELVE_HOURS_SECONDS;
         }
         return prev - 1;
       });
     }, 1000);
     return () => clearInterval(timer);
-  }, [runAutonomousScan]);
+  }, [runAutonomousScan, TWELVE_HOURS_SECONDS]);
 
   const latestAudit = aiState?.recentAudits?.[0] || null;
   const moduleBreakdown = aiState?.moduleValidationBreakdown || latestAudit?.moduleBreakdown || [];
@@ -204,11 +220,11 @@ export const AiMidtransReconciliationAssistant: React.FC<AiMidtransReconciliatio
               </h3>
               <span className="px-2.5 py-0.5 rounded-full text-[10px] font-black uppercase tracking-wider bg-emerald-500/20 text-emerald-300 border border-emerald-400/30 flex items-center gap-1">
                 <Zap size={11} className="text-emerald-400" />
-                {isActivelyWorking ? 'Sedang Memeriksa, Merekonsiliasi & Memvalidasi...' : 'Otomatis Aktif (Tanpa Perintah)'}
+                {isActivelyWorking ? 'Sedang Memeriksa, Merekonsiliasi & Memvalidasi...' : 'Otomatis Aktif (Setiap 12 Jam)'}
               </span>
             </div>
             <p className="text-[11px] text-indigo-200/90 mt-0.5 leading-relaxed">
-              Mengecek otomatis transaksi Midtrans yang sudah <strong className="text-white">settle</strong> tapi masih <strong className="text-amber-300">pending</strong>, merekonsiliasi ke status <strong className="text-emerald-300">Lunas</strong>, memverifikasi BKU Kas, serta menyajikan <strong className="text-emerald-300">Laporan Hasil Rekonsiliasi &amp; Validasi</strong> secara real-time.
+              Mengecek otomatis setiap <strong className="text-emerald-300">12 Jam sekali</strong> transaksi Midtrans yang sudah <strong className="text-white">settle</strong> tapi masih <strong className="text-amber-300">pending</strong>, merekonsiliasi ke status <strong className="text-emerald-300">Lunas</strong>, memverifikasi BKU Kas, serta menyajikan <strong className="text-emerald-300">Laporan Hasil Rekonsiliasi &amp; Validasi</strong>.
             </p>
           </div>
         </div>
@@ -216,7 +232,7 @@ export const AiMidtransReconciliationAssistant: React.FC<AiMidtransReconciliatio
         <div className="flex items-center gap-2 flex-wrap shrink-0">
           <div className="px-3 py-1.5 rounded-xl bg-slate-800/90 border border-slate-700 text-[10.5px] font-bold text-slate-300 flex items-center gap-1.5">
             <Clock size={12} className="text-indigo-400" />
-            <span>Auto-Scan Berikutnya: <strong className="text-emerald-300 font-mono">{countdownSec}d</strong></span>
+            <span>Auto-Scan (12 Jam): <strong className="text-emerald-300 font-mono">{formatCountdown12h(countdownSec)}</strong></span>
           </div>
 
           <button

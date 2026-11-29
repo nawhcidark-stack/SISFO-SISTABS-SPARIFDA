@@ -10126,22 +10126,6 @@ async function startServer() {
     }
   });
 
-  // Bulk reconciliation for pending/unpaid transactions (Auto-reconcile deactivated per Admin policy)
-  app.post("/api/treasurer/reconcile-all", async (req, res) => {
-    try {
-      res.json({
-        success: true,
-        scannedCount: 0,
-        reconciledCount: 0,
-        expiredCount: 0,
-        message: "Rekonsiliasi otomatis dinonaktifkan sesuai instruksi Admin. Seluruh penyelarasan pembayaran dilakukan secara manual melalui modul Verifikasi & Rekonsiliasi Manual."
-      });
-    } catch (err: any) {
-      console.error("Bulk reconciliation error:", err);
-      res.status(500).json({ success: false, error: err.message || String(err) });
-    }
-  });
-
   // Categories synchronization endpoints for Treasurer (POS Budget)
   app.get("/api/treasurer/categories", (req, res) => {
     const defaultCats = [

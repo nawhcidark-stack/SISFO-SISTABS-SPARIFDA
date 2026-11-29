@@ -15,6 +15,7 @@ import { SchoolIdentity, TreasurerTransaction, TeacherSalary, SalaryConfig, Home
 import { Pagination } from './Pagination';
 import TreasurerMysqlSettings from './TreasurerMysqlSettings';
 import KoperasiAdminPanel from './KoperasiAdminPanel';
+import { AiMidtransReconciliationAssistant } from './AiMidtransReconciliationAssistant';
 
 interface TreasurerPanelProps {
   schoolIdentity: SchoolIdentity;
@@ -2185,6 +2186,14 @@ export default function TreasurerPanel({
               </button>
             </div>
           </div>
+
+          {/* AI Asisten Rekonsiliasi & Validasi Otomatis Midtrans */}
+          <AiMidtransReconciliationAssistant
+            onReconciled={() => {
+              fetchTransactions();
+              if (onRefresh) onRefresh();
+            }}
+          />
 
           {/* Quick Metrics Bento Row */}
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">

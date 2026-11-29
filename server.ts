@@ -1342,8 +1342,16 @@ function recordOrUpdateMidtransTransaction(data: {
 // Auto-seed historical midtrans transactions from bills, savings, and SPMB
 function autoSyncHistoricalMidtransTransactions() {
   let added = 0;
-  // 1. SPP Bills
+  // 1. SPP Bills (Jangan pernah memasukkan tagihan Bebas SPP / Waived karena Kebijakan, Mutasi, atau Prestasi ke tabel Midtrans!)
   sppBills.forEach(b => {
+    const isManualWaived =
+      b.status === "waived" ||
+      Boolean(b.achievementType) ||
+      Boolean(b.achievementDetail) ||
+      Boolean(b.orderId && b.orderId.toUpperCase().startsWith("ORD-WAIVED")) ||
+      Boolean(b.paymentMethod && b.paymentMethod.toLowerCase().includes("bebas spp"));
+    if (isManualWaived) return;
+
     if (b.orderId && (b.orderId.startsWith("SPP-") || b.orderId.startsWith("CART-") || (b.paymentMethod && b.paymentMethod.includes("Midtrans")))) {
       if (!midtransTransactions.some(m => m.orderId === b.orderId)) {
         const student = students.find(s => s.id === b.studentId);
@@ -2445,8 +2453,23 @@ function applyDataFromMysql(pulledData: any) {
         const paidTime = mt.settlementTime || mt.transactionTime || mt.updatedAt || new Date().toISOString();
         const payMethod = formatMidtransPaymentMethod(mt.paymentType || "Midtrans");
 
+        if (cleanOrd && cleanOrd.toUpperCase().startsWith("ORD-WAIVED")) return;
+
         sppBills.forEach(b => {
           if (b.isVoidedByAdmin || voidedBillIds.has(b.id)) return;
+          const isManualWaived =
+            b.status === "waived" ||
+            Boolean(b.achievementType) ||
+            Boolean(b.achievementDetail) ||
+            Boolean(b.orderId && b.orderId.toUpperCase().startsWith("ORD-WAIVED")) ||
+            Boolean(b.paymentMethod && b.paymentMethod.toLowerCase().includes("bebas spp"));
+          if (isManualWaived) {
+            if (b.status !== "waived") {
+              b.status = "waived";
+              reconciledSppFromMidtrans.push(b);
+            }
+            return;
+          }
           const matchOrd = cleanOrd && b.orderId === cleanOrd;
           const matchTx = cleanTx && b.transactionId === cleanTx;
           if ((matchOrd || matchTx) && b.status !== "paid") {
@@ -9841,9 +9864,14 @@ async function startServer() {
 
   // Get integrated treasurer ledger list of transactions
   app.get("/api/treasurer/transactions", (req, res) => {
-    // 1. Get all paid SPP bills
+    // 1. Get all paid SPP bills (Pastikan tagihan Bebas SPP karena kebijakan/mutasi/prestasi tidak masuk BKU pemasukan kas)
     const sppIntegrated = sppBills
-      .filter(b => b.status === 'paid')
+      .filter(b =>
+        b.status === 'paid' &&
+        !b.achievementType &&
+        !(b.orderId && b.orderId.toUpperCase().startsWith('ORD-WAIVED')) &&
+        !(b.paymentMethod && b.paymentMethod.toLowerCase().includes('bebas spp'))
+      )
       .map(b => {
         const student = students.find(s => s.id === b.studentId);
         return {
@@ -13870,7 +13898,13 @@ async function startServer() {
                  (targetTransactionId ? sppBills.find(b => b.transactionId === targetTransactionId) : undefined);
 
       if (bill) {
-        if (isSettled) {
+        const isManualWaived =
+          bill.status === "waived" ||
+          Boolean(bill.achievementType) ||
+          Boolean(bill.achievementDetail) ||
+          Boolean(bill.orderId && bill.orderId.toUpperCase().startsWith("ORD-WAIVED")) ||
+          Boolean(bill.paymentMethod && bill.paymentMethod.toLowerCase().includes("bebas spp"));
+        if (!isManualWaived && isSettled) {
           if (bill.status !== "paid") {
             bill.status = "paid";
             bill.paidAt = resolvedPaidAt;

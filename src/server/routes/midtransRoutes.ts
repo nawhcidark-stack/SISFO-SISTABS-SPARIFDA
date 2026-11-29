@@ -775,8 +775,116 @@ export function createMidtransRouter(deps: MidtransRouterDeps): Router {
     }
   }
 
+  // Helper: Cek apakah tagihan SPP adalah Bebas SPP manual Admin (karena Kebijakan, Mutasi, atau Prestasi)
+  function isManuallyWaivedSppBill(b: SppBill | undefined | null): boolean {
+    if (!b) return false;
+    if (b.status === "waived") return true;
+    const ordUpper = (b.orderId || "").trim().toUpperCase();
+    const pmLower = (b.paymentMethod || "").trim().toLowerCase();
+    if (ordUpper.startsWith("ORD-WAIVED")) return true;
+    if (pmLower.includes("bebas spp")) return true;
+    // Jika memiliki achievementType/achievementDetail dan bukan pembayaran registrasi resmi
+    if ((b.achievementType || b.achievementDetail) && !ordUpper.startsWith("ORD-REGISTRATION")) {
+      return true;
+    }
+    return false;
+  }
+
+  // Helper: Kembalikan otomatis tagihan Bebas SPP (Kebijakan / Mutasi / Prestasi) yang sempat berubah menjadi "paid" kembali ke "waived"
+  function restoreOverwrittenWaivedSppBills(): {
+    restoredBills: SppBill[];
+    removedMidtransCount: number;
+    removedKasCount: number;
+  } {
+    const restoredBills: SppBill[] = [];
+    const waivedOrderIds = new Set<string>();
+
+    sppBills.forEach(b => {
+      const ordUpper = (b.orderId || "").trim().toUpperCase();
+      const pmLower = (b.paymentMethod || "").trim().toLowerCase();
+      const isWaivedCandidate =
+        ordUpper.startsWith("ORD-WAIVED") ||
+        pmLower.includes("bebas spp") ||
+        ((b.achievementType || b.achievementDetail) && !ordUpper.startsWith("ORD-REGISTRATION"));
+
+      if (isWaivedCandidate) {
+        if (b.orderId) waivedOrderIds.add(b.orderId.trim());
+
+        let needsUpdate = false;
+        if (b.status !== "waived") {
+          b.status = "waived";
+          needsUpdate = true;
+        }
+
+        // Bersihkan label paymentMethod jika sempat tertimpa "Midtrans (BEBAS SPP ...)"
+        if (b.paymentMethod && b.paymentMethod.startsWith("Midtrans (") && pmLower.includes("bebas spp")) {
+          if (b.achievementType === "kebijakan") {
+            b.paymentMethod = `Bebas SPP (Kebijakan Yayasan / ${b.achievementDetail || "Khusus"})`;
+          } else if (b.achievementType === "non-prestasi") {
+            b.paymentMethod = `Bebas SPP Diluar Prestasi (${b.achievementDetail || "Keringanan Khusus"})`;
+          } else {
+            b.paymentMethod = `Bebas SPP Prestasi (${b.achievementType === "akademik" ? "Akademik" : "Non-Akademik"})`;
+          }
+          needsUpdate = true;
+        }
+
+        // Pastikan orderId diawali ORD-WAIVED jika belum ada
+        if (!b.orderId || (!b.orderId.toUpperCase().startsWith("ORD-WAIVED") && !b.orderId.toUpperCase().startsWith("ORD-REGISTRATION"))) {
+          const codeTag =
+            b.achievementType === "kebijakan"
+              ? "KEBIJAKAN"
+              : b.achievementType === "non-prestasi"
+              ? "NONPRESTASI"
+              : b.achievementType === "akademik"
+              ? "ACAD"
+              : "NONACAD";
+          b.orderId = `ORD-WAIVED-${codeTag}-${Date.now()}-${b.id.slice(-4)}`;
+          waivedOrderIds.add(b.orderId);
+          needsUpdate = true;
+        }
+
+        if (needsUpdate) {
+          restoredBills.push(b);
+        }
+      }
+    });
+
+    // Hapus dari midtransTransactions jika ada order ORD-WAIVED atau Bebas SPP yang sempat masuk
+    let removedMidtransCount = 0;
+    for (let i = midtransTransactions.length - 1; i >= 0; i--) {
+      const mt = midtransTransactions[i];
+      const ord = (mt.orderId || "").trim();
+      const pm = (mt.paymentType || "").toLowerCase();
+      if (ord.toUpperCase().startsWith("ORD-WAIVED") || waivedOrderIds.has(ord) || pm.includes("bebas spp")) {
+        midtransTransactions.splice(i, 1);
+        removedMidtransCount++;
+      }
+    }
+
+    // Hapus dari treasurerTransactions (BKU Kas) jika ada transaksi ORD-WAIVED yang sempat tercatat sebagai pemasukan kas
+    let removedKasCount = 0;
+    for (let i = treasurerTransactions.length - 1; i >= 0; i--) {
+      const kt = treasurerTransactions[i];
+      const ord = (kt.orderId || "").trim();
+      const desc = (kt.description || "").toLowerCase();
+      if (ord.toUpperCase().startsWith("ORD-WAIVED") || waivedOrderIds.has(ord) || desc.includes("ord-waived")) {
+        treasurerTransactions.splice(i, 1);
+        removedKasCount++;
+      }
+    }
+
+    if (restoredBills.length > 0 && persistEntities) {
+      persistEntities("sppBills", restoredBills).catch(err =>
+        console.error("[AI MIDTRANS ASSISTANT] Error persisting restored waived SPP bills to MySQL:", err)
+      );
+    }
+
+    return { restoredBills, removedMidtransCount, removedKasCount };
+  }
+
   function autoSyncHistoricalMidtransTransactions() {
     sppBills.forEach(b => {
+      if (isManuallyWaivedSppBill(b)) return;
       if (b.orderId && (b.paidAt || b.status === "paid")) {
         const student = students.find(s => s.id === b.studentId);
         recordOrUpdateMidtransTransaction({
@@ -974,8 +1082,8 @@ export function createMidtransRouter(deps: MidtransRouterDeps): Router {
         );
 
         if (thisMonthBill) {
-          // If the bill for the transaction month is ALREADY PAID, do NOT divert to next months!
-          if (thisMonthBill.status === "paid") {
+          // If the bill for the transaction month is ALREADY PAID or WAIVED (Bebas SPP), do NOT divert or overwrite!
+          if (thisMonthBill.status === "paid" || isManuallyWaivedSppBill(thisMonthBill)) {
             return {
               reconciled: false,
               amountReconciled: 0,
@@ -983,8 +1091,8 @@ export function createMidtransRouter(deps: MidtransRouterDeps): Router {
               paidMiscCount: 0,
               savingsDeposited: 0,
               category: `SPP ${thisMonthBill.month} ${thisMonthBill.year}`,
-              itemsDetail: [`SPP ${thisMonthBill.month} ${thisMonthBill.year} (Sudah Lunas)`],
-              message: `Tagihan SPP ${thisMonthBill.month} ${thisMonthBill.year} sebelumnya sudah berstatus LUNAS. Pembayaran tidak dialihkan ke bulan berikutnya.`,
+              itemsDetail: [`SPP ${thisMonthBill.month} ${thisMonthBill.year} (${isManuallyWaivedSppBill(thisMonthBill) ? "Bebas SPP" : "Sudah Lunas"})`],
+              message: `Tagihan SPP ${thisMonthBill.month} ${thisMonthBill.year} sebelumnya sudah berstatus ${isManuallyWaivedSppBill(thisMonthBill) ? "BEBAS SPP (Kebijakan/Mutasi/Prestasi)" : "LUNAS"}. Pembayaran tidak mengubah status Bebas SPP.`,
               affectedSppBills: [],
               affectedMiscBills: [],
               affectedSavingsTxs: []
@@ -1005,8 +1113,8 @@ export function createMidtransRouter(deps: MidtransRouterDeps): Router {
              (!targetYearNum || b.year === targetYearNum)
       );
 
-      // If the targeted month is ALREADY PAID, do NOT divert to other months!
-      if (targetMonthBill && targetMonthBill.status === "paid") {
+      // If the targeted month is ALREADY PAID or WAIVED (Bebas SPP), do NOT overwrite or divert!
+      if (targetMonthBill && (targetMonthBill.status === "paid" || isManuallyWaivedSppBill(targetMonthBill))) {
         return {
           reconciled: false,
           amountReconciled: 0,
@@ -1014,16 +1122,16 @@ export function createMidtransRouter(deps: MidtransRouterDeps): Router {
           paidMiscCount: 0,
           savingsDeposited: 0,
           category: `SPP ${targetMonthBill.month} ${targetMonthBill.year}`,
-          itemsDetail: [`SPP ${targetMonthBill.month} ${targetMonthBill.year} (Sudah Lunas)`],
-          message: `Tagihan SPP ${targetMonthBill.month} ${targetMonthBill.year} sebelumnya sudah berstatus LUNAS. Pembayaran tidak dialihkan ke bulan berikutnya.`,
+          itemsDetail: [`SPP ${targetMonthBill.month} ${targetMonthBill.year} (${isManuallyWaivedSppBill(targetMonthBill) ? "Bebas SPP" : "Sudah Lunas"})`],
+          message: `Tagihan SPP ${targetMonthBill.month} ${targetMonthBill.year} sebelumnya sudah berstatus ${isManuallyWaivedSppBill(targetMonthBill) ? "BEBAS SPP (Kebijakan/Mutasi/Prestasi)" : "LUNAS"}. Pembayaran tidak mengubah status Bebas SPP.`,
           affectedSppBills: [],
           affectedMiscBills: [],
           affectedSavingsTxs: []
         };
       }
 
-      // If the targeted month exists and is unpaid, prioritize paying THIS exact month!
-      if (targetMonthBill && (targetMonthBill.status === "unpaid" || targetMonthBill.status === "pending") && remainingAmount >= targetMonthBill.amount) {
+      // If the targeted month exists and is unpaid (and NOT waived), prioritize paying THIS exact month!
+      if (targetMonthBill && !isManuallyWaivedSppBill(targetMonthBill) && (targetMonthBill.status === "unpaid" || targetMonthBill.status === "pending") && remainingAmount >= targetMonthBill.amount) {
         targetMonthBill.status = "paid";
         targetMonthBill.paidAt = paidAt;
         targetMonthBill.paymentMethod = paymentType;
@@ -1147,7 +1255,7 @@ export function createMidtransRouter(deps: MidtransRouterDeps): Router {
     // 3. SPP Allocation: Chronological across unpaid SPP bills
     else {
       const unpaidSpp = sppBills
-        .filter(b => (b.studentId === targetStudent.id || (targetStudent.nis && b.studentId === targetStudent.nis) || (targetStudent.nis && b.studentId === `std-${targetStudent.nis}`)) && (b.status === "unpaid" || b.status === "pending"))
+        .filter(b => !isManuallyWaivedSppBill(b) && (b.studentId === targetStudent.id || (targetStudent.nis && b.studentId === targetStudent.nis) || (targetStudent.nis && b.studentId === `std-${targetStudent.nis}`)) && (b.status === "unpaid" || b.status === "pending"))
         .sort((a, b) => {
           const yearDiff = (a.year || 2026) - (b.year || 2026);
           if (yearDiff !== 0) return yearDiff;
@@ -1285,6 +1393,18 @@ export function createMidtransRouter(deps: MidtransRouterDeps): Router {
       const bill = findSppBillMatching(activeOrderId, sppBills, undefined, { studentsList: students, miscBillsList: miscBills }) || 
                    findSppBillMatching(cleanOrderId, sppBills, undefined, { studentsList: students, miscBillsList: miscBills });
       if (bill) {
+        if (isManuallyWaivedSppBill(bill)) {
+          if (bill.status !== "waived") {
+            bill.status = "waived";
+            if (persistEntity) persistEntity("sppBills", bill).catch(() => {});
+          }
+          return {
+            status: "no_change",
+            actionTaken: false,
+            detailMessage: `Tagihan SPP ${bill.month} ${bill.year} berstatus BEBAS SPP (${bill.achievementType || "Kebijakan/Mutasi/Prestasi"}) yang ditandai Admin dan tidak diubah menjadi Lunas.`,
+            midtransStatus: statusData
+          };
+        }
         if (bill.isVoidedByAdmin || voidedPayments.some(v => v.billId === bill.id || (bill.orderId && v.orderId === bill.orderId))) {
           return { status: "settled", actionTaken: false, detailMessage: `Tagihan SPP ${bill.month} ${bill.year} telah dibatalkan / dikoreksi oleh Admin dan tidak boleh diubah otomatis menjadi Lunas.`, midtransStatus: statusData };
         }
@@ -1541,7 +1661,7 @@ export function createMidtransRouter(deps: MidtransRouterDeps): Router {
 
       if (matchedSpp.length > 0 || matchedMisc.length > 0 || matchedSavings.length > 0) {
         if (isSettled) {
-          const hadUnpaidSpp = matchedSpp.some(b => b.status !== "paid");
+          const hadUnpaidSpp = matchedSpp.some(b => b.status !== "paid" && !isManuallyWaivedSppBill(b));
           const hadUnpaidMisc = matchedMisc.some(m => m.status !== "paid");
           const hadUnpaidSavings = matchedSavings.some(t => t.status !== "success");
           const anyItemUpdated = hadUnpaidSpp || hadUnpaidMisc || hadUnpaidSavings;
@@ -1549,6 +1669,10 @@ export function createMidtransRouter(deps: MidtransRouterDeps): Router {
           actionTaken = true;
 
           matchedSpp.forEach(b => {
+            if (isManuallyWaivedSppBill(b)) {
+              if (b.status !== "waived") b.status = "waived";
+              return;
+            }
             if (b.status !== "paid") {
               b.status = "paid";
               b.paidAt = resolvedPaidAt;
@@ -1901,6 +2025,18 @@ export function createMidtransRouter(deps: MidtransRouterDeps): Router {
                          (targetTransactionId ? sppBills.find(b => b.transactionId === targetTransactionId) : undefined);
 
       if (fallbackBill) {
+        if (isManuallyWaivedSppBill(fallbackBill)) {
+          if (fallbackBill.status !== "waived") {
+            fallbackBill.status = "waived";
+            if (persistEntity) persistEntity("sppBills", fallbackBill).catch(() => {});
+          }
+          return {
+            status: "no_change",
+            actionTaken: false,
+            detailMessage: `Tagihan SPP ${fallbackBill.month} ${fallbackBill.year} berstatus BEBAS SPP (${fallbackBill.achievementType || "Kebijakan/Mutasi/Prestasi"}) dan tidak diubah oleh AI.`,
+            midtransStatus: statusData
+          };
+        }
         if (fallbackBill.status !== "paid") {
           fallbackBill.status = "paid";
           fallbackBill.paidAt = resolvedPaidAt;
@@ -2191,12 +2327,14 @@ export function createMidtransRouter(deps: MidtransRouterDeps): Router {
     const voidedOrdSet = new Set((voidedPayments || []).map(v => (v.orderId || "").trim()).filter(Boolean));
     const voidedBillSet = new Set((voidedPayments || []).map(v => (v.billId || "").trim()).filter(Boolean));
 
-    // 1. SPP
+    // 1. SPP (Jangan masukkan tagihan Bebas SPP / Waived ke perhitungan transaksi Midtrans!)
     const paidMidtransSpp = sppBills.filter(b =>
+      !isManuallyWaivedSppBill(b) &&
       !b.isVoidedByAdmin && !voidedBillSet.has(b.id) && b.status === "paid" &&
       ((b.orderId && (b.orderId.startsWith("SPP-") || b.orderId.startsWith("CART-"))) || (b.paymentMethod && b.paymentMethod.toLowerCase().includes("midtrans")))
     );
     const pendingMidtransSpp = sppBills.filter(b =>
+      !isManuallyWaivedSppBill(b) &&
       !b.isVoidedByAdmin && !voidedBillSet.has(b.id) && b.status === "pending" && b.orderId && !voidedOrdSet.has(b.orderId)
     );
     const sppValidAmt = paidMidtransSpp.reduce((s, b) => s + (Number(b.amount) || 0), 0);
@@ -2233,8 +2371,8 @@ export function createMidtransRouter(deps: MidtransRouterDeps): Router {
     // Cek apakah masih ada transaksi yang settle di midtransTransactions tapi belum paid di modul lokal
     const anySettledMismatchSpp = midtransTransactions.some(mt =>
       (mt.transactionStatus === "settlement" || mt.transactionStatus === "capture") &&
-      mt.orderId && !voidedOrdSet.has(mt.orderId) &&
-      sppBills.some(b => !b.isVoidedByAdmin && b.orderId === mt.orderId && b.status !== "paid")
+      mt.orderId && !mt.orderId.toUpperCase().startsWith("ORD-WAIVED") && !voidedOrdSet.has(mt.orderId) &&
+      sppBills.some(b => !isManuallyWaivedSppBill(b) && !b.isVoidedByAdmin && b.orderId === mt.orderId && b.status !== "paid")
     );
     const anySettledMismatchMisc = midtransTransactions.some(mt =>
       (mt.transactionStatus === "settlement" || mt.transactionStatus === "capture") &&
@@ -2391,6 +2529,31 @@ Berikan Laporan Hasil Rekonsiliasi dan Validasi yang jelas, tegas, dan terstrukt
     let kasVerifiedCount = 0;
 
     try {
+      // TAHAP 0: Lindungi & Kembalikan otomatis seluruh tagihan Bebas SPP (Kebijakan / Mutasi / Prestasi)
+      // yang ditandai Admin secara manual namun sempat berubah status menjadi "paid" (LUNAS)
+      const waivedRestoration = restoreOverwrittenWaivedSppBills();
+      if (waivedRestoration.restoredBills.length > 0) {
+        for (const rb of waivedRestoration.restoredBills) {
+          const std = students.find(s => s.id === rb.studentId);
+          const reasonLabel = rb.achievementDetail || rb.achievementType || "Kebijakan/Mutasi/Prestasi";
+          details.push(`[PEMULIHAN BEBAS SPP] Tagihan SPP ${rb.month} ${rb.year} a.n ${std?.name || rb.studentId} dikembalikan dari Lunas ke status BEBAS SPP (${reasonLabel}).`);
+          newlyReconciledItems.push({
+            orderId: rb.orderId || `ORD-WAIVED-${rb.id}`,
+            studentName: std?.name || "Siswa",
+            studentNis: std?.nis || "-",
+            module: "SPP",
+            description: `SPP ${rb.month} ${rb.year} — Bebas SPP (${reasonLabel})`,
+            amount: Number(rb.amount) || 0,
+            previousStatus: "Lunas (Tertimpa)",
+            newStatus: "LUNAS / VALID",
+            paymentMethod: rb.paymentMethod || "Bebas SPP",
+            timestamp: new Date().toISOString(),
+            validationNote: `Dikembalikan ke status BEBAS SPP (${reasonLabel}) sesuai penandaan manual Admin & dikecualikan dari rekonsiliasi Midtrans.`
+          });
+        }
+        saveState();
+      }
+
       autoSyncHistoricalMidtransTransactions();
 
       const voidedOrdSet = new Set(
@@ -2409,7 +2572,7 @@ Berikan Laporan Hasil Rekonsiliasi dan Validasi yang jelas, tegas, dan terstrukt
         const cleanOrd = (mt.orderId || "").trim();
         const cleanTx = (mt.transactionId || "").trim();
         if (!cleanOrd && !cleanTx) continue;
-        if (cleanOrd && voidedOrdSet.has(cleanOrd)) continue;
+        if (cleanOrd && (voidedOrdSet.has(cleanOrd) || cleanOrd.toUpperCase().startsWith("ORD-WAIVED"))) continue;
 
         const syntheticStatus = mt.rawResponse || {
           order_id: cleanOrd,
@@ -2421,7 +2584,7 @@ Berikan Laporan Hasil Rekonsiliasi dan Validasi yang jelas, tegas, dan terstrukt
         };
 
         const hasUnreconciledLocal =
-          sppBills.some(b => !b.isVoidedByAdmin && !voidedBillSet.has(b.id) && b.status !== "paid" && ((cleanOrd && b.orderId === cleanOrd) || (cleanTx && b.transactionId === cleanTx))) ||
+          sppBills.some(b => !isManuallyWaivedSppBill(b) && !b.isVoidedByAdmin && !voidedBillSet.has(b.id) && b.status !== "paid" && ((cleanOrd && b.orderId === cleanOrd) || (cleanTx && b.transactionId === cleanTx))) ||
           miscBills.some(m => !m.isVoidedByAdmin && !voidedBillSet.has(m.id) && m.status !== "paid" && ((cleanOrd && m.orderId === cleanOrd) || (cleanTx && m.transactionId === cleanTx))) ||
           savingsTransactions.some(t => !t.isVoidedByAdmin && !voidedBillSet.has(t.id) && t.status !== "success" && ((cleanOrd && t.orderId === cleanOrd) || (cleanTx && t.transactionId === cleanTx))) ||
           spmbCandidates.some(c =>
@@ -2466,9 +2629,9 @@ Berikan Laporan Hasil Rekonsiliasi dan Validasi yang jelas, tegas, dan terstrukt
       }>();
 
       sppBills.forEach(b => {
-        if (!b.isVoidedByAdmin && !voidedBillSet.has(b.id) && (b.status === "pending" || b.status === "unpaid") && b.orderId && b.orderId.trim()) {
+        if (!isManuallyWaivedSppBill(b) && !b.isVoidedByAdmin && !voidedBillSet.has(b.id) && (b.status === "pending" || b.status === "unpaid") && b.orderId && b.orderId.trim()) {
           const ord = b.orderId.trim();
-          if (!voidedOrdSet.has(ord)) {
+          if (!voidedOrdSet.has(ord) && !ord.toUpperCase().startsWith("ORD-WAIVED")) {
             const std = students.find(s => s.id === b.studentId);
             pendingOrdersMap.set(ord, {
               orderId: ord,
@@ -2645,6 +2808,7 @@ Berikan Laporan Hasil Rekonsiliasi dan Validasi yang jelas, tegas, dan terstrukt
 
       // TAHAP 3: Verifikasi & Pastikan seluruh tagihan SPP/Non-SPP yang LUNAS via Midtrans tercatat di BKU Kas Bendahara & Midtrans History
       sppBills.forEach(b => {
+        if (isManuallyWaivedSppBill(b)) return;
         if (b.status === "paid" && b.orderId && (b.orderId.startsWith("SPP-") || b.orderId.startsWith("CART-") || (b.paymentMethod && b.paymentMethod.toLowerCase().includes("midtrans")))) {
           if (b.isVoidedByAdmin || voidedBillSet.has(b.id) || voidedOrdSet.has(b.orderId)) return;
           const student = students.find(s => s.id === b.studentId);
@@ -2883,6 +3047,19 @@ Berikan Laporan Hasil Rekonsiliasi dan Validasi yang jelas, tegas, dan terstrukt
     } finally {
       aiMidtransAssistantState.isRunning = false;
     }
+  }
+
+  // Langsung pulihkan seluruh tagihan Bebas SPP (Kebijakan / Mutasi / Prestasi) yang sempat berubah menjadi Lunas
+  try {
+    const initRestored = restoreOverwrittenWaivedSppBills();
+    if (initRestored.restoredBills.length > 0 || initRestored.removedMidtransCount > 0 || initRestored.removedKasCount > 0) {
+      saveState();
+      console.log(
+        `[AI MIDTRANS ASSISTANT] Berhasil mengembalikan ${initRestored.restoredBills.length} tagihan Bebas SPP (Kebijakan/Mutasi/Prestasi) kembali ke status WAIVED.`
+      );
+    }
+  } catch (e) {
+    console.error("[AI MIDTRANS ASSISTANT] Init restore waived SPP error:", e);
   }
 
   // Jalankan AI Asisten secara OTOMATIS tanpa perintah saat startup (setelah 5 detik) dan setiap 45 detik di latar belakang
@@ -6079,7 +6256,28 @@ Berikan Laporan Hasil Rekonsiliasi dan Validasi yang jelas, tegas, dan terstrukt
           if (sppBill) {
             const student = students.find(s => s.id === sppBill.studentId) || targetStudent;
 
-            if (sppBill.status === "paid") {
+            if (isManuallyWaivedSppBill(sppBill)) {
+              if (sppBill.status !== "waived") {
+                sppBill.status = "waived";
+                touchedSppMap.set(sppBill.id, sppBill);
+                stateChanged = true;
+              }
+              alreadyPaidCount++;
+              results.push({
+                orderId: sppBill.orderId || cleanOrderId,
+                transactionId: cleanTxId || sppBill.transactionId,
+                studentName: student?.name || "Siswa",
+                studentNis: student?.nis || "-",
+                studentClass: student?.class || "-",
+                category: `SPP ${sppBill.month} ${sppBill.year}`,
+                amount: sppBill.amount,
+                reportStatus: rawStatus,
+                reportPaymentType: sppBill.paymentMethod || "Bebas SPP",
+                reportTime,
+                reconciliationStatus: "already_paid",
+                message: `BEBAS SPP (DILINDUNGI): Tagihan SPP ${sppBill.month} ${sppBill.year} a.n ${student?.name || 'Siswa'} berstatus Bebas SPP (${sppBill.achievementDetail || sppBill.achievementType || 'Kebijakan/Mutasi/Prestasi'}) dan tidak diubah menjadi Lunas.`
+              });
+            } else if (sppBill.status === "paid") {
               alreadyPaidCount++;
               results.push({
                 orderId: sppBill.orderId || cleanOrderId,

@@ -588,21 +588,21 @@ export default function ScheduleKioskModal({
     const row9 = classKioskCards.filter(c => c.className.startsWith('9'));
     return [
       {
-        rowLabel: 'Baris 1 : Kelas 7',
+        rowLabel: 'Kelas 7',
         shortLabel: 'KELAS 7',
         badgeColor: 'from-indigo-600 to-blue-600 border-indigo-400/50 text-white',
         rowAccent: 'border-indigo-500/30 bg-indigo-950/15',
         cards: row7
       },
       {
-        rowLabel: 'Baris 2 : Kelas 8',
+        rowLabel: 'Kelas 8',
         shortLabel: 'KELAS 8',
         badgeColor: 'from-emerald-600 to-teal-600 border-emerald-400/50 text-white',
         rowAccent: 'border-emerald-500/30 bg-emerald-950/15',
         cards: row8
       },
       {
-        rowLabel: 'Baris 3 : Kelas 9',
+        rowLabel: 'Kelas 9',
         shortLabel: 'KELAS 9',
         badgeColor: 'from-purple-600 to-indigo-600 border-purple-400/50 text-white',
         rowAccent: 'border-purple-500/30 bg-purple-950/15',
@@ -968,14 +968,11 @@ export default function ScheduleKioskModal({
                 key={row.rowLabel}
                 className={`min-h-0 h-full rounded-2xl border ${row.rowAccent} p-2 flex items-stretch gap-2 overflow-hidden`}
               >
-                {/* Left Vertical Row Header: Baris 1 : Kelas 7 / Baris 2 : Kelas 8 / Baris 3 : Kelas 9 */}
+                {/* Left Vertical Row Header: Kelas 7 / Kelas 8 / Kelas 9 */}
                 <div
                   className={`w-24 sm:w-28 shrink-0 rounded-xl bg-gradient-to-b ${row.badgeColor} border p-2 flex flex-col items-center justify-center text-center shadow-md`}
                 >
-                  <span className="text-[9px] font-black uppercase tracking-widest opacity-85 leading-tight">
-                    {row.rowLabel.split(':')[0].trim()}
-                  </span>
-                  <span className="text-sm sm:text-base font-black tracking-tight mt-0.5 leading-tight">
+                  <span className="text-sm sm:text-base font-black tracking-tight leading-tight">
                     {row.shortLabel}
                   </span>
                   <span className="mt-1.5 px-2 py-0.5 rounded-full bg-slate-950/40 text-[9px] font-extrabold">

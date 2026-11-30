@@ -1027,26 +1027,25 @@ export default function ScheduleKioskModal({
                           )}
                         </div>
 
-                        {/* Middle: Mata Pelajaran & Guru Pengajar */}
+                        {/* Middle: Mata Pelajaran, Guru Pengajar (UPPER & Besar), & Jam Mengajar (Rata Tengah) */}
                         {displaySession ? (
-                          <div className="flex-1 min-h-0 flex flex-col justify-center py-1 space-y-1 overflow-hidden">
+                          <div className="flex-1 min-h-0 flex flex-col items-center justify-center text-center py-1 px-1 space-y-1 overflow-hidden">
                             <div
-                              className="font-black text-xs sm:text-sm text-white leading-tight line-clamp-2"
+                              className="w-full font-black text-xs sm:text-sm text-white leading-tight line-clamp-1 text-center"
                               title={displaySession.subject}
                             >
                               {displaySession.subject}
                             </div>
 
                             <div
-                              className="flex items-center gap-1 text-[10px] sm:text-[11px] font-bold text-indigo-200 truncate"
-                              title={displaySession.teacherName}
+                              className="w-full font-black text-xs sm:text-sm xl:text-[15px] text-indigo-200 uppercase tracking-tight leading-tight line-clamp-2 text-center"
+                              title={displaySession.teacherName?.toUpperCase()}
                             >
-                              <User size={11} className="text-indigo-400 shrink-0" />
-                              <span className="truncate">{displaySession.teacherName}</span>
+                              {displaySession.teacherName?.toUpperCase()}
                             </div>
 
-                            <div className="text-[9px] font-semibold text-slate-400 flex items-center gap-1 truncate">
-                              <Clock size={10} className="text-slate-500 shrink-0" />
+                            <div className="w-full text-[10px] sm:text-[11px] font-bold text-slate-300 flex items-center justify-center gap-1 text-center truncate">
+                              <Clock size={10} className="text-emerald-400 shrink-0" />
                               <span>{displaySession.startStr} - {displaySession.endStr} WIB</span>
                             </div>
                           </div>

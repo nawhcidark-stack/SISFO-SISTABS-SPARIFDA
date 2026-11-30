@@ -351,19 +351,15 @@ export default function ScheduleKioskModal({
 
   const wibNow = useMemo(() => getWibDateTimeParts(now), [now]);
 
-  // Simulation / Interactive Controls so user can test KBM, Break ("ISTIRAHAT"), and 1-Minute Before Entry anytime
-  const [simMode, setSimMode] = useState<'live' | 'kbm' | 'break_full' | 'one_min_before_entry'>('live');
+  // Simulation / Interactive Controls so user can test KBM, Break ("ISTIRAHAT"), 1-Minute Before Entry, and KBM Ended anytime
+  const [simMode, setSimMode] = useState<'live' | 'kbm' | 'break_full' | 'one_min_before_entry' | 'kbm_ended'>('live');
   const [simDay, setSimDay] = useState<string>(() => {
     const initialWib = getWibDateTimeParts(new Date());
     return initialWib.dayName === 'Minggu' ? 'Senin' : initialWib.dayName;
   });
   const [simTimeSeconds, setSimTimeSeconds] = useState<number>(8 * 3600 + 45 * 60); // default 08:45:00
   const [isSimRunning, setIsSimRunning] = useState<boolean>(true);
-
-  // Filter Class or Auto-Carousel
-  const [selectedClassFilter, setSelectedClassFilter] = useState<string>('ALL');
-  const [autoRotatePage, setAutoRotatePage] = useState<boolean>(false);
-  const [currentPage, setCurrentPage] = useState<number>(0);
+  const [overrideEndedScreen, setOverrideEndedScreen] = useState<boolean>(false);
   const [copiedLink, setCopiedLink] = useState<boolean>(false);
 
   // Real-time 1 second ticker (strictly synced to WIB)
@@ -405,11 +401,12 @@ export default function ScheduleKioskModal({
   };
 
   // Switch simulation presets
-  const activatePreset = (mode: 'live' | 'kbm' | 'break_full' | 'one_min_before_entry', targetDay?: string) => {
+  const activatePreset = (mode: 'live' | 'kbm' | 'break_full' | 'one_min_before_entry' | 'kbm_ended', targetDay?: string) => {
     const dayToUse = targetDay || simDay || 'Senin';
     setSimDay(dayToUse);
     setSimMode(mode);
     setIsSimRunning(true);
+    setOverrideEndedScreen(false);
 
     const breakCfg = getBreakConfigForDay(dayToUse);
     if (mode === 'kbm') {
@@ -427,6 +424,15 @@ export default function ScheduleKioskModal({
     } else if (mode === 'one_min_before_entry' && breakCfg) {
       // Set time 55 seconds before break ends (within the 1-minute before entry window!)
       setSimTimeSeconds(breakCfg.endSeconds - 55);
+    } else if (mode === 'kbm_ended') {
+      // Set time after KBM has ended for the day
+      if (dayToUse === 'Jumat') {
+        setSimTimeSeconds(10 * 3600 + 35 * 60); // 10:35:00 WIB
+      } else if (dayToUse === 'Sabtu') {
+        setSimTimeSeconds(11 * 3600 + 0 * 60);  // 11:00:00 WIB
+      } else {
+        setSimTimeSeconds(12 * 3600 + 30 * 60); // 12:30:00 WIB
+      }
     }
   };
 
@@ -653,12 +659,34 @@ export default function ScheduleKioskModal({
 
     return {
       jamKeLabel: 'SELESAI KBM',
-      timeRangeLabel: 'Di Luar Jam KBM',
+      timeRangeLabel: 'KBM Hari Ini Telah Berakhir',
       durationLabel: '-',
       countdownSeconds: 0,
       statusLabel: 'KBM HARI INI SELESAI'
     };
   }, [breakState, breakConfig, daySchedulesEnriched, effectiveSecondsOfDay]);
+
+  // Evaluate whether KBM has ended for the day
+  const kbmEndInfo = useMemo(() => {
+    const maxEndSec = daySchedulesEnriched.reduce((max, s) => Math.max(max, s.endSec), 0);
+    const hrs = Math.floor(maxEndSec / 3600);
+    const mins = Math.floor((maxEndSec % 3600) / 60);
+    const latestEndTimeStr = maxEndSec > 0
+      ? `${String(hrs).padStart(2, '0')}:${String(mins).padStart(2, '0')} WIB`
+      : '12:15 WIB';
+
+    const isAfterLastClass =
+      simMode === 'kbm_ended' ||
+      (maxEndSec > 0 && effectiveSecondsOfDay >= maxEndSec && !breakState.isBreakWindow);
+
+    const shouldShowFullThankYouScreen = isAfterLastClass && !overrideEndedScreen;
+
+    return {
+      isAfterLastClass,
+      shouldShowFullThankYouScreen,
+      latestEndTimeStr
+    };
+  }, [daySchedulesEnriched, simMode, effectiveSecondsOfDay, breakState.isBreakWindow, overrideEndedScreen]);
 
   const handleCopyKioskLink = () => {
     const url = `${window.location.origin}/?page=kiosk-jadwal`;
@@ -800,6 +828,20 @@ export default function ScheduleKioskModal({
               <Bell size={11} />
               <span>-1 Mnt Masuk</span>
             </button>
+
+            <button
+              type="button"
+              onClick={() => activatePreset('kbm_ended')}
+              className={`px-2 py-1 rounded-lg text-[10px] font-extrabold transition-all cursor-pointer flex items-center gap-1 ${
+                simMode === 'kbm_ended' || kbmEndInfo.shouldShowFullThankYouScreen
+                  ? 'bg-emerald-500 text-slate-950'
+                  : 'text-slate-400 hover:text-white hover:bg-slate-800'
+              }`}
+              title="Tampilan Full Screen Saat KBM Berakhir (Ucapan Terima Kasih & Do'a Guru)"
+            >
+              <Sparkles size={11} />
+              <span>Selesai KBM</span>
+            </button>
           </div>
 
           {/* Day selector */}
@@ -938,12 +980,96 @@ export default function ScheduleKioskModal({
             </div>
           </div>
         </div>
+      ) : kbmEndInfo.shouldShowFullThankYouScreen ? (
+        /* ===================================================================== */
+        /* FULL SCREEN KBM BERAKHIR: UCAPAN TERIMA KASIH & DO'A UNTUK GURU       */
+        /* SEKOLAH INSPIRATIF SMP MA'ARIF NU PANDAAN                             */
+        /* ===================================================================== */
+        <div className="flex-1 min-h-0 flex flex-col items-center justify-center relative overflow-hidden p-6 sm:p-10 bg-gradient-to-br from-slate-950 via-emerald-950/45 to-indigo-950/50">
+          {/* Ambient Decorative Glows */}
+          <div className="absolute -top-24 -left-24 w-[500px] h-[500px] rounded-full bg-emerald-500/10 blur-3xl pointer-events-none animate-pulse" />
+          <div className="absolute -bottom-24 -right-24 w-[500px] h-[500px] rounded-full bg-indigo-500/10 blur-3xl pointer-events-none" />
+
+          <div className="relative z-10 max-w-6xl w-full text-center space-y-5">
+            {/* Top Day, Date & Live WIB Clock Pill */}
+            <div className="inline-flex flex-wrap items-center justify-center gap-4 px-6 py-2.5 rounded-2xl bg-slate-900/90 border border-emerald-500/40 shadow-2xl">
+              <div className="flex items-center gap-2 text-emerald-300 font-black text-sm sm:text-lg uppercase tracking-wider">
+                <Calendar size={19} className="text-emerald-400" />
+                <span>HARI {effectiveDisplayDay.toUpperCase()}, {formattedFullDate.toUpperCase()}</span>
+              </div>
+              <span className="text-slate-600">|</span>
+              <div className="flex items-center gap-2 font-mono text-base sm:text-xl font-black text-white">
+                <Clock size={19} className="text-emerald-400 animate-pulse" />
+                <span>{formattedClockWIB}</span>
+              </div>
+              <span className="text-slate-600">|</span>
+              <span className="px-3 py-0.5 rounded-full bg-emerald-500/20 border border-emerald-400/40 text-emerald-300 text-xs font-black uppercase tracking-wider">
+                KBM Berakhir ({kbmEndInfo.latestEndTimeStr})
+              </span>
+            </div>
+
+            {/* MAIN FULL SCREEN APPRECIATION & DO'A CARD */}
+            <div className="py-7 sm:py-9 px-6 sm:px-10 rounded-3xl bg-slate-900/80 border-2 border-emerald-500/50 shadow-[0_0_90px_rgba(16,185,129,0.2)] space-y-5">
+              <div className="inline-flex items-center gap-2 px-4 py-1.5 rounded-full bg-emerald-500/20 border border-emerald-400/40 text-emerald-300 text-xs sm:text-sm font-black uppercase tracking-widest">
+                <Sparkles size={16} className="text-amber-300 animate-pulse" />
+                <span>SELURUH RANGKAIAN KBM HARI INI TELAH SELESAI DENGAN LANCAR</span>
+              </div>
+
+              <div className="space-y-2">
+                <h2 className="text-3xl sm:text-5xl lg:text-6xl font-black tracking-tight text-transparent bg-clip-text bg-gradient-to-r from-emerald-200 via-white to-amber-200 leading-tight uppercase">
+                  TERIMA KASIH BAPAK &amp; IBU GURU
+                </h2>
+                <h3 className="text-xl sm:text-3xl lg:text-4xl font-black tracking-wide text-amber-300 uppercase drop-shadow">
+                  SEKOLAH INSPIRATIF SMP MA&apos;ARIF NU PANDAAN
+                </h3>
+              </div>
+
+              {/* Appreciation Message */}
+              <p className="text-sm sm:text-base lg:text-lg text-slate-200 font-bold max-w-4xl mx-auto leading-relaxed">
+                Terima kasih yang sebesar-besarnya atas dedikasi, keikhlasan, kesabaran, dan ketulusan Bapak &amp; Ibu Guru dalam mendidik, membimbing, serta menginspirasi siswa-siswi <strong className="text-emerald-300">Sekolah Inspiratif SMP Ma&apos;arif NU Pandaan</strong> pada hari ini.
+              </p>
+
+              {/* Dedicated Do'a Box */}
+              <div className="bg-slate-950/90 border border-emerald-500/40 rounded-2xl p-5 sm:p-6 max-w-4xl mx-auto space-y-3 shadow-inner">
+                <div className="inline-flex items-center gap-2 px-3.5 py-1 rounded-full bg-amber-500/15 border border-amber-400/30 text-amber-300 text-xs font-black uppercase tracking-widest">
+                  <span>🤲 DO&apos;A UNTUK GURU SEKOLAH INSPIRATIF SMP MA&apos;ARIF NU PANDAAN</span>
+                </div>
+
+                <p className="text-sm sm:text-base lg:text-lg font-extrabold text-emerald-100 leading-relaxed italic">
+                  &ldquo;Ya Allah, limpahkanlah keberkahan, kesehatan, keselamatan, dan kemuliaan kepada seluruh Bapak &amp; Ibu Guru Sekolah Inspiratif SMP Ma&apos;arif NU Pandaan beserta keluarga. Catatlah setiap langkah pengabdian, tetes keringat, dan setiap huruf ilmu yang diajarkan hari ini sebagai amal jariyah yang pahalanya terus mengalir tiada terputus. Jadikanlah ilmu yang diberikan sebagai ilmu yang bermanfaat, membawa keberkahan di dunia hingga akhirat. Aamiin Ya Rabbal &lsquo;Alamiin.&rdquo;
+                </p>
+
+                <div className="pt-1 text-xs sm:text-sm font-black text-amber-300 tracking-wide uppercase">
+                  Jazakumullahu Khairan Katsiran • Barakallahu Fiikum wa Fii &lsquo;Ilmikum
+                </div>
+              </div>
+
+              {/* Quick Toggle to view schedule table if needed */}
+              <div className="pt-2 flex flex-wrap items-center justify-center gap-3">
+                <button
+                  type="button"
+                  onClick={() => setOverrideEndedScreen(true)}
+                  className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-xs font-extrabold transition-all cursor-pointer flex items-center gap-2"
+                >
+                  <Layers size={14} className="text-indigo-400" />
+                  <span>Lihat Tabel Jadwal Kelas (7, 8, 9)</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => activatePreset('kbm')}
+                  className="px-4 py-2 rounded-xl bg-indigo-600/30 hover:bg-indigo-600/50 border border-indigo-400/40 text-indigo-200 text-xs font-extrabold transition-all cursor-pointer flex items-center gap-2"
+                >
+                  <Play size={14} />
+                  <span>Simulasikan Saat Jam KBM Aktif</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
       ) : (
         /* ===================================================================== */
         /* MAIN KIOSK 1-SCREEN ZERO-SCROLL VIEW:                                 */
-        /* Baris 1 : Kelas 7                                                     */
-        /* Baris 2 : Kelas 8                                                     */
-        /* Baris 3 : Kelas 9                                                     */
+        /* Kelas 7, Kelas 8, Kelas 9                                             */
         /* ===================================================================== */
         <div className="flex-1 min-h-0 flex flex-col overflow-hidden px-3 py-2 gap-2">
           {/* 1-Minute Before Entry Alert Strip (when automatically returned from ISTIRAHAT screen) */}

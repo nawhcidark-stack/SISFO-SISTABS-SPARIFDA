@@ -498,15 +498,23 @@ export default function ScheduleKioskModal({
 
   // Compute all classes sorted
   const allClassesList = useMemo(() => {
-    if (availableClasses && availableClasses.length > 0) {
-      return [...availableClasses].sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
-    }
     const set = new Set<string>();
+    if (availableClasses && availableClasses.length > 0) {
+      availableClasses.forEach(c => {
+        if (c) set.add(c.trim().toUpperCase());
+      });
+    }
     schedules.forEach(s => {
       if (s.className) set.add(s.className.trim().toUpperCase());
     });
     const arr = Array.from(set).sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
-    return arr.length > 0 ? arr : ['7-A', '7-B', '7-C', '7-D', '7-E', '7-F', '7-G'];
+    return arr.length > 0
+      ? arr
+      : [
+          '7-A', '7-B', '7-C', '7-D', '7-E', '7-F', '7-G',
+          '8-A', '8-B', '8-C', '8-D', '8-E', '8-F',
+          '9-A', '9-B', '9-C', '9-D', '9-E', '9-F', '9-G'
+        ];
   }, [availableClasses, schedules]);
 
   // Schedules for the effective day
@@ -518,7 +526,6 @@ export default function ScheduleKioskModal({
         const bounds = resolveScheduleTimeBounds(sch);
         const cur = effectiveSecondsOfDay;
 
-        // Check if Saturday Kokurikuler spans across the Saturday break (09:30 - 10:00)
         const isActiveNow =
           !breakState.isBreakWindow &&
           cur >= bounds.startSec &&
@@ -526,7 +533,7 @@ export default function ScheduleKioskModal({
 
         const isUpcomingNext =
           bounds.startSec > cur &&
-          bounds.startSec - cur <= 5400; // within next 90 mins
+          bounds.startSec - cur <= 5400;
 
         const remainingSeconds = isActiveNow ? Math.max(0, bounds.endSec - cur) : 0;
         const elapsedSeconds = isActiveNow ? Math.max(0, cur - bounds.startSec) : 0;
@@ -549,11 +556,7 @@ export default function ScheduleKioskModal({
 
   // Per-class active / next session cards for the main KIOSK screen
   const classKioskCards = useMemo(() => {
-    const targetClasses = selectedClassFilter === 'ALL'
-      ? allClassesList
-      : allClassesList.filter(c => c === selectedClassFilter);
-
-    return targetClasses.map(cls => {
+    return allClassesList.map(cls => {
       const clsSchedules = daySchedulesEnriched
         .filter(s => s.className.trim().toUpperCase() === cls.trim().toUpperCase())
         .sort((a, b) => a.startSec - b.startSec);
@@ -561,7 +564,7 @@ export default function ScheduleKioskModal({
       // 1. Currently active schedule
       const activeSession = clsSchedules.find(s => s.isActiveNow) || null;
 
-      // 2. If in the 1-minute before entry window (or between sessions), find the next session starting at or after current time
+      // 2. Next session starting at or after current time
       const nextSession = clsSchedules.find(s => s.startSec >= effectiveSecondsOfDay) ||
         clsSchedules.find(s => s.endSec > effectiveSecondsOfDay) ||
         null;
@@ -573,28 +576,40 @@ export default function ScheduleKioskModal({
         allDaySessions: clsSchedules
       };
     });
-  }, [allClassesList, selectedClassFilter, daySchedulesEnriched, effectiveSecondsOfDay]);
+  }, [allClassesList, daySchedulesEnriched, effectiveSecondsOfDay]);
 
-  // Auto-carousel pagination if enabled
-  const CARDS_PER_PAGE = 9;
-  const totalPages = Math.max(1, Math.ceil(classKioskCards.length / CARDS_PER_PAGE));
-
-  useEffect(() => {
-    if (!autoRotatePage || totalPages <= 1) {
-      setCurrentPage(0);
-      return;
-    }
-    const timer = setInterval(() => {
-      setCurrentPage(prev => (prev + 1) % totalPages);
-    }, 8000);
-    return () => clearInterval(timer);
-  }, [autoRotatePage, totalPages]);
-
-  const displayedClassCards = useMemo(() => {
-    if (!autoRotatePage || selectedClassFilter !== 'ALL') return classKioskCards;
-    const start = currentPage * CARDS_PER_PAGE;
-    return classKioskCards.slice(start, start + CARDS_PER_PAGE);
-  }, [classKioskCards, autoRotatePage, selectedClassFilter, currentPage]);
+  // Separate into 3 rows:
+  // Baris 1 : Kelas 7
+  // Baris 2 : Kelas 8
+  // Baris 3 : Kelas 9
+  const gradeRows = useMemo(() => {
+    const row7 = classKioskCards.filter(c => c.className.startsWith('7'));
+    const row8 = classKioskCards.filter(c => c.className.startsWith('8'));
+    const row9 = classKioskCards.filter(c => c.className.startsWith('9'));
+    return [
+      {
+        rowLabel: 'Baris 1 : Kelas 7',
+        shortLabel: 'KELAS 7',
+        badgeColor: 'from-indigo-600 to-blue-600 border-indigo-400/50 text-white',
+        rowAccent: 'border-indigo-500/30 bg-indigo-950/15',
+        cards: row7
+      },
+      {
+        rowLabel: 'Baris 2 : Kelas 8',
+        shortLabel: 'KELAS 8',
+        badgeColor: 'from-emerald-600 to-teal-600 border-emerald-400/50 text-white',
+        rowAccent: 'border-emerald-500/30 bg-emerald-950/15',
+        cards: row8
+      },
+      {
+        rowLabel: 'Baris 3 : Kelas 9',
+        shortLabel: 'KELAS 9',
+        badgeColor: 'from-purple-600 to-indigo-600 border-purple-400/50 text-white',
+        rowAccent: 'border-purple-500/30 bg-purple-950/15',
+        cards: row9
+      }
+    ];
+  }, [classKioskCards]);
 
   // Global active Jam Ke summary for top banner
   const globalActiveJamSummary = useMemo(() => {
@@ -603,11 +618,11 @@ export default function ScheduleKioskModal({
         s => Math.abs(s.startSec - breakConfig.endSeconds) <= 300
       );
       return {
-        jamKeLabel: upcomingAfterBreak ? `PERSIAPAN JAM KE-${upcomingAfterBreak.jamKe}` : 'PERSIAPAN MASUK KELAS',
+        jamKeLabel: upcomingAfterBreak ? `PERSIAPAN JAM KE-${upcomingAfterBreak.jamKe}` : 'PERSIAPAN MASUK',
         timeRangeLabel: upcomingAfterBreak ? `${upcomingAfterBreak.startStr} - ${upcomingAfterBreak.endStr} WIB` : `Mulai ${breakConfig.endStr} WIB`,
         durationLabel: upcomingAfterBreak ? `${upcomingAfterBreak.durationMinutes} Menit (${upcomingAfterBreak.alokasiWaktu || '2 JP'})` : 'Siap Masuk Kelas',
         countdownSeconds: breakState.remainingBreakSeconds,
-        statusLabel: '1 MENIT SEBELUM JAM MASUK — PERSIAPAN KBM'
+        statusLabel: '1 MENIT SEBELUM MASUK'
       };
     }
 
@@ -618,7 +633,7 @@ export default function ScheduleKioskModal({
         timeRangeLabel: `${firstActive.startStr} - ${firstActive.endStr} WIB`,
         durationLabel: `${firstActive.durationMinutes} Menit (${firstActive.alokasiWaktu || '2 JP'})`,
         countdownSeconds: firstActive.remainingSeconds,
-        statusLabel: 'KEGIATAN BELAJAR MENGAJAR (KBM) AKTIF'
+        statusLabel: 'KBM SEDANG AKTIF'
       };
     }
 
@@ -628,11 +643,11 @@ export default function ScheduleKioskModal({
 
     if (nextUpcoming) {
       return {
-        jamKeLabel: `MENUNGGU JAM KE-${nextUpcoming.jamKe}`,
+        jamKeLabel: `BERIKUTNYA JAM KE-${nextUpcoming.jamKe}`,
         timeRangeLabel: `${nextUpcoming.startStr} - ${nextUpcoming.endStr} WIB`,
         durationLabel: `${nextUpcoming.durationMinutes} Menit (${nextUpcoming.alokasiWaktu || '2 JP'})`,
         countdownSeconds: Math.max(0, nextUpcoming.startSec - effectiveSecondsOfDay),
-        statusLabel: 'MENUNGGU JAM PELAJARAN BERIKUTNYA'
+        statusLabel: 'MENUNGGU JAM BERIKUTNYA'
       };
     }
 
@@ -641,7 +656,7 @@ export default function ScheduleKioskModal({
       timeRangeLabel: 'Di Luar Jam KBM',
       durationLabel: '-',
       countdownSeconds: 0,
-      statusLabel: 'KEGIATAN BELAJAR MENGAJAR HARI INI SELESAI'
+      statusLabel: 'KBM HARI INI SELESAI'
     };
   }, [breakState, breakConfig, daySchedulesEnriched, effectiveSecondsOfDay]);
 
@@ -658,92 +673,136 @@ export default function ScheduleKioskModal({
   return (
     <div
       ref={containerRef}
-      className="fixed inset-0 z-[9999] bg-slate-950 text-white flex flex-col overflow-hidden select-none"
+      className="fixed inset-0 z-[9999] h-screen w-screen bg-slate-950 text-white flex flex-col overflow-hidden select-none"
     >
-      {/* TOP KIOSK CONTROL & IDENTITY HEADER */}
-      <div className="bg-slate-900/95 border-b border-slate-800 px-4 sm:px-6 py-3 flex flex-wrap items-center justify-between gap-3 shrink-0">
+      {/* COMPACT TOP HEADER + SUMMARY BAR (1 Screen No-Scroll) */}
+      <div className="bg-slate-900/95 border-b border-slate-800 px-3 sm:px-4 py-2 flex flex-wrap items-center justify-between gap-2 shrink-0">
+        {/* School & KIOSK Title + Hari/Tanggal/WIB */}
         <div className="flex items-center gap-3">
-          <div className="w-10 h-10 rounded-2xl bg-indigo-600/20 border border-indigo-500/40 flex items-center justify-center text-indigo-400 shadow-inner">
-            <Monitor size={20} />
+          <div className="w-8 h-8 rounded-xl bg-indigo-600/20 border border-indigo-500/40 flex items-center justify-center text-indigo-400 shrink-0">
+            <Monitor size={17} />
           </div>
           <div>
             <div className="flex items-center gap-2">
-              <span className="px-2.5 py-0.5 rounded-md bg-emerald-500/20 border border-emerald-400/30 text-emerald-300 font-black text-[10px] uppercase tracking-widest flex items-center gap-1">
+              <span className="px-2 py-0.5 rounded bg-emerald-500/20 border border-emerald-400/30 text-emerald-300 font-black text-[9px] uppercase tracking-wider flex items-center gap-1">
                 <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-ping" />
-                LAYAR KIOSK JADWAL PELAJARAN AKTIF
+                KIOSK JADWAL AKTIF (WIB)
               </span>
-              <span className="text-[11px] font-extrabold text-indigo-300 bg-indigo-950/80 border border-indigo-800/60 px-2 py-0.5 rounded-md">
+              <span className="text-[10px] font-extrabold text-indigo-300 bg-indigo-950/80 border border-indigo-800/60 px-1.5 py-0.5 rounded">
                 T.A {academicYear}
               </span>
+              <span className="text-xs font-black text-white hidden xl:inline">
+                {schoolIdentity?.name || "SMP MA'ARIF NU PANDAAN"}
+              </span>
             </div>
-            <h1 className="text-sm sm:text-base font-black tracking-tight text-white mt-0.5">
-              {schoolIdentity?.name || "SMP MA'ARIF NU PANDAAN"} — Monitoring Waktu & Jadwal KBM Real-Time
-            </h1>
+          </div>
+
+          {/* HARI, TANGGAL & JAM WIB PILL */}
+          <div className="flex items-center gap-2.5 bg-slate-950 border border-slate-800 rounded-xl px-3 py-1">
+            <div className="flex items-center gap-1.5">
+              <Calendar size={14} className="text-indigo-400" />
+              <span className="text-xs sm:text-sm font-black text-white uppercase">
+                {effectiveDisplayDay}, {formattedFullDate}
+              </span>
+            </div>
+            <span className="text-slate-700">|</span>
+            <div className="font-mono text-sm sm:text-base font-black text-emerald-400 flex items-center gap-1">
+              <Clock size={14} className="text-emerald-400 animate-pulse" />
+              <span>{formattedClockWIB}</span>
+            </div>
+          </div>
+
+          {/* JAM KE-, DURASI & HITUNG MUNDUR GLOBAL PILL */}
+          <div className="hidden lg:flex items-center gap-2.5 bg-indigo-950/60 border border-indigo-500/40 rounded-xl px-3 py-1">
+            <div>
+              <span className="text-[9px] font-black uppercase text-indigo-300 block leading-none">SESI AKTIF</span>
+              <span className="text-xs font-black text-white">{globalActiveJamSummary.jamKeLabel} ({globalActiveJamSummary.timeRangeLabel})</span>
+            </div>
+            <span className="text-slate-700">|</span>
+            <div>
+              <span className="text-[9px] font-black uppercase text-amber-300 block leading-none">DURASI</span>
+              <span className="text-xs font-black text-amber-200">{globalActiveJamSummary.durationLabel}</span>
+            </div>
+            <span className="text-slate-700">|</span>
+            <div className="bg-slate-950/90 border border-emerald-500/40 rounded-lg px-2 py-0.5 text-center">
+              <span className="text-[8px] font-black uppercase text-emerald-300 block leading-none">HITUNG MUNDUR</span>
+              <span className="font-mono text-sm font-black text-emerald-400">
+                {formatCountdownHMS(globalActiveJamSummary.countdownSeconds)}
+              </span>
+            </div>
           </div>
         </div>
 
-        {/* Simulation & Interactive Toolbar */}
-        <div className="flex flex-wrap items-center gap-2">
+        {/* Simulation, Break Info & Action Controls */}
+        <div className="flex items-center gap-1.5 flex-wrap">
+          {/* Break Schedule Badge */}
+          {breakConfig && (
+            <div className="hidden 2xl:flex items-center gap-1.5 bg-amber-500/15 border border-amber-500/30 text-amber-300 px-2.5 py-1 rounded-xl text-[10px] font-black">
+              <Coffee size={12} />
+              <span>Istirahat {effectiveDisplayDay}: {breakConfig.displayDot} WIB</span>
+            </div>
+          )}
+
           {/* Mode Simulation Selector */}
-          <div className="flex items-center bg-slate-950 border border-slate-800 rounded-xl p-1 gap-1">
+          <div className="flex items-center bg-slate-950 border border-slate-800 rounded-xl p-0.5 gap-0.5">
             <button
               type="button"
               onClick={() => setSimMode('live')}
-              className={`px-2.5 py-1.5 rounded-lg text-[11px] font-extrabold transition-all cursor-pointer flex items-center gap-1.5 ${
+              className={`px-2 py-1 rounded-lg text-[10px] font-extrabold transition-all cursor-pointer flex items-center gap-1 ${
                 simMode === 'live'
-                  ? 'bg-emerald-600 text-white shadow-sm'
+                  ? 'bg-emerald-600 text-white'
                   : 'text-slate-400 hover:text-white hover:bg-slate-800'
               }`}
-              title="Gunakan waktu jam sistem saat ini (Real-Time WIB)"
+              title="Waktu Real-Time WIB"
             >
-              <Clock size={12} />
+              <Clock size={11} />
               <span>Live WIB</span>
             </button>
 
             <button
               type="button"
               onClick={() => activatePreset('kbm')}
-              className={`px-2.5 py-1.5 rounded-lg text-[11px] font-extrabold transition-all cursor-pointer flex items-center gap-1.5 ${
+              className={`px-2 py-1 rounded-lg text-[10px] font-extrabold transition-all cursor-pointer flex items-center gap-1 ${
                 simMode === 'kbm'
-                  ? 'bg-indigo-600 text-white shadow-sm'
+                  ? 'bg-indigo-600 text-white'
                   : 'text-slate-400 hover:text-white hover:bg-slate-800'
               }`}
-              title="Simulasikan saat Jam Pelajaran (KBM) sedang berlangsung"
+              title="Simulasi Jam KBM Aktif"
             >
-              <Play size={12} />
-              <span>Simulasi KBM</span>
+              <Play size={11} />
+              <span>KBM</span>
             </button>
 
             <button
               type="button"
               onClick={() => activatePreset('break_full')}
-              className={`px-2.5 py-1.5 rounded-lg text-[11px] font-extrabold transition-all cursor-pointer flex items-center gap-1.5 ${
+              className={`px-2 py-1 rounded-lg text-[10px] font-extrabold transition-all cursor-pointer flex items-center gap-1 ${
                 simMode === 'break_full'
-                  ? 'bg-amber-500 text-slate-950 shadow-sm'
+                  ? 'bg-amber-500 text-slate-950'
                   : 'text-slate-400 hover:text-white hover:bg-slate-800'
               }`}
-              title="Simulasikan saat Jam Istirahat (Tampilan Full Teks ISTIRAHAT)"
+              title="Simulasi Saat Jam Istirahat (Full Teks ISTIRAHAT)"
             >
-              <Coffee size={12} />
-              <span>Simulasi Istirahat</span>
+              <Coffee size={11} />
+              <span>Istirahat</span>
             </button>
 
             <button
               type="button"
               onClick={() => activatePreset('one_min_before_entry')}
-              className={`px-2.5 py-1.5 rounded-lg text-[11px] font-extrabold transition-all cursor-pointer flex items-center gap-1.5 ${
+              className={`px-2 py-1 rounded-lg text-[10px] font-extrabold transition-all cursor-pointer flex items-center gap-1 ${
                 simMode === 'one_min_before_entry'
-                  ? 'bg-teal-500 text-slate-950 shadow-sm'
+                  ? 'bg-teal-500 text-slate-950'
                   : 'text-slate-400 hover:text-white hover:bg-slate-800'
               }`}
-              title="Simulasikan 1 Menit Sebelum Jam Masuk (Otomatis kembali dari layar ISTIRAHAT ke tampilan utama KIOSK)"
+              title="Simulasi 1 Menit Sebelum Jam Masuk"
             >
-              <Bell size={12} />
-              <span>1 Menit Sblm Masuk</span>
+              <Bell size={11} />
+              <span>-1 Mnt Masuk</span>
             </button>
           </div>
 
-          {/* Day selector when in simulation or quick check */}
+          {/* Day selector */}
           <select
             value={effectiveDayName}
             onChange={(e) => {
@@ -755,66 +814,34 @@ export default function ScheduleKioskModal({
                 activatePreset(simMode, newDay);
               }
             }}
-            className="bg-slate-800 border border-slate-700 text-white text-xs font-extrabold rounded-xl px-3 py-2 focus:outline-none focus:border-indigo-500 cursor-pointer"
+            className="bg-slate-800 border border-slate-700 text-white text-[11px] font-extrabold rounded-xl px-2.5 py-1.5 focus:outline-none focus:border-indigo-500 cursor-pointer"
             title="Pilih Hari Jadwal"
           >
             {['Senin', 'Selasa', 'Rabu', 'Kamis', 'Jumat', 'Sabtu'].map(d => (
-              <option key={d} value={d}>Hari: {d === 'Jumat' ? "Jum'at" : d}</option>
+              <option key={d} value={d}>{d === 'Jumat' ? "Jum'at" : d}</option>
             ))}
           </select>
 
-          {/* Class Filter */}
-          <select
-            value={selectedClassFilter}
-            onChange={(e) => setSelectedClassFilter(e.target.value)}
-            className="bg-slate-800 border border-slate-700 text-white text-xs font-extrabold rounded-xl px-3 py-2 focus:outline-none focus:border-indigo-500 cursor-pointer"
-            title="Filter Tampilan Kelas"
-          >
-            <option value="ALL">Semua Kelas ({allClassesList.length} Rombel)</option>
-            {allClassesList.map(cls => (
-              <option key={cls} value={cls}>Fokus Kelas {cls}</option>
-            ))}
-          </select>
-
-          {selectedClassFilter === 'ALL' && allClassesList.length > CARDS_PER_PAGE && (
-            <button
-              type="button"
-              onClick={() => setAutoRotatePage(prev => !prev)}
-              className={`px-3 py-2 rounded-xl text-xs font-extrabold border transition-all cursor-pointer flex items-center gap-1.5 ${
-                autoRotatePage
-                  ? 'bg-indigo-600/30 border-indigo-400 text-indigo-200'
-                  : 'bg-slate-800 border-slate-700 text-slate-300 hover:bg-slate-700'
-              }`}
-              title="Putar halaman daftar kelas otomatis setiap 8 detik"
-            >
-              <RotateCcw size={13} className={autoRotatePage ? 'animate-spin' : ''} />
-              <span>{autoRotatePage ? `Auto-Slide (${currentPage + 1}/${totalPages})` : 'Tampil Semua'}</span>
-            </button>
-          )}
-
-          {/* Copy Standalone KIOSK Link */}
           <button
             type="button"
             onClick={handleCopyKioskLink}
-            className="px-3 py-2 bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 rounded-xl text-xs font-extrabold transition-all cursor-pointer flex items-center gap-1.5"
-            title="Salin Link Langsung Layar KIOSK Jadwal Pelajaran"
+            className="px-2.5 py-1.5 bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 rounded-xl text-[10px] font-extrabold transition-all cursor-pointer flex items-center gap-1"
+            title="Salin Link Layar KIOSK"
           >
-            {copiedLink ? <Check size={14} className="text-emerald-400" /> : <Copy size={14} />}
-            <span>{copiedLink ? 'Link Tersalin!' : 'Salin Link KIOSK'}</span>
+            {copiedLink ? <Check size={12} className="text-emerald-400" /> : <Copy size={12} />}
+            <span className="hidden sm:inline">{copiedLink ? 'Tersalin' : 'Link'}</span>
           </button>
 
-          {/* Fullscreen Toggle */}
           <button
             type="button"
             onClick={toggleFullscreen}
-            className="px-3.5 py-2 bg-indigo-600 hover:bg-indigo-500 text-white rounded-xl text-xs font-extrabold transition-all cursor-pointer flex items-center gap-1.5 shadow-md"
+            className="px-2.5 py-1.5 bg-indigo-600 hover:bg-indigo-500 text-white rounded-xl text-[10px] font-extrabold transition-all cursor-pointer flex items-center gap-1"
             title="Mode Layar Penuh (Fullscreen)"
           >
-            {isFullscreen ? <Minimize2 size={14} /> : <Maximize2 size={14} />}
-            <span>{isFullscreen ? 'Keluar Fullscreen' : 'Fullscreen'}</span>
+            {isFullscreen ? <Minimize2 size={12} /> : <Maximize2 size={12} />}
+            <span className="hidden sm:inline">{isFullscreen ? 'Exit' : 'Fullscreen'}</span>
           </button>
 
-          {/* Close Kiosk */}
           <button
             type="button"
             onClick={() => {
@@ -823,10 +850,10 @@ export default function ScheduleKioskModal({
               }
               onClose();
             }}
-            className="p-2 bg-rose-600/20 hover:bg-rose-600 border border-rose-500/40 text-rose-300 hover:text-white rounded-xl transition-all cursor-pointer"
+            className="p-1.5 bg-rose-600/20 hover:bg-rose-600 border border-rose-500/40 text-rose-300 hover:text-white rounded-xl transition-all cursor-pointer"
             title={isStandalonePage ? 'Kembali ke Portal Utama' : 'Tutup Layar KIOSK'}
           >
-            <X size={18} />
+            <X size={15} />
           </button>
         </div>
       </div>
@@ -835,29 +862,25 @@ export default function ScheduleKioskModal({
       {/* FULL SCREEN "ISTIRAHAT" MODE (Active during break until 1 min before entry) */}
       {/* ===================================================================== */}
       {breakState.isFullIstirahatScreen && breakConfig ? (
-        <div className="flex-1 flex flex-col items-center justify-center relative overflow-hidden p-6 sm:p-12 bg-gradient-to-br from-slate-950 via-amber-950/40 to-slate-950">
-          {/* Ambient glowing circles */}
-          <div className="absolute w-[600px] h-[600px] rounded-full bg-amber-500/10 blur-3xl pointer-events-none animate-pulse" />
-          <div className="absolute w-[400px] h-[400px] rounded-full bg-orange-500/10 blur-3xl pointer-events-none" />
-
-          <div className="relative z-10 max-w-5xl w-full text-center space-y-8">
-            {/* Top Day, Date & Digital Clock Pill */}
-            <div className="inline-flex flex-wrap items-center justify-center gap-4 px-6 py-3 rounded-2xl bg-slate-900/90 border border-amber-500/40 shadow-2xl">
+        <div className="flex-1 flex flex-col items-center justify-center relative overflow-hidden p-6 bg-gradient-to-br from-slate-950 via-amber-950/40 to-slate-950">
+          <div className="absolute w-[550px] h-[550px] rounded-full bg-amber-500/10 blur-3xl pointer-events-none animate-pulse" />
+          <div className="relative z-10 max-w-5xl w-full text-center space-y-6">
+            <div className="inline-flex flex-wrap items-center justify-center gap-4 px-6 py-2.5 rounded-2xl bg-slate-900/90 border border-amber-500/40 shadow-2xl">
               <div className="flex items-center gap-2 text-amber-300 font-black text-base sm:text-xl uppercase tracking-wider">
-                <Calendar size={22} className="text-amber-400" />
+                <Calendar size={20} className="text-amber-400" />
                 <span>HARI {effectiveDisplayDay.toUpperCase()}, {formattedFullDate.toUpperCase()}</span>
               </div>
               <span className="text-slate-600">|</span>
               <div className="flex items-center gap-2 font-mono text-lg sm:text-2xl font-black text-white">
-                <Clock size={22} className="text-emerald-400 animate-pulse" />
+                <Clock size={20} className="text-emerald-400 animate-pulse" />
                 <span>{formattedClockWIB}</span>
               </div>
             </div>
 
             {/* FULL GIANT TEXT: "ISTIRAHAT" */}
-            <div className="py-8 sm:py-12 px-6 rounded-3xl bg-slate-900/70 border-2 border-amber-500/50 shadow-[0_0_80px_rgba(245,158,11,0.2)] space-y-6">
-              <div className="inline-flex items-center gap-2 px-4 py-1.5 rounded-full bg-amber-500/20 border border-amber-400/40 text-amber-300 text-xs sm:text-sm font-black uppercase tracking-widest">
-                <Coffee size={18} />
+            <div className="py-8 px-6 rounded-3xl bg-slate-900/70 border-2 border-amber-500/50 shadow-[0_0_80px_rgba(245,158,11,0.2)] space-y-5">
+              <div className="inline-flex items-center gap-2 px-4 py-1 rounded-full bg-amber-500/20 border border-amber-400/40 text-amber-300 text-xs sm:text-sm font-black uppercase tracking-widest">
+                <Coffee size={16} />
                 <span>WAKTU ISTIRAHAT SEKOLAH ({breakConfig.dayGroup.toUpperCase()}: {breakConfig.displayDot} WIB)</span>
               </div>
 
@@ -865,51 +888,49 @@ export default function ScheduleKioskModal({
                 ISTIRAHAT
               </h2>
 
-              <p className="text-sm sm:text-lg text-amber-100/90 font-bold max-w-2xl mx-auto">
+              <p className="text-sm sm:text-base text-amber-100/90 font-bold max-w-2xl mx-auto">
                 Seluruh kegiatan belajar mengajar sedang jeda istirahat ({breakConfig.durationMinutes} Menit).
-                Layar akan otomatis kembali ke tampilan utama KIOSK <strong className="text-amber-300 underline">1 menit sebelum jam masuk</strong> ({breakConfig.endStr} WIB).
+                Layar otomatis kembali ke tampilan utama KIOSK <strong className="text-amber-300 underline">1 menit sebelum jam masuk</strong> ({breakConfig.endStr} WIB).
               </p>
 
-              {/* Countdown boxes */}
-              <div className="pt-4 grid grid-cols-1 sm:grid-cols-2 gap-4 max-w-2xl mx-auto">
-                <div className="bg-slate-950/90 border border-amber-500/40 rounded-2xl p-4">
-                  <div className="text-[11px] font-black uppercase tracking-wider text-amber-400">
+              <div className="pt-2 grid grid-cols-1 sm:grid-cols-2 gap-4 max-w-2xl mx-auto">
+                <div className="bg-slate-950/90 border border-amber-500/40 rounded-2xl p-3.5">
+                  <div className="text-[10px] font-black uppercase tracking-wider text-amber-400">
                     Hitung Mundur Sisa Waktu Istirahat
                   </div>
-                  <div className="font-mono text-3xl sm:text-5xl font-black text-white mt-1">
+                  <div className="font-mono text-3xl sm:text-4xl font-black text-white mt-1">
                     {formatCountdownHMS(breakState.remainingBreakSeconds)}
                   </div>
-                  <div className="text-[11px] text-slate-400 font-semibold mt-1">
+                  <div className="text-[10px] text-slate-400 font-semibold mt-0.5">
                     Jam Masuk Kembali: Pukul {breakConfig.endStr} WIB
                   </div>
                 </div>
 
-                <div className="bg-slate-950/90 border border-teal-500/40 rounded-2xl p-4">
-                  <div className="text-[11px] font-black uppercase tracking-wider text-teal-300">
+                <div className="bg-slate-950/90 border border-teal-500/40 rounded-2xl p-3.5">
+                  <div className="text-[10px] font-black uppercase tracking-wider text-teal-300">
                     Kembali ke Layar Utama KIOSK Dalam
                   </div>
-                  <div className="font-mono text-3xl sm:text-5xl font-black text-teal-400 mt-1">
+                  <div className="font-mono text-3xl sm:text-4xl font-black text-teal-400 mt-1">
                     {formatCountdownHMS(breakState.secondsUntilReturnToMain)}
                   </div>
-                  <div className="text-[11px] text-slate-400 font-semibold mt-1">
+                  <div className="text-[10px] text-slate-400 font-semibold mt-0.5">
                     Otomatis kembali 1 menit sebelum pukul {breakConfig.endStr} WIB
                   </div>
                 </div>
               </div>
             </div>
 
-            {/* Schedule of All Break Times Footer */}
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-left">
+            <div className="grid grid-cols-3 gap-3 text-left">
               {BREAK_SCHEDULE_SUMMARY.map((item) => (
                 <div
                   key={item.days}
-                  className="bg-slate-900/80 border border-slate-800 rounded-2xl p-3.5 flex items-center justify-between"
+                  className="bg-slate-900/80 border border-slate-800 rounded-2xl p-3 flex items-center justify-between"
                 >
                   <div>
                     <div className="text-[10px] font-black uppercase tracking-wider text-amber-400">{item.days}</div>
-                    <div className="text-sm font-black text-white mt-0.5">{item.time} WIB</div>
+                    <div className="text-xs sm:text-sm font-black text-white mt-0.5">{item.time} WIB</div>
                   </div>
-                  <span className="px-2.5 py-1 rounded-lg bg-amber-500/15 border border-amber-500/30 text-amber-300 text-xs font-extrabold">
+                  <span className="px-2 py-0.5 rounded-lg bg-amber-500/15 border border-amber-500/30 text-amber-300 text-[11px] font-extrabold">
                     {item.duration}
                   </span>
                 </div>
@@ -919,345 +940,192 @@ export default function ScheduleKioskModal({
         </div>
       ) : (
         /* ===================================================================== */
-        /* MAIN KIOSK SCHEDULE VIEW (KBM Active & 1 Minute Before Entry Return)  */
+        /* MAIN KIOSK 1-SCREEN ZERO-SCROLL VIEW:                                 */
+        /* Baris 1 : Kelas 7                                                     */
+        /* Baris 2 : Kelas 8                                                     */
+        /* Baris 3 : Kelas 9                                                     */
         /* ===================================================================== */
-        <div className="flex-1 flex flex-col overflow-hidden p-4 sm:p-6 gap-4">
-          {/* 1-Minute Before Entry Alert Banner (when automatically returned from ISTIRAHAT screen) */}
+        <div className="flex-1 min-h-0 flex flex-col overflow-hidden px-3 py-2 gap-2">
+          {/* 1-Minute Before Entry Alert Strip (when automatically returned from ISTIRAHAT screen) */}
           {breakState.isOneMinuteBeforeEntry && breakConfig && (
-            <div className="bg-gradient-to-r from-teal-900/90 via-emerald-900/90 to-teal-900/90 border-2 border-teal-400 rounded-2xl px-5 py-3 flex flex-wrap items-center justify-between gap-4 shadow-lg animate-pulse shrink-0">
-              <div className="flex items-center gap-3">
-                <div className="w-10 h-10 rounded-xl bg-teal-400 text-slate-950 flex items-center justify-center font-black">
-                  <Bell size={22} />
-                </div>
-                <div>
-                  <div className="text-xs font-black uppercase tracking-widest text-teal-200">
-                    PERSIAPAN MASUK KELAS — 1 MENIT SEBELUM JAM MASUK ({breakConfig.endStr} WIB)
-                  </div>
-                  <div className="text-sm sm:text-base font-extrabold text-white">
-                    Waktu Istirahat Segera Berakhir! Layar KIOSK telah kembali ke tampilan utama jadwal pelajaran berikutnya.
-                  </div>
-                </div>
+            <div className="bg-gradient-to-r from-teal-900/90 via-emerald-900/90 to-teal-900/90 border border-teal-400 rounded-xl px-4 py-1.5 flex items-center justify-between gap-3 shadow-md animate-pulse shrink-0">
+              <div className="flex items-center gap-2.5">
+                <Bell size={16} className="text-teal-300 shrink-0" />
+                <span className="text-xs font-black text-white">
+                  PERSIAPAN MASUK KELAS (1 MENIT SEBELUM JAM MASUK {breakConfig.endStr} WIB) — Layar otomatis kembali dari mode Istirahat.
+                </span>
               </div>
-              <div className="bg-slate-950/90 border border-teal-400/50 px-4 py-2 rounded-xl text-right">
-                <div className="text-[10px] font-black uppercase text-teal-300">Masuk Kelas Dalam</div>
-                <div className="font-mono text-2xl font-black text-white">
-                  {formatCountdownHMS(breakState.remainingBreakSeconds)}
-                </div>
+              <div className="font-mono text-sm font-black text-teal-200 bg-slate-950/80 px-2.5 py-0.5 rounded-lg border border-teal-400/40 shrink-0">
+                Masuk Dalam: {formatCountdownHMS(breakState.remainingBreakSeconds)}
               </div>
             </div>
           )}
 
-          {/* TOP SUMMARY HERO METRICS: Hari, Tanggal, Jam Ke-, Durasi, Hitung Mundur, & Jadwal Istirahat */}
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 shrink-0">
-            {/* Box 1: HARI & TANGGAL + JAM DIGITAL (4 cols) */}
-            <div className="lg:col-span-4 bg-slate-900/90 border border-slate-800 rounded-2xl p-4 flex flex-col justify-between relative overflow-hidden">
-              <div className="flex items-start justify-between gap-2">
-                <div>
-                  <span className="text-[10px] font-black uppercase tracking-widest text-indigo-400 block">
-                    HARI & TANGGAL AKTIF
+          {/* 3 DEDICATED GRADE ROWS: BARIS 1 (KELAS 7), BARIS 2 (KELAS 8), BARIS 3 (KELAS 9) */}
+          <div className="flex-1 min-h-0 grid grid-rows-3 gap-2 overflow-hidden">
+            {gradeRows.map((row) => (
+              <div
+                key={row.rowLabel}
+                className={`min-h-0 h-full rounded-2xl border ${row.rowAccent} p-2 flex items-stretch gap-2 overflow-hidden`}
+              >
+                {/* Left Vertical Row Header: Baris 1 : Kelas 7 / Baris 2 : Kelas 8 / Baris 3 : Kelas 9 */}
+                <div
+                  className={`w-24 sm:w-28 shrink-0 rounded-xl bg-gradient-to-b ${row.badgeColor} border p-2 flex flex-col items-center justify-center text-center shadow-md`}
+                >
+                  <span className="text-[9px] font-black uppercase tracking-widest opacity-85 leading-tight">
+                    {row.rowLabel.split(':')[0].trim()}
                   </span>
-                  <div className="text-2xl sm:text-3xl font-black text-white tracking-tight mt-0.5 uppercase">
-                    HARI {effectiveDisplayDay}
-                  </div>
-                  <div className="text-xs sm:text-sm font-bold text-slate-300 mt-0.5">
-                    {formattedFullDate}
-                  </div>
-                </div>
-                <div className="bg-indigo-950/80 border border-indigo-500/40 rounded-xl px-3.5 py-2 text-right">
-                  <span className="text-[10px] font-black uppercase tracking-wider text-indigo-300 block">
-                    WAKTU SEKARANG
+                  <span className="text-sm sm:text-base font-black tracking-tight mt-0.5 leading-tight">
+                    {row.shortLabel}
                   </span>
-                  <span className="font-mono text-lg sm:text-xl font-black text-emerald-400">
-                    {formattedClockWIB}
+                  <span className="mt-1.5 px-2 py-0.5 rounded-full bg-slate-950/40 text-[9px] font-extrabold">
+                    {row.cards.filter(c => c.activeSession).length}/{row.cards.length} Aktif
                   </span>
                 </div>
-              </div>
 
-              <div className="mt-3 pt-2.5 border-t border-slate-800/80 flex items-center justify-between text-[11px]">
-                <span className="text-slate-400 font-bold">Status Layar:</span>
-                <span className="font-extrabold text-emerald-300 flex items-center gap-1.5">
-                  <CheckCircle2 size={13} />
-                  {globalActiveJamSummary.statusLabel}
-                </span>
-              </div>
-            </div>
+                {/* Horizontal Equal-Width Class Cards for this Grade Row (No Scroll) */}
+                <div
+                  className="flex-1 min-w-0 min-h-0 grid gap-2 h-full"
+                  style={{
+                    gridTemplateColumns: `repeat(${Math.max(1, row.cards.length)}, minmax(0, 1fr))`
+                  }}
+                >
+                  {row.cards.map(({ className, activeSession, nextSession }) => {
+                    const displaySession = activeSession || nextSession;
+                    const isLiveActive = Boolean(activeSession);
 
-            {/* Box 2: JAM KE-, DURASI JAM MENGAJAR & HITUNG MUNDUR (5 cols) */}
-            <div className="lg:col-span-5 bg-gradient-to-br from-indigo-950/90 via-slate-900 to-slate-900 border border-indigo-500/40 rounded-2xl p-4 flex flex-col justify-between">
-              <div className="grid grid-cols-3 gap-3 items-center">
-                {/* Jam Ke- */}
-                <div>
-                  <span className="text-[10px] font-black uppercase tracking-widest text-indigo-300 block">
-                    SESI / JAM PELAJARAN
-                  </span>
-                  <div className="text-xl sm:text-2xl font-black text-white mt-0.5">
-                    {globalActiveJamSummary.jamKeLabel}
-                  </div>
-                  <div className="text-xs font-bold text-indigo-200 mt-0.5 flex items-center gap-1">
-                    <Clock size={12} />
-                    <span>{globalActiveJamSummary.timeRangeLabel}</span>
-                  </div>
-                </div>
-
-                {/* Durasi Jam Mengajar */}
-                <div className="border-l border-slate-800 pl-3">
-                  <span className="text-[10px] font-black uppercase tracking-widest text-amber-300 block">
-                    DURASI JAM MENGAJAR
-                  </span>
-                  <div className="text-lg sm:text-xl font-black text-amber-200 mt-0.5">
-                    {globalActiveJamSummary.durationLabel}
-                  </div>
-                  <div className="text-[11px] font-semibold text-slate-400 mt-0.5">
-                    Alokasi Waktu Standar KBM
-                  </div>
-                </div>
-
-                {/* Hitung Mundur Jam Mengajar */}
-                <div className="bg-slate-950/90 border border-indigo-500/40 rounded-xl p-2.5 text-center">
-                  <span className="text-[9px] font-black uppercase tracking-widest text-emerald-300 block">
-                    HITUNG MUNDUR JAM MENGAJAR
-                  </span>
-                  <div className="font-mono text-2xl sm:text-3xl font-black text-emerald-400 mt-0.5">
-                    {formatCountdownHMS(globalActiveJamSummary.countdownSeconds)}
-                  </div>
-                </div>
-              </div>
-
-              <div className="mt-3 pt-2.5 border-t border-slate-800/80 flex items-center justify-between text-[11px]">
-                <span className="text-slate-300 font-bold">
-                  Total Rombel Aktif: <strong className="text-white">{classKioskCards.filter(c => c.activeSession).length}</strong> dari <strong className="text-white">{classKioskCards.length}</strong> Kelas
-                </span>
-                {simMode !== 'live' && (
-                  <button
-                    type="button"
-                    onClick={() => setIsSimRunning(prev => !prev)}
-                    className="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-amber-300 font-bold flex items-center gap-1 cursor-pointer"
-                  >
-                    {isSimRunning ? <Pause size={11} /> : <Play size={11} />}
-                    <span>{isSimRunning ? 'Jeda Timer Simulasi' : 'Lanjutkan Timer'}</span>
-                  </button>
-                )}
-              </div>
-            </div>
-
-            {/* Box 3: JADWAL JAM ISTIRAHAT RESMI (3 cols) */}
-            <div className="lg:col-span-3 bg-slate-900/90 border border-amber-500/30 rounded-2xl p-4 flex flex-col justify-between">
-              <div className="flex items-center justify-between">
-                <span className="text-[10px] font-black uppercase tracking-widest text-amber-400 flex items-center gap-1.5">
-                  <Coffee size={13} />
-                  JADWAL JAM ISTIRAHAT
-                </span>
-                {breakConfig && (
-                  <span className="px-2 py-0.5 rounded bg-amber-500/20 text-amber-300 font-black text-[10px]">
-                    Hari Ini: {breakConfig.displayDot}
-                  </span>
-                )}
-              </div>
-
-              <div className="space-y-1.5 my-2">
-                {BREAK_SCHEDULE_SUMMARY.map(b => {
-                  const isTodayGroup = breakConfig?.dayGroup === b.days;
-                  return (
-                    <div
-                      key={b.days}
-                      className={`flex items-center justify-between px-2.5 py-1 rounded-lg text-xs ${
-                        isTodayGroup
-                          ? 'bg-amber-500/20 border border-amber-400/40 text-amber-200 font-black'
-                          : 'bg-slate-950/60 text-slate-300 font-bold'
-                      }`}
-                    >
-                      <span>{b.days}</span>
-                      <span className="font-mono">{b.time} WIB</span>
-                    </div>
-                  );
-                })}
-              </div>
-
-              <div className="text-[10px] text-slate-400 font-semibold leading-tight">
-                Saat istirahat: layar Full <strong className="text-amber-300">"ISTIRAHAT"</strong> & kembali otomatis 1 menit sebelum masuk.
-              </div>
-            </div>
-          </div>
-
-          {/* INTERACTIVE CLASS SCHEDULE GRID (Menampilkan: Kelas, Jam Ke-, Guru Pengajar, Mapel, Durasi, Hitung Mundur) */}
-          <div className="flex-1 overflow-y-auto pr-1">
-            <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3.5">
-              {displayedClassCards.map(({ className, activeSession, nextSession, allDaySessions }) => {
-                const displaySession = activeSession || nextSession;
-                const isLiveActive = Boolean(activeSession);
-
-                return (
-                  <div
-                    key={className}
-                    className={`rounded-2xl border p-4 transition-all flex flex-col justify-between relative overflow-hidden ${
-                      isLiveActive
-                        ? 'bg-slate-900/95 border-indigo-500/50 shadow-lg shadow-indigo-950/30'
-                        : breakState.isOneMinuteBeforeEntry && nextSession
-                        ? 'bg-slate-900/95 border-teal-500/50 shadow-lg shadow-teal-950/30'
-                        : 'bg-slate-900/60 border-slate-800/90'
-                    }`}
-                  >
-                    {/* Top Row: KELAS & JAM KE- */}
-                    <div>
-                      <div className="flex items-center justify-between gap-2 pb-3 border-b border-slate-800">
-                        <div className="flex items-center gap-2.5">
-                          <div className={`px-3 py-1.5 rounded-xl font-black text-base tracking-tight ${
+                    return (
+                      <div
+                        key={className}
+                        className={`h-full min-h-0 min-w-0 rounded-xl border p-2 flex flex-col justify-between relative overflow-hidden transition-all ${
+                          isLiveActive
+                            ? 'bg-slate-900/95 border-indigo-500/60 shadow-sm'
+                            : breakState.isOneMinuteBeforeEntry && nextSession
+                            ? 'bg-slate-900/95 border-teal-500/60'
+                            : 'bg-slate-900/70 border-slate-800'
+                        }`}
+                      >
+                        {/* Top: Kelas & Jam Ke- */}
+                        <div className="flex items-center justify-between gap-1 border-b border-slate-800/90 pb-1 shrink-0">
+                          <span className={`px-2 py-0.5 rounded-lg font-black text-xs sm:text-sm tracking-tight ${
                             isLiveActive
-                              ? 'bg-indigo-600 text-white shadow-sm'
+                              ? 'bg-indigo-600 text-white'
                               : 'bg-slate-800 text-slate-200'
                           }`}>
-                            KELAS {className}
-                          </div>
-                          {displaySession && (
-                            <div>
-                              <span className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-md text-xs font-black ${
-                                isLiveActive
-                                  ? 'bg-emerald-500/20 border border-emerald-400/40 text-emerald-300'
-                                  : 'bg-amber-500/20 border border-amber-400/40 text-amber-300'
-                              }`}>
-                                JAM KE-{displaySession.jamKe}
-                              </span>
-                              <div className="text-[11px] font-bold text-slate-400 mt-0.5">
-                                Pukul {displaySession.startStr} - {displaySession.endStr} WIB
-                              </div>
-                            </div>
-                          )}
-                        </div>
+                            {className}
+                          </span>
 
-                        {/* Status Badge */}
-                        <div>
-                          {isLiveActive ? (
-                            <span className="px-2.5 py-1 rounded-full bg-emerald-500/20 border border-emerald-400/40 text-emerald-300 text-[10px] font-black uppercase tracking-wider flex items-center gap-1">
-                              <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-ping" />
-                              SEDANG KBM
-                            </span>
-                          ) : breakState.isOneMinuteBeforeEntry && displaySession ? (
-                            <span className="px-2.5 py-1 rounded-full bg-teal-500/20 border border-teal-400/40 text-teal-300 text-[10px] font-black uppercase tracking-wider">
-                              MASUK 1 MNT LAGI
-                            </span>
-                          ) : displaySession ? (
-                            <span className="px-2.5 py-1 rounded-full bg-slate-800 text-slate-400 text-[10px] font-extrabold uppercase">
-                              BERIKUTNYA
+                          {displaySession ? (
+                            <span className={`px-1.5 py-0.5 rounded text-[10px] font-black truncate ${
+                              isLiveActive
+                                ? 'bg-emerald-500/20 border border-emerald-400/40 text-emerald-300'
+                                : 'bg-amber-500/20 border border-amber-400/40 text-amber-300'
+                            }`}>
+                              Jam Ke-{displaySession.jamKe}
                             </span>
                           ) : (
-                            <span className="px-2.5 py-1 rounded-full bg-slate-800/60 text-slate-500 text-[10px] font-bold uppercase">
-                              SELESAI
+                            <span className="px-1.5 py-0.5 rounded bg-slate-800/70 text-slate-500 text-[9px] font-bold">
+                              Selesai
                             </span>
                           )}
                         </div>
-                      </div>
 
-                      {/* Middle Row: MATA PELAJARAN & GURU PENGAJAR */}
-                      {displaySession ? (
-                        <div className="py-3 space-y-2.5">
-                          <div>
-                            <div className="text-[10px] font-black uppercase tracking-wider text-slate-400 flex items-center gap-1">
-                              <BookOpen size={11} className="text-indigo-400" />
-                              <span>MATA PELAJARAN</span>
-                            </div>
-                            <div className="text-base sm:text-lg font-black text-white leading-snug mt-0.5">
+                        {/* Middle: Mata Pelajaran & Guru Pengajar */}
+                        {displaySession ? (
+                          <div className="flex-1 min-h-0 flex flex-col justify-center py-1 space-y-1 overflow-hidden">
+                            <div
+                              className="font-black text-xs sm:text-sm text-white leading-tight line-clamp-2"
+                              title={displaySession.subject}
+                            >
                               {displaySession.subject}
                             </div>
-                          </div>
 
-                          <div className="bg-slate-950/70 border border-slate-800/90 rounded-xl p-2.5 flex items-center gap-2.5">
-                            <div className="w-8 h-8 rounded-lg bg-indigo-500/20 border border-indigo-400/30 flex items-center justify-center text-indigo-300 shrink-0">
-                              <User size={16} />
-                            </div>
-                            <div className="min-w-0 flex-1">
-                              <div className="text-[10px] font-black uppercase tracking-wider text-indigo-300">
-                                GURU PENGAJAR
-                              </div>
-                              <div className="text-xs sm:text-sm font-extrabold text-white truncate" title={displaySession.teacherName}>
-                                {displaySession.teacherName}
-                              </div>
-                            </div>
-                          </div>
-
-                          {/* Bottom Metrics inside Card: DURASI JAM MENGAJAR & HITUNG MUNDUR JAM MENGAJAR */}
-                          <div className="grid grid-cols-2 gap-2 pt-1">
-                            <div className="bg-slate-950/80 border border-slate-800 rounded-xl p-2.5">
-                              <div className="text-[9px] font-black uppercase tracking-wider text-slate-400">
-                                DURASI JAM MENGAJAR
-                              </div>
-                              <div className="text-xs sm:text-sm font-black text-amber-300 mt-0.5">
-                                {displaySession.durationMinutes} Menit ({displaySession.alokasiWaktu || '2 JP'})
-                              </div>
-                            </div>
-
-                            <div className="bg-slate-950/80 border border-slate-800 rounded-xl p-2.5">
-                              <div className="text-[9px] font-black uppercase tracking-wider text-slate-400">
-                                {isLiveActive ? 'HITUNG MUNDUR KBM' : 'MULAI DALAM'}
-                              </div>
-                              <div className={`font-mono text-sm sm:text-base font-black mt-0.5 ${
-                                isLiveActive ? 'text-emerald-400' : 'text-teal-300'
-                              }`}>
-                                {isLiveActive
-                                  ? formatCountdownHMS(displaySession.remainingSeconds)
-                                  : formatCountdownHMS(Math.max(0, displaySession.startSec - effectiveSecondsOfDay))}
-                              </div>
-                            </div>
-                          </div>
-
-                          {/* Progress bar when active */}
-                          {isLiveActive && (
-                            <div className="space-y-1 pt-1">
-                              <div className="flex items-center justify-between text-[10px] font-bold text-slate-400">
-                                <span>Progres Waktu Mengajar</span>
-                                <span className="text-emerald-400 font-black">{displaySession.progressPercent}%</span>
-                              </div>
-                              <div className="w-full h-2 bg-slate-800 rounded-full overflow-hidden">
-                                <div
-                                  className="h-full bg-gradient-to-r from-indigo-500 to-emerald-400 rounded-full transition-all duration-500"
-                                  style={{ width: `${displaySession.progressPercent}%` }}
-                                />
-                              </div>
-                            </div>
-                          )}
-                        </div>
-                      ) : (
-                        <div className="py-6 text-center text-slate-500 text-xs font-bold">
-                          Tidak ada sesi pelajaran aktif untuk Kelas {className} pada waktu ini.
-                        </div>
-                      )}
-                    </div>
-
-                    {/* Mini Timeline of Today's Schedule + Break Pill for this Class */}
-                    <div className="pt-2.5 border-t border-slate-800/80 flex items-center gap-1.5 overflow-x-auto no-scrollbar">
-                      {allDaySessions.map((sess, idx) => {
-                        const isCurr = activeSession?.id === sess.id;
-                        const [, jEnd] = sess.jamKe.includes('-')
-                          ? sess.jamKe.split('-').map(n => parseInt(n, 10))
-                          : [parseInt(sess.jamKe, 10), parseInt(sess.jamKe, 10)];
-                        const showBreakAfter = breakConfig && jEnd === breakConfig.afterJamKe;
-
-                        return (
-                          <React.Fragment key={sess.id || idx}>
-                            <span
-                              className={`px-2 py-0.5 rounded text-[10px] font-extrabold whitespace-nowrap ${
-                                isCurr
-                                  ? 'bg-indigo-600 text-white'
-                                  : 'bg-slate-800/90 text-slate-400'
-                              }`}
-                              title={`Jam Ke-${sess.jamKe}: ${sess.subject} (${sess.teacherName}) [${sess.startStr}-${sess.endStr}]`}
+                            <div
+                              className="flex items-center gap-1 text-[10px] sm:text-[11px] font-bold text-indigo-200 truncate"
+                              title={displaySession.teacherName}
                             >
-                              J{sess.jamKe}: {sess.subject}
-                            </span>
-                            {showBreakAfter && (
-                              <span
-                                className="px-2 py-0.5 rounded text-[10px] font-black bg-amber-500/20 border border-amber-500/40 text-amber-300 whitespace-nowrap"
-                                title={`Jam Istirahat (${breakConfig.displayDot} WIB)`}
-                              >
-                                ☕ Istirahat ({breakConfig.displayDot})
-                              </span>
-                            )}
-                          </React.Fragment>
-                        );
-                      })}
-                    </div>
-                  </div>
-                );
-              })}
+                              <User size={11} className="text-indigo-400 shrink-0" />
+                              <span className="truncate">{displaySession.teacherName}</span>
+                            </div>
+
+                            <div className="text-[9px] font-semibold text-slate-400 flex items-center gap-1 truncate">
+                              <Clock size={10} className="text-slate-500 shrink-0" />
+                              <span>{displaySession.startStr} - {displaySession.endStr} WIB</span>
+                            </div>
+                          </div>
+                        ) : (
+                          <div className="flex-1 min-h-0 flex items-center justify-center text-center text-[10px] text-slate-500 font-bold">
+                            Tidak ada KBM aktif
+                          </div>
+                        )}
+
+                        {/* Bottom: Durasi Jam Mengajar & Hitung Mundur Jam Mengajar */}
+                        {displaySession ? (
+                          <div className="pt-1 border-t border-slate-800/90 shrink-0 space-y-1">
+                            <div className="flex items-center justify-between gap-1 text-[10px]">
+                              <div className="truncate">
+                                <span className="text-[8px] font-black uppercase text-slate-400 block leading-none">
+                                  DURASI
+                                </span>
+                                <span className="font-extrabold text-amber-300 text-[10px] sm:text-[11px]">
+                                  {displaySession.durationMinutes}m ({displaySession.alokasiWaktu || '2 JP'})
+                                </span>
+                              </div>
+
+                              <div className="text-right shrink-0">
+                                <span className="text-[8px] font-black uppercase text-slate-400 block leading-none">
+                                  {isLiveActive ? 'MUNDUR' : 'MULAI'}
+                                </span>
+                                <span className={`font-mono font-black text-[11px] sm:text-xs ${
+                                  isLiveActive ? 'text-emerald-400' : 'text-teal-300'
+                                }`}>
+                                  {isLiveActive
+                                    ? formatCountdownHMS(displaySession.remainingSeconds)
+                                    : formatCountdownHMS(Math.max(0, displaySession.startSec - effectiveSecondsOfDay))}
+                                </span>
+                              </div>
+                            </div>
+
+                            {/* Thin Progress Bar */}
+                            <div className="w-full h-1 bg-slate-800 rounded-full overflow-hidden">
+                              <div
+                                className={`h-full rounded-full transition-all duration-500 ${
+                                  isLiveActive
+                                    ? 'bg-gradient-to-r from-indigo-500 to-emerald-400'
+                                    : 'bg-amber-500/40'
+                                }`}
+                                style={{ width: `${isLiveActive ? displaySession.progressPercent : 100}%` }}
+                              />
+                            </div>
+                          </div>
+                        ) : (
+                          <div className="pt-1 border-t border-slate-800/50 text-[9px] text-slate-600 font-bold text-center shrink-0">
+                            -
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            ))}
+          </div>
+
+          {/* COMPACT BOTTOM FOOTER: JADWAL JAM ISTIRAHAT RESMI */}
+          <div className="bg-slate-900/90 border border-slate-800 rounded-xl px-3 py-1.5 flex flex-wrap items-center justify-between gap-2 text-[11px] shrink-0">
+            <div className="flex items-center gap-2 font-black text-amber-300">
+              <Coffee size={13} />
+              <span>JADWAL JAM ISTIRAHAT (WIB):</span>
+            </div>
+            <div className="flex flex-wrap items-center gap-3">
+              {BREAK_SCHEDULE_SUMMARY.map(b => (
+                <span key={b.days} className="text-slate-300 font-bold">
+                  <strong className="text-amber-300">{b.days}:</strong> <span className="font-mono text-white">{b.time}</span> ({b.duration})
+                </span>
+              ))}
+            </div>
+            <div className="text-[10px] text-slate-400 font-semibold hidden xl:block">
+              Saat istirahat tampilan Full <strong className="text-amber-300">&quot;ISTIRAHAT&quot;</strong> & kembali otomatis 1 menit sebelum jam masuk.
             </div>
           </div>
         </div>

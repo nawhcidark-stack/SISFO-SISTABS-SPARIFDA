@@ -31,12 +31,14 @@ import {
   Coffee,
   Monitor,
   ExternalLink,
-  Check
+  Check,
+  Settings
 } from 'lucide-react';
 import ScheduleKioskModal, {
-  BREAK_SCHEDULE_SUMMARY,
+  BreakScheduleSettingsModal,
   getBreakConfigForDay,
-  resolveScheduleTimeBounds
+  resolveScheduleTimeBounds,
+  useBreakScheduleConfig
 } from './ScheduleKioskModal';
 
 interface ScheduleViewProps {
@@ -94,6 +96,8 @@ export default function ScheduleView({
   const [isCopyingYear, setIsCopyingYear] = useState(false);
   const [isKioskOpen, setIsKioskOpen] = useState(false);
   const [isKioskLinkCopied, setIsKioskLinkCopied] = useState(false);
+  const [isBreakSettingsModalOpen, setIsBreakSettingsModalOpen] = useState(false);
+  const { breakSchedules, breakSummary } = useBreakScheduleConfig();
 
   const handleCopyKioskUrl = () => {
     const url = `${window.location.origin}/?page=kiosk-jadwal`;
@@ -1241,25 +1245,42 @@ export default function ScheduleView({
           </div>
         </div>
 
-        {/* JADWAL JAM ISTIRAHAT RESMI BANNER */}
+        {/* JADWAL JAM ISTIRAHAT RESMI BANNER & PENGATURAN (SENIN - SABTU) */}
         <div className="mt-5 pt-4 border-t border-slate-800/80">
-          <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 bg-slate-950/70 border border-amber-500/30 rounded-2xl p-3.5">
-            <div className="flex items-center gap-2.5">
-              <div className="w-9 h-9 rounded-xl bg-amber-500/20 border border-amber-400/40 flex items-center justify-center text-amber-300 shrink-0">
-                <Coffee size={18} />
-              </div>
-              <div>
-                <div className="text-[11px] font-black uppercase tracking-wider text-amber-300 flex items-center gap-1.5">
-                  <span>Ketentuan Jam Istirahat Jadwal Pelajaran (WIB)</span>
+          <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-3 bg-slate-950/70 border border-amber-500/30 rounded-2xl p-3.5">
+            <div className="flex items-start sm:items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5">
+                <div className="w-9 h-9 rounded-xl bg-amber-500/20 border border-amber-400/40 flex items-center justify-center text-amber-300 shrink-0">
+                  <Coffee size={18} />
                 </div>
-                <p className="text-[11px] text-slate-300 font-medium">
-                  Terintegrasi otomatis pada Matriks Jadwal & Layar KIOSK (Tampilan Full <strong className="text-amber-300">"ISTIRAHAT"</strong> & kembali 1 menit sebelum jam masuk).
-                </p>
+                <div>
+                  <div className="text-[11px] font-black uppercase tracking-wider text-amber-300 flex flex-wrap items-center gap-2">
+                    <span>Ketentuan Jam Istirahat Jadwal Pelajaran (WIB)</span>
+                    <span className="px-2 py-0.5 rounded bg-amber-500/20 border border-amber-400/30 text-amber-200 text-[9px] font-extrabold">
+                      Senin - Sabtu
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-slate-300 font-medium mt-0.5">
+                    Otomatis berlaku pada Matriks Jadwal &amp; Layar KIOSK (Hari dengan jam istirahat sama otomatis diringkas, tampil Full <strong className="text-amber-300">&quot;ISTIRAHAT&quot;</strong> &amp; kembali 1 menit sebelum masuk).
+                  </p>
+                </div>
               </div>
+
+              {(role === 'waka_kurikulum' || role === 'admin') && (
+                <button
+                  type="button"
+                  onClick={() => setIsBreakSettingsModalOpen(true)}
+                  className="px-3.5 py-2 bg-gradient-to-r from-amber-500 to-orange-500 hover:from-amber-400 hover:to-orange-400 text-slate-950 rounded-xl text-xs font-black transition-all flex items-center gap-1.5 cursor-pointer shadow-md shrink-0"
+                  title="Atur Jam Istirahat Lengkap Senin s/d Sabtu untuk Jadwal Pelajaran & Layar KIOSK"
+                >
+                  <Settings size={14} />
+                  <span>Atur Jam Istirahat (Senin - Sabtu)</span>
+                </button>
+              )}
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 shrink-0">
-              {BREAK_SCHEDULE_SUMMARY.map((brk) => (
+            <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+              {breakSummary.map((brk) => (
                 <div
                   key={brk.days}
                   className="bg-slate-900/90 border border-amber-500/30 rounded-xl px-3.5 py-2 flex items-center justify-between gap-3"
@@ -1386,7 +1407,7 @@ export default function ScheduleView({
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
               {DAYS.filter(d => selectedDayFilter === 'all' || selectedDayFilter === d).map(dayName => {
                 const daySchedules = mySchedules.filter(s => s.day === dayName).sort((a, b) => a.jamKe.localeCompare(b.jamKe, undefined, { numeric: true }));
-                const dayBreak = getBreakConfigForDay(dayName);
+                const dayBreak = getBreakConfigForDay(dayName, breakSchedules);
 
                 return (
                   <div key={dayName} className="bg-slate-50/70 border border-slate-200/80 rounded-2xl p-4 space-y-3">
@@ -1545,7 +1566,7 @@ export default function ScheduleView({
                 <tbody className="divide-y divide-slate-200 font-medium">
                   {DAYS.map((dayName, idx) => {
                     const dayItems = schedules.filter(s => s.day === dayName && s.className.trim().toUpperCase() === activeClass.trim().toUpperCase());
-                    const dayBreak = getBreakConfigForDay(dayName);
+                    const dayBreak = getBreakConfigForDay(dayName, breakSchedules);
 
                     return (
                       <tr key={dayName} className={idx % 2 === 0 ? 'bg-white' : 'bg-slate-50/60'}>
@@ -2688,6 +2709,12 @@ export default function ScheduleView({
         schedules={schedules}
         availableClasses={availableClasses}
         academicYear={academicYear}
+      />
+
+      {/* MODAL PENGATURAN JAM ISTIRAHAT (SENIN - SABTU) */}
+      <BreakScheduleSettingsModal
+        isOpen={isBreakSettingsModalOpen}
+        onClose={() => setIsBreakSettingsModalOpen(false)}
       />
     </div>
   );

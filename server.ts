@@ -9008,6 +9008,83 @@ async function startServer() {
     }
   });
 
+  // --- PENGATURAN JAM ISTIRAHAT JADWAL PELAJARAN & LAYAR KIOSK (SENIN - SABTU) ---
+  const DEFAULT_BREAK_SCHEDULES = {
+    Senin:  { day: 'Senin',  startTime: '09:40', endTime: '10:15', afterJamKe: 4 },
+    Selasa: { day: 'Selasa', startTime: '09:40', endTime: '10:15', afterJamKe: 4 },
+    Rabu:   { day: 'Rabu',   startTime: '09:40', endTime: '10:15', afterJamKe: 4 },
+    Kamis:  { day: 'Kamis',  startTime: '09:40', endTime: '10:15', afterJamKe: 4 },
+    Jumat:  { day: 'Jumat',  startTime: '08:45', endTime: '09:15', afterJamKe: 3 },
+    Sabtu:  { day: 'Sabtu',  startTime: '09:30', endTime: '10:00', afterJamKe: 3 }
+  };
+
+  app.get("/api/curriculum/break-schedule", async (req, res) => {
+    try {
+      const mysqlCfg = await getConfigFromMysql("curriculumConfig");
+      if (mysqlCfg && typeof mysqlCfg === "object") {
+        Object.assign(curriculumConfig, mysqlCfg);
+      }
+    } catch (_) {}
+
+    const stored = (curriculumConfig as any).breakSchedules;
+    const merged = {
+      ...DEFAULT_BREAK_SCHEDULES,
+      ...(stored && typeof stored === 'object' ? stored : {})
+    };
+    res.json({
+      success: true,
+      breakSchedules: merged
+    });
+  });
+
+  app.post("/api/curriculum/break-schedule", async (req, res) => {
+    try {
+      const { breakSchedules } = req.body || {};
+      if (!breakSchedules || typeof breakSchedules !== 'object') {
+        return res.status(400).json({ error: "Data pengaturan jam istirahat tidak valid." });
+      }
+
+      const validDays = ['Senin', 'Selasa', 'Rabu', 'Kamis', 'Jumat', 'Sabtu'] as const;
+      const sanitized: Record<string, any> = { ...DEFAULT_BREAK_SCHEDULES };
+
+      for (const dayKey of validDays) {
+        const item = breakSchedules[dayKey];
+        if (item && typeof item === 'object') {
+          const rawStart = String(item.startTime || DEFAULT_BREAK_SCHEDULES[dayKey].startTime).trim().replace(/\./g, ':');
+          const rawEnd = String(item.endTime || DEFAULT_BREAK_SCHEDULES[dayKey].endTime).trim().replace(/\./g, ':');
+          const afterJam = Number(item.afterJamKe);
+          sanitized[dayKey] = {
+            day: dayKey,
+            startTime: rawStart,
+            endTime: rawEnd,
+            afterJamKe: !isNaN(afterJam) && afterJam >= 1 && afterJam <= 10 ? afterJam : DEFAULT_BREAK_SCHEDULES[dayKey].afterJamKe
+          };
+        }
+      }
+
+      try {
+        const mysqlCfg = await getConfigFromMysql("curriculumConfig");
+        if (mysqlCfg && typeof mysqlCfg === "object") {
+          Object.assign(curriculumConfig, mysqlCfg);
+        }
+      } catch (_) {}
+
+      (curriculumConfig as any).breakSchedules = sanitized;
+      (curriculumConfig as any).breakSchedulesUpdatedAt = new Date().toISOString();
+
+      await saveConfigToMysql("curriculumConfig", curriculumConfig).catch(() => {});
+      saveState();
+
+      res.json({
+        success: true,
+        message: "Pengaturan Jam Istirahat (Senin - Sabtu) berhasil disimpan dan diterapkan ke Jadwal Pelajaran & Layar KIOSK.",
+        breakSchedules: sanitized
+      });
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || "Gagal menyimpan pengaturan jam istirahat." });
+    }
+  });
+
   app.get("/api/curriculum/schedules", async (req, res) => {
     const deduplicated = deduplicateClassSchedules(classSchedules);
     if (deduplicated.length !== classSchedules.length) {

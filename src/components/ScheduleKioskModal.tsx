@@ -1,10 +1,8 @@
-import React, { useState, useEffect, useMemo, useRef } from 'react';
+import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
 import { ClassSchedule, SchoolIdentity } from '../types';
 import {
   Clock,
   Calendar,
-  User,
-  BookOpen,
   Maximize2,
   Minimize2,
   X,
@@ -17,12 +15,39 @@ import {
   CheckCircle2,
   Copy,
   Check,
-  ExternalLink,
-  Timer,
   Monitor,
-  ChevronRight,
-  Pause
+  Settings,
+  Save
 } from 'lucide-react';
+
+export type SchoolDayKey = 'Senin' | 'Selasa' | 'Rabu' | 'Kamis' | 'Jumat' | 'Sabtu';
+
+export const SCHOOL_DAYS_LIST: { key: SchoolDayKey; label: string }[] = [
+  { key: 'Senin', label: 'Senin' },
+  { key: 'Selasa', label: 'Selasa' },
+  { key: 'Rabu', label: 'Rabu' },
+  { key: 'Kamis', label: 'Kamis' },
+  { key: 'Jumat', label: "Jum'at" },
+  { key: 'Sabtu', label: 'Sabtu' }
+];
+
+export interface DailyBreakItemConfig {
+  day: SchoolDayKey;
+  startTime: string;  // HH:mm e.g. '09:40'
+  endTime: string;    // HH:mm e.g. '10:15'
+  afterJamKe: number; // e.g. 4 for Senin-Kamis, 3 for Jumat/Sabtu
+}
+
+export type DailyBreakScheduleMap = Record<SchoolDayKey, DailyBreakItemConfig>;
+
+export const DEFAULT_DAILY_BREAK_SCHEDULES: DailyBreakScheduleMap = {
+  Senin:  { day: 'Senin',  startTime: '09:40', endTime: '10:15', afterJamKe: 4 },
+  Selasa: { day: 'Selasa', startTime: '09:40', endTime: '10:15', afterJamKe: 4 },
+  Rabu:   { day: 'Rabu',   startTime: '09:40', endTime: '10:15', afterJamKe: 4 },
+  Kamis:  { day: 'Kamis',  startTime: '09:40', endTime: '10:15', afterJamKe: 4 },
+  Jumat:  { day: 'Jumat',  startTime: '08:45', endTime: '09:15', afterJamKe: 3 },
+  Sabtu:  { day: 'Sabtu',  startTime: '09:30', endTime: '10:00', afterJamKe: 3 }
+};
 
 export interface BreakScheduleConfig {
   dayGroup: string;
@@ -36,11 +61,103 @@ export interface BreakScheduleConfig {
   afterJamKe: number;    // break happens after which jamKe
 }
 
-export const BREAK_SCHEDULE_SUMMARY = [
-  { days: 'Senin - Kamis', time: '09.40 - 10.15', duration: '35 Menit', note: 'Setelah Jam Ke-4' },
-  { days: "Jum'at", time: '08.45 - 09.15', duration: '30 Menit', note: 'Setelah Jam Ke-3' },
-  { days: 'Sabtu', time: '09.30 - 10.00', duration: '30 Menit', note: 'Istirahat Kegiatan Sabtu' }
-];
+export interface BreakScheduleSummaryItem {
+  days: string;          // e.g. "Senin - Kamis", "Selasa - Kamis", "Jum'at", "Sabtu"
+  dayKeys: SchoolDayKey[];
+  startTime: string;     // e.g. "09:40"
+  endTime: string;       // e.g. "10:15"
+  time: string;          // dot format: "09.40 - 10.15"
+  duration: string;      // e.g. "35 Menit"
+  durationMinutes: number;
+  afterJamKe: number;
+  note: string;
+}
+
+const BREAK_STORAGE_KEY = 'kiosk_daily_break_schedules_v1';
+const BREAK_UPDATED_EVENT = 'kiosk-break-schedule-updated';
+
+export function normalizeHHMM(timeStr?: string, fallback: string = '09:40'): string {
+  if (!timeStr) return fallback;
+  const cleaned = String(timeStr).trim().replace(/\./g, ':');
+  const parts = cleaned.split(':');
+  if (parts.length < 2) return fallback;
+  const h = parseInt(parts[0], 10);
+  const m = parseInt(parts[1], 10);
+  if (isNaN(h) || isNaN(m) || h < 0 || h > 23 || m < 0 || m > 59) return fallback;
+  return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`;
+}
+
+export function sanitizeBreakScheduleMap(
+  raw?: Partial<Record<string, Partial<DailyBreakItemConfig>>> | null
+): DailyBreakScheduleMap {
+  const result: DailyBreakScheduleMap = {
+    Senin:  { ...DEFAULT_DAILY_BREAK_SCHEDULES.Senin },
+    Selasa: { ...DEFAULT_DAILY_BREAK_SCHEDULES.Selasa },
+    Rabu:   { ...DEFAULT_DAILY_BREAK_SCHEDULES.Rabu },
+    Kamis:  { ...DEFAULT_DAILY_BREAK_SCHEDULES.Kamis },
+    Jumat:  { ...DEFAULT_DAILY_BREAK_SCHEDULES.Jumat },
+    Sabtu:  { ...DEFAULT_DAILY_BREAK_SCHEDULES.Sabtu }
+  };
+
+  if (!raw || typeof raw !== 'object') return result;
+
+  SCHOOL_DAYS_LIST.forEach(({ key }) => {
+    const item = raw[key];
+    if (item && typeof item === 'object') {
+      const def = DEFAULT_DAILY_BREAK_SCHEDULES[key];
+      const startTime = normalizeHHMM(item.startTime, def.startTime);
+      const endTime = normalizeHHMM(item.endTime, def.endTime);
+      const afterJam = Number(item.afterJamKe);
+      result[key] = {
+        day: key,
+        startTime,
+        endTime,
+        afterJamKe: !isNaN(afterJam) && afterJam >= 1 && afterJam <= 10 ? afterJam : def.afterJamKe
+      };
+    }
+  });
+
+  return result;
+}
+
+// Module-level active break schedule cache so non-hook helpers (getBreakConfigForDay, resolveScheduleTimeBounds)
+// always use the latest Waka Kurikulum break settings immediately.
+let activeDailyBreakSchedulesCache: DailyBreakScheduleMap = (() => {
+  if (typeof window !== 'undefined') {
+    try {
+      const saved = window.localStorage.getItem(BREAK_STORAGE_KEY);
+      if (saved) {
+        return sanitizeBreakScheduleMap(JSON.parse(saved));
+      }
+    } catch {
+      // ignore localStorage read errors
+    }
+  }
+  return sanitizeBreakScheduleMap(DEFAULT_DAILY_BREAK_SCHEDULES);
+})();
+
+export function getActiveDailyBreakSchedules(): DailyBreakScheduleMap {
+  return activeDailyBreakSchedulesCache;
+}
+
+export function setActiveDailyBreakSchedulesCache(
+  nextMap: Partial<DailyBreakScheduleMap>,
+  broadcast: boolean = true
+): DailyBreakScheduleMap {
+  const sanitized = sanitizeBreakScheduleMap(nextMap);
+  activeDailyBreakSchedulesCache = sanitized;
+  if (typeof window !== 'undefined') {
+    try {
+      window.localStorage.setItem(BREAK_STORAGE_KEY, JSON.stringify(sanitized));
+    } catch {
+      // ignore storage quota errors
+    }
+    if (broadcast) {
+      window.dispatchEvent(new CustomEvent(BREAK_UPDATED_EVENT, { detail: sanitized }));
+    }
+  }
+  return sanitized;
+}
 
 export function timeStringToSeconds(timeStr?: string): number | null {
   if (!timeStr) return null;
@@ -53,61 +170,215 @@ export function timeStringToSeconds(timeStr?: string): number | null {
   return h * 3600 + m * 60 + s;
 }
 
-export function getBreakConfigForDay(dayName: string): BreakScheduleConfig | null {
+/**
+ * Smart grouping of daily break schedules (Senin - Sabtu) into summary items for KIOSK & Jadwal Pelajaran:
+ * - If consecutive days share the exact same break startTime & endTime (e.g. Senin-Kamis or Selasa-Kamis),
+ *   they are grouped as "Senin - Kamis" or "Selasa - Kamis".
+ * - If a day has its own distinct break time (e.g. Senin alone, Jum'at, Sabtu), it is displayed individually.
+ */
+export function summarizeBreakSchedules(
+  scheduleMap?: Partial<DailyBreakScheduleMap> | null
+): BreakScheduleSummaryItem[] {
+  const map = scheduleMap ? sanitizeBreakScheduleMap(scheduleMap) : getActiveDailyBreakSchedules();
+
+  const groups: {
+    dayKeys: SchoolDayKey[];
+    dayLabels: string[];
+    startTime: string;
+    endTime: string;
+    afterJamKe: number;
+  }[] = [];
+
+  SCHOOL_DAYS_LIST.forEach(({ key, label }) => {
+    const cfg = map[key];
+    const startTime = normalizeHHMM(cfg.startTime, DEFAULT_DAILY_BREAK_SCHEDULES[key].startTime);
+    const endTime = normalizeHHMM(cfg.endTime, DEFAULT_DAILY_BREAK_SCHEDULES[key].endTime);
+    const prevGroup = groups[groups.length - 1];
+
+    if (prevGroup && prevGroup.startTime === startTime && prevGroup.endTime === endTime) {
+      prevGroup.dayKeys.push(key);
+      prevGroup.dayLabels.push(label);
+    } else {
+      groups.push({
+        dayKeys: [key],
+        dayLabels: [label],
+        startTime,
+        endTime,
+        afterJamKe: cfg.afterJamKe
+      });
+    }
+  });
+
+  return groups.map(g => {
+    const daysLabel =
+      g.dayLabels.length === 1
+        ? g.dayLabels[0]
+        : `${g.dayLabels[0]} - ${g.dayLabels[g.dayLabels.length - 1]}`;
+
+    const startSec = timeStringToSeconds(g.startTime) ?? 9 * 3600 + 40 * 60;
+    const endSec = timeStringToSeconds(g.endTime) ?? 10 * 3600 + 15 * 60;
+    const durationMinutes = Math.max(1, Math.round((endSec - startSec) / 60));
+    const displayDot = `${g.startTime.replace(':', '.')} - ${g.endTime.replace(':', '.')}`;
+
+    return {
+      days: daysLabel,
+      dayKeys: g.dayKeys,
+      startTime: g.startTime,
+      endTime: g.endTime,
+      time: displayDot,
+      duration: `${durationMinutes} Menit`,
+      durationMinutes,
+      afterJamKe: g.afterJamKe,
+      note: `Setelah Jam Ke-${g.afterJamKe}`
+    };
+  });
+}
+
+// Default summary export for backwards compatibility
+export const BREAK_SCHEDULE_SUMMARY: BreakScheduleSummaryItem[] = summarizeBreakSchedules(DEFAULT_DAILY_BREAK_SCHEDULES);
+
+export function resolveSchoolDayKey(dayName?: string): SchoolDayKey | null {
   const d = (dayName || '').trim().toLowerCase();
-  if (['senin', 'selasa', 'rabu', 'kamis'].includes(d)) {
-    const startSeconds = 9 * 3600 + 40 * 60; // 09:40:00
-    const endSeconds = 10 * 3600 + 15 * 60;  // 10:15:00
-    return {
-      dayGroup: 'Senin - Kamis',
-      startStr: '09:40',
-      endStr: '10:15',
-      displayDot: '09.40 - 10.15',
-      startSeconds,
-      endSeconds,
-      returnToKioskSeconds: endSeconds - 60, // 10:14:00 (1 menit sebelum jam masuk)
-      durationMinutes: 35,
-      afterJamKe: 4
-    };
-  }
-  if (d === 'jumat' || d === "jum'at") {
-    const startSeconds = 8 * 3600 + 45 * 60; // 08:45:00
-    const endSeconds = 9 * 3600 + 15 * 60;   // 09:15:00
-    return {
-      dayGroup: "Jum'at",
-      startStr: '08:45',
-      endStr: '09:15',
-      displayDot: '08.45 - 09.15',
-      startSeconds,
-      endSeconds,
-      returnToKioskSeconds: endSeconds - 60, // 09:14:00 (1 menit sebelum jam masuk)
-      durationMinutes: 30,
-      afterJamKe: 3
-    };
-  }
-  if (d === 'sabtu') {
-    const startSeconds = 9 * 3600 + 30 * 60; // 09:30:00
-    const endSeconds = 10 * 3600 + 0 * 60;   // 10:00:00
-    return {
-      dayGroup: 'Sabtu',
-      startStr: '09:30',
-      endStr: '10:00',
-      displayDot: '09.30 - 10.00',
-      startSeconds,
-      endSeconds,
-      returnToKioskSeconds: endSeconds - 60, // 09:59:00 (1 menit sebelum jam masuk)
-      durationMinutes: 30,
-      afterJamKe: 3
-    };
-  }
+  if (d === 'senin') return 'Senin';
+  if (d === 'selasa') return 'Selasa';
+  if (d === 'rabu') return 'Rabu';
+  if (d === 'kamis') return 'Kamis';
+  if (d === 'jumat' || d === "jum'at") return 'Jumat';
+  if (d === 'sabtu') return 'Sabtu';
   return null;
+}
+
+export function getBreakConfigForDay(
+  dayName: string,
+  customMap?: Partial<DailyBreakScheduleMap> | null
+): BreakScheduleConfig | null {
+  const dayKey = resolveSchoolDayKey(dayName);
+  if (!dayKey) return null;
+
+  const map = customMap ? sanitizeBreakScheduleMap(customMap) : getActiveDailyBreakSchedules();
+  const item = map[dayKey];
+  if (!item) return null;
+
+  const startStr = normalizeHHMM(item.startTime, DEFAULT_DAILY_BREAK_SCHEDULES[dayKey].startTime);
+  const endStr = normalizeHHMM(item.endTime, DEFAULT_DAILY_BREAK_SCHEDULES[dayKey].endTime);
+  const startSeconds = timeStringToSeconds(startStr) ?? 9 * 3600 + 40 * 60;
+  const endSeconds = timeStringToSeconds(endStr) ?? 10 * 3600 + 15 * 60;
+  const durationMinutes = Math.max(1, Math.round((endSeconds - startSeconds) / 60));
+  const displayDot = `${startStr.replace(':', '.')} - ${endStr.replace(':', '.')}`;
+
+  // Find which summarized group this day belongs to (e.g. "Senin - Kamis", "Selasa - Kamis", "Jum'at", "Sabtu")
+  const summaryGroups = summarizeBreakSchedules(map);
+  const matchedGroup = summaryGroups.find(g => g.dayKeys.includes(dayKey));
+  const fallbackLabel = SCHOOL_DAYS_LIST.find(d => d.key === dayKey)?.label || dayKey;
+
+  return {
+    dayGroup: matchedGroup ? matchedGroup.days : fallbackLabel,
+    startStr,
+    endStr,
+    displayDot,
+    startSeconds,
+    endSeconds,
+    returnToKioskSeconds: Math.max(startSeconds, endSeconds - 60), // 1 menit sebelum jam masuk
+    durationMinutes,
+    afterJamKe: item.afterJamKe
+  };
+}
+
+/**
+ * Shared React hook to read, synchronize, and update Jam Istirahat (Senin - Sabtu)
+ * across ScheduleView, WakaKurikulumPanel, and ScheduleKioskModal.
+ */
+export function useBreakScheduleConfig() {
+  const [breakSchedules, setBreakSchedules] = useState<DailyBreakScheduleMap>(() => getActiveDailyBreakSchedules());
+  const [isLoading, setIsLoading] = useState<boolean>(false);
+  const [isSaving, setIsSaving] = useState<boolean>(false);
+
+  const refreshBreakSchedules = useCallback(async () => {
+    setIsLoading(true);
+    try {
+      const res = await fetch(`/api/curriculum/break-schedule?_t=${Date.now()}`);
+      if (res.ok) {
+        const data = await res.json();
+        if (data && data.breakSchedules) {
+          const updated = setActiveDailyBreakSchedulesCache(data.breakSchedules, false);
+          setBreakSchedules(updated);
+        }
+      }
+    } catch {
+      // keep cached breakSchedules if offline
+    } finally {
+      setIsLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    refreshBreakSchedules();
+  }, [refreshBreakSchedules]);
+
+  useEffect(() => {
+    const handleUpdate = (e: Event) => {
+      const customEvt = e as CustomEvent<DailyBreakScheduleMap>;
+      if (customEvt.detail) {
+        setBreakSchedules(sanitizeBreakScheduleMap(customEvt.detail));
+      } else {
+        setBreakSchedules(getActiveDailyBreakSchedules());
+      }
+    };
+    window.addEventListener(BREAK_UPDATED_EVENT, handleUpdate);
+    return () => window.removeEventListener(BREAK_UPDATED_EVENT, handleUpdate);
+  }, []);
+
+  const saveBreakSchedules = useCallback(async (nextMap: DailyBreakScheduleMap) => {
+    setIsSaving(true);
+    const sanitized = setActiveDailyBreakSchedulesCache(nextMap, true);
+    setBreakSchedules(sanitized);
+    try {
+      const res = await fetch('/api/curriculum/break-schedule', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ breakSchedules: sanitized })
+      });
+      if (res.ok) {
+        const data = await res.json();
+        if (data && data.breakSchedules) {
+          const serverSanitized = setActiveDailyBreakSchedulesCache(data.breakSchedules, true);
+          setBreakSchedules(serverSanitized);
+        }
+        return { success: true, message: data?.message || 'Pengaturan Jam Istirahat berhasil disimpan.' };
+      }
+      return { success: false, message: 'Tersimpan secara lokal, namun gagal sinkron ke server.' };
+    } catch {
+      return { success: true, message: 'Pengaturan Jam Istirahat berhasil diterapkan.' };
+    } finally {
+      setIsSaving(false);
+    }
+  }, []);
+
+  const resetBreakSchedules = useCallback(async () => {
+    return saveBreakSchedules(DEFAULT_DAILY_BREAK_SCHEDULES);
+  }, [saveBreakSchedules]);
+
+  const breakSummary = useMemo(() => summarizeBreakSchedules(breakSchedules), [breakSchedules]);
+
+  return {
+    breakSchedules,
+    breakSummary,
+    isLoading,
+    isSaving,
+    saveBreakSchedules,
+    resetBreakSchedules,
+    refreshBreakSchedules
+  };
 }
 
 /**
  * Fallback/default start & end time for a schedule item if startTime/endTime are missing
- * or if Senin schedule needs alignment with break times.
+ * or if schedule needs alignment with break times.
  */
-export function resolveScheduleTimeBounds(sch: ClassSchedule): {
+export function resolveScheduleTimeBounds(
+  sch: ClassSchedule,
+  customBreakMap?: Partial<DailyBreakScheduleMap> | null
+): {
   startStr: string;
   endStr: string;
   startSec: number;
@@ -117,6 +388,7 @@ export function resolveScheduleTimeBounds(sch: ClassSchedule): {
   const dayLower = (sch.day || '').trim().toLowerCase();
   const rawStart = (sch.startTime || '').trim().replace(/\./g, ':');
   const rawEnd = (sch.endTime || '').trim().replace(/\./g, ':');
+  const dayBreak = getBreakConfigForDay(sch.day, customBreakMap);
 
   // Parse jamKe range
   const cleanedJam = String(sch.jamKe || '1').replace(/[^0-9-]/g, '');
@@ -139,10 +411,6 @@ export function resolveScheduleTimeBounds(sch: ClassSchedule): {
     }
   }
 
-  // Standard slot table aligned with requested break times:
-  // Senin-Kamis: Jam 1-4 (07:00 - 09:40), Istirahat (09:40 - 10:15), Jam 5-7 (10:15 - 12:15)
-  // Jumat: Jam 1-3 (07:00 - 08:45), Istirahat (08:45 - 09:15), Jam 4-5 (09:15 - 10:25)
-  // Sabtu: Jam 1-3 (07:00 - 09:30), Istirahat (09:30 - 10:00), Jam 4-5 (10:00 - 10:50)
   const getSlotStartEnd = (day: string, jamNum: number): { s: string; e: string } => {
     if (day === 'jumat' || day === "jum'at") {
       const map: Record<number, { s: string; e: string }> = {
@@ -187,7 +455,7 @@ export function resolveScheduleTimeBounds(sch: ClassSchedule): {
   let startStr = rawStart || getSlotStartEnd(dayLower, jStart).s;
   let endStr = rawEnd || getSlotStartEnd(dayLower, jEnd).e;
 
-  // Normalize Senin legacy CSV times (07:15-09:55 / 10:30-12:30) so break 09:40 - 10:15 is strictly respected
+  // Normalize Senin-Kamis legacy CSV times (07:15-09:55 / 10:30-12:30)
   if (['senin', 'selasa', 'rabu', 'kamis'].includes(dayLower)) {
     if (jEnd === 4 && (endStr === '09:55' || endStr === '09:45')) {
       endStr = '09:40';
@@ -227,6 +495,23 @@ export function resolveScheduleTimeBounds(sch: ClassSchedule): {
     }
   }
 
+  // Align boundary periods with custom break schedule if customized by Waka Kurikulum
+  if (dayBreak) {
+    if (jEnd === dayBreak.afterJamKe) {
+      endStr = dayBreak.startStr;
+    }
+    if (jStart === dayBreak.afterJamKe + 1) {
+      const origStartSec = timeStringToSeconds(startStr) ?? dayBreak.endSeconds;
+      const origEndSec = timeStringToSeconds(endStr) ?? (dayBreak.endSeconds + 40 * 60);
+      const slotDur = Math.max(25 * 60, origEndSec - origStartSec);
+      startStr = dayBreak.endStr;
+      const newEndSec = dayBreak.endSeconds + slotDur;
+      const nh = Math.floor(newEndSec / 3600) % 24;
+      const nm = Math.floor((newEndSec % 3600) / 60);
+      endStr = `${String(nh).padStart(2, '0')}:${String(nm).padStart(2, '0')}`;
+    }
+  }
+
   const startSec = timeStringToSeconds(startStr) ?? 7 * 3600;
   const endSec = timeStringToSeconds(endStr) ?? 8 * 3600 + 20 * 60;
   const durationMinutes = Math.max(1, Math.round((endSec - startSec) / 60));
@@ -249,6 +534,318 @@ export function formatCountdownHMS(totalSeconds: number): string {
     return `${String(hrs).padStart(2, '0')}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
   }
   return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+}
+
+/**
+ * Reusable Modal for configuring Jam Istirahat Lengkap (Senin - Sabtu)
+ * from Jadwal Pelajaran, Waka Kurikulum, or KIOSK screen.
+ */
+interface BreakScheduleSettingsModalProps {
+  isOpen: boolean;
+  onClose: () => void;
+}
+
+export function BreakScheduleSettingsModal({ isOpen, onClose }: BreakScheduleSettingsModalProps) {
+  const { breakSchedules, isSaving, saveBreakSchedules } = useBreakScheduleConfig();
+  const [draft, setDraft] = useState<DailyBreakScheduleMap>(() => sanitizeBreakScheduleMap(breakSchedules));
+  const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+
+  useEffect(() => {
+    if (isOpen) {
+      setDraft(sanitizeBreakScheduleMap(breakSchedules));
+      setFeedback(null);
+    }
+  }, [isOpen, breakSchedules]);
+
+  const draftSummary = useMemo(() => summarizeBreakSchedules(draft), [draft]);
+
+  if (!isOpen) return null;
+
+  const handleDayChange = (dayKey: SchoolDayKey, field: 'startTime' | 'endTime' | 'afterJamKe', value: string | number) => {
+    setDraft(prev => ({
+      ...prev,
+      [dayKey]: {
+        ...prev[dayKey],
+        [field]: field === 'afterJamKe' ? Number(value) : String(value)
+      }
+    }));
+  };
+
+  const handleCopyRange = (sourceDay: SchoolDayKey, targetDays: SchoolDayKey[], label: string) => {
+    const src = draft[sourceDay];
+    setDraft(prev => {
+      const next = { ...prev };
+      targetDays.forEach(d => {
+        next[d] = {
+          ...next[d],
+          startTime: src.startTime,
+          endTime: src.endTime,
+          afterJamKe: src.afterJamKe
+        };
+      });
+      return next;
+    });
+    setFeedback({
+      type: 'success',
+      text: `Waktu istirahat ${label} disamakan dengan hari ${sourceDay} (${src.startTime.replace(':', '.')} - ${src.endTime.replace(':', '.')} WIB).`
+    });
+  };
+
+  const handleResetDefault = () => {
+    setDraft(sanitizeBreakScheduleMap(DEFAULT_DAILY_BREAK_SCHEDULES));
+    setFeedback({
+      type: 'success',
+      text: 'Dikembalikan ke pengaturan standar (Senin-Kamis 09.40-10.15, Jum\'at 08.45-09.15, Sabtu 09.30-10.00). Klik Simpan untuk menerapkan.'
+    });
+  };
+
+  const handleSave = async (e: React.FormEvent) => {
+    e.preventDefault();
+    // Validate start < end for all 6 days
+    for (const { key, label } of SCHOOL_DAYS_LIST) {
+      const item = draft[key];
+      const sSec = timeStringToSeconds(item.startTime);
+      const eSec = timeStringToSeconds(item.endTime);
+      if (sSec === null || eSec === null || eSec <= sSec) {
+        setFeedback({
+          type: 'error',
+          text: `Waktu selesai istirahat hari ${label} harus lebih besar dari waktu mulai.`
+        });
+        return;
+      }
+    }
+
+    const res = await saveBreakSchedules(draft);
+    setFeedback({
+      type: res.success ? 'success' : 'error',
+      text: res.message
+    });
+    if (res.success) {
+      setTimeout(() => {
+        onClose();
+      }, 900);
+    }
+  };
+
+  return (
+    <div className="fixed inset-0 z-[10050] bg-slate-950/80 backdrop-blur-sm flex items-center justify-center p-3 sm:p-5 overflow-y-auto">
+      <div className="bg-slate-900 border border-slate-700/90 text-white rounded-3xl max-w-4xl w-full shadow-2xl overflow-hidden my-auto">
+        {/* Modal Header */}
+        <div className="bg-gradient-to-r from-slate-900 via-amber-950/40 to-slate-900 border-b border-slate-800 px-5 py-4 flex items-center justify-between gap-3">
+          <div className="flex items-center gap-3">
+            <div className="w-10 h-10 rounded-2xl bg-amber-500/20 border border-amber-400/40 flex items-center justify-center text-amber-300 shrink-0">
+              <Coffee size={20} />
+            </div>
+            <div>
+              <h3 className="text-base sm:text-lg font-black text-white flex items-center gap-2">
+                <span>Pengaturan Jam Istirahat Jadwal Pelajaran & Layar KIOSK</span>
+              </h3>
+              <p className="text-xs text-slate-300">
+                Atur jam istirahat lengkap <strong className="text-amber-300">Senin s/d Sabtu</strong>. Di Layar KIOSK otomatis tampil berupa ringkasan hari yang memiliki jam sama.
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            className="p-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white transition-all cursor-pointer"
+          >
+            <X size={18} />
+          </button>
+        </div>
+
+        <form onSubmit={handleSave} className="p-5 space-y-5 max-h-[82vh] overflow-y-auto">
+          {/* Quick Helper Buttons */}
+          <div className="flex flex-wrap items-center justify-between gap-2 bg-slate-950/70 border border-slate-800 rounded-2xl p-3">
+            <div className="text-xs font-bold text-slate-300 flex items-center gap-1.5">
+              <Sparkles size={14} className="text-amber-400" />
+              <span>Salin Cepat Waktu Istirahat:</span>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => handleCopyRange('Senin', ['Selasa', 'Rabu', 'Kamis'], 'Senin - Kamis')}
+                className="px-3 py-1.5 rounded-xl bg-indigo-600/25 hover:bg-indigo-600/40 border border-indigo-400/40 text-indigo-200 text-xs font-extrabold transition-all cursor-pointer"
+              >
+                Samakan Senin - Kamis (Ikuti Senin)
+              </button>
+              <button
+                type="button"
+                onClick={() => handleCopyRange('Selasa', ['Rabu', 'Kamis'], 'Selasa - Kamis')}
+                className="px-3 py-1.5 rounded-xl bg-teal-600/25 hover:bg-teal-600/40 border border-teal-400/40 text-teal-200 text-xs font-extrabold transition-all cursor-pointer"
+              >
+                Samakan Selasa - Kamis (Ikuti Selasa)
+              </button>
+              <button
+                type="button"
+                onClick={handleResetDefault}
+                className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-300 text-xs font-bold transition-all cursor-pointer flex items-center gap-1.5"
+              >
+                <RotateCcw size={12} />
+                <span>Reset Standar</span>
+              </button>
+            </div>
+          </div>
+
+          {feedback && (
+            <div className={`p-3.5 rounded-2xl border text-xs font-bold flex items-center justify-between gap-2 ${
+              feedback.type === 'success'
+                ? 'bg-emerald-950/70 border-emerald-500/40 text-emerald-200'
+                : 'bg-rose-950/70 border-rose-500/40 text-rose-200'
+            }`}>
+              <div className="flex items-center gap-2">
+                <CheckCircle2 size={15} className={feedback.type === 'success' ? 'text-emerald-400' : 'text-rose-400'} />
+                <span>{feedback.text}</span>
+              </div>
+              <button type="button" onClick={() => setFeedback(null)} className="text-slate-400 hover:text-white">
+                <X size={14} />
+              </button>
+            </div>
+          )}
+
+          {/* Per-Day Table (Senin - Sabtu) */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+            {SCHOOL_DAYS_LIST.map(({ key, label }) => {
+              const item = draft[key];
+              const sSec = timeStringToSeconds(item.startTime) ?? 0;
+              const eSec = timeStringToSeconds(item.endTime) ?? 0;
+              const durMin = Math.max(0, Math.round((eSec - sSec) / 60));
+              const returnSec = Math.max(sSec, eSec - 60);
+              const retH = Math.floor(returnSec / 3600);
+              const retM = Math.floor((returnSec % 3600) / 60);
+              const returnTimeStr = `${String(retH).padStart(2, '0')}:${String(retM).padStart(2, '0')}`;
+
+              return (
+                <div
+                  key={key}
+                  className="bg-slate-950/80 border border-slate-800 hover:border-amber-500/40 rounded-2xl p-3.5 space-y-3 transition-all"
+                >
+                  <div className="flex items-center justify-between border-b border-slate-800 pb-2">
+                    <span className="font-black text-sm text-amber-300 flex items-center gap-1.5">
+                      <Calendar size={14} className="text-amber-400" />
+                      <span>Hari {label}</span>
+                    </span>
+                    <span className={`px-2 py-0.5 rounded-lg text-[10px] font-extrabold ${
+                      durMin > 0
+                        ? 'bg-amber-500/20 border border-amber-500/30 text-amber-300'
+                        : 'bg-rose-500/20 border border-rose-500/30 text-rose-300'
+                    }`}>
+                      {durMin > 0 ? `${durMin} Menit` : 'Waktu Tidak Valid'}
+                    </span>
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-2.5">
+                    <div>
+                      <label className="block text-[10px] font-extrabold uppercase text-slate-400 mb-1">
+                        Mulai (WIB)
+                      </label>
+                      <input
+                        type="time"
+                        value={item.startTime}
+                        onChange={(e) => handleDayChange(key, 'startTime', e.target.value)}
+                        className="w-full bg-slate-900 border border-slate-700 rounded-xl px-2.5 py-1.5 text-xs font-mono font-black text-white focus:outline-none focus:border-amber-400"
+                        required
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[10px] font-extrabold uppercase text-slate-400 mb-1">
+                        Selesai / Masuk
+                      </label>
+                      <input
+                        type="time"
+                        value={item.endTime}
+                        onChange={(e) => handleDayChange(key, 'endTime', e.target.value)}
+                        className="w-full bg-slate-900 border border-slate-700 rounded-xl px-2.5 py-1.5 text-xs font-mono font-black text-white focus:outline-none focus:border-amber-400"
+                        required
+                      />
+                    </div>
+                  </div>
+
+                  <div className="flex items-center justify-between gap-2 pt-1">
+                    <label className="text-[10px] font-bold text-slate-400">
+                      Posisi Istirahat:
+                    </label>
+                    <select
+                      value={item.afterJamKe}
+                      onChange={(e) => handleDayChange(key, 'afterJamKe', Number(e.target.value))}
+                      className="bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 text-[11px] font-extrabold text-amber-200 focus:outline-none focus:border-amber-400 cursor-pointer"
+                    >
+                      {[1, 2, 3, 4, 5, 6, 7, 8].map(n => (
+                        <option key={n} value={n}>Setelah Jam Ke-{n}</option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div className="text-[10px] text-slate-400 font-medium bg-slate-900/90 rounded-lg px-2.5 py-1.5 flex items-center justify-between">
+                    <span>Kembali ke KIOSK (-1 mnt):</span>
+                    <span className="font-mono font-extrabold text-teal-300">{returnTimeStr} WIB</span>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+
+          {/* LIVE PREVIEW OF KIOSK SUMMARY */}
+          <div className="bg-slate-950/90 border border-amber-500/40 rounded-2xl p-4 space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="text-xs font-black uppercase tracking-wider text-amber-300 flex items-center gap-1.5">
+                <Monitor size={14} className="text-amber-400" />
+                <span>Pratinjau Tampilan Ringkasan di Layar KIOSK & Jadwal Pelajaran ({draftSummary.length} Kelompok):</span>
+              </div>
+              <span className="text-[11px] text-slate-400 font-semibold">
+                Hari berurutan dengan jam sama otomatis digabung (misal: Senin - Kamis atau Selasa - Kamis)
+              </span>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-2.5">
+              {draftSummary.map((item) => (
+                <div
+                  key={item.days}
+                  className="bg-slate-900 border border-amber-500/30 rounded-xl px-3.5 py-2.5 flex items-center justify-between gap-2"
+                >
+                  <div>
+                    <div className="text-[10px] font-black uppercase tracking-wider text-amber-400">
+                      {item.days}
+                    </div>
+                    <div className="text-xs sm:text-sm font-black font-mono text-white mt-0.5">
+                      {item.time} WIB
+                    </div>
+                  </div>
+                  <div className="text-right">
+                    <span className="px-2 py-0.5 rounded-md bg-amber-500/20 border border-amber-500/30 text-amber-300 text-[10px] font-extrabold block">
+                      {item.duration}
+                    </span>
+                    <span className="text-[9px] text-slate-400 font-bold block mt-0.5">
+                      {item.note}
+                    </span>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+
+          {/* Footer Actions */}
+          <div className="flex flex-wrap items-center justify-end gap-2.5 pt-2 border-t border-slate-800">
+            <button
+              type="button"
+              onClick={onClose}
+              className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-bold transition-all cursor-pointer"
+            >
+              Batal
+            </button>
+            <button
+              type="submit"
+              disabled={isSaving}
+              className="px-5 py-2 rounded-xl bg-gradient-to-r from-amber-500 to-orange-500 hover:from-amber-400 hover:to-orange-400 text-slate-950 text-xs font-black transition-all flex items-center gap-2 cursor-pointer shadow-lg disabled:opacity-50"
+            >
+              <Save size={15} />
+              <span>{isSaving ? 'Menyimpan...' : 'Simpan & Terapkan ke Jadwal & KIOSK'}</span>
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+  );
 }
 
 interface ScheduleKioskModalProps {
@@ -348,6 +945,9 @@ export default function ScheduleKioskModal({
   const containerRef = useRef<HTMLDivElement | null>(null);
   const [isFullscreen, setIsFullscreen] = useState<boolean>(false);
   const [now, setNow] = useState<Date>(() => new Date());
+  const [isBreakSettingsOpen, setIsBreakSettingsOpen] = useState<boolean>(false);
+
+  const { breakSchedules, breakSummary } = useBreakScheduleConfig();
 
   const wibNow = useMemo(() => getWibDateTimeParts(now), [now]);
 
@@ -408,7 +1008,7 @@ export default function ScheduleKioskModal({
     setIsSimRunning(true);
     setOverrideEndedScreen(false);
 
-    const breakCfg = getBreakConfigForDay(dayToUse);
+    const breakCfg = getBreakConfigForDay(dayToUse, breakSchedules);
     if (mode === 'kbm') {
       // Set time in the middle of morning class before break
       if (dayToUse === 'Jumat') {
@@ -419,8 +1019,9 @@ export default function ScheduleKioskModal({
         setSimTimeSeconds(8 * 3600 + 40 * 60); // 08:40:00 WIB (Jam Ke 3-4)
       }
     } else if (mode === 'break_full' && breakCfg) {
-      // Set time 5 minutes after break starts
-      setSimTimeSeconds(breakCfg.startSeconds + 5 * 60);
+      // Set time 5 minutes after break starts (or midpoint if short break)
+      const offset = Math.min(5 * 60, Math.max(30, Math.floor((breakCfg.returnToKioskSeconds - breakCfg.startSeconds) / 2)));
+      setSimTimeSeconds(breakCfg.startSeconds + offset);
     } else if (mode === 'one_min_before_entry' && breakCfg) {
       // Set time 55 seconds before break ends (within the 1-minute before entry window!)
       setSimTimeSeconds(breakCfg.endSeconds - 55);
@@ -466,8 +1067,11 @@ export default function ScheduleKioskModal({
     return wibNow.fullDateText;
   }, [wibNow.fullDateText]);
 
-  // Break status evaluation
-  const breakConfig = useMemo(() => getBreakConfigForDay(effectiveDayName), [effectiveDayName]);
+  // Break status evaluation using configured breakSchedules (Senin - Sabtu)
+  const breakConfig = useMemo(
+    () => getBreakConfigForDay(effectiveDayName, breakSchedules),
+    [effectiveDayName, breakSchedules]
+  );
 
   const breakState = useMemo(() => {
     if (!breakConfig) {
@@ -486,9 +1090,6 @@ export default function ScheduleKioskModal({
 
     // Crucial Requirement:
     // "Saat Jam Istirahat tampilan Full teks: "ISTIRAHAT" 1 menit sebelum Jam masuk layar kembali ke tampilan utama layar KIOSK."
-    // Meaning:
-    // - From breakStart up to (breakEnd - 60s): show Full screen text "ISTIRAHAT"
-    // - During the last 60 seconds before breakEnd ([breakEnd - 60s, breakEnd)): return to main KIOSK screen!
     const isFullIstirahatScreen = cur >= breakConfig.startSeconds && cur < breakConfig.returnToKioskSeconds;
     const isOneMinuteBeforeEntry = cur >= breakConfig.returnToKioskSeconds && cur < breakConfig.endSeconds;
     const secondsUntilReturnToMain = isFullIstirahatScreen ? (breakConfig.returnToKioskSeconds - cur) : 0;
@@ -529,7 +1130,7 @@ export default function ScheduleKioskModal({
     return schedules
       .filter(s => (s.day || '').trim().toLowerCase() === targetDayLower)
       .map(sch => {
-        const bounds = resolveScheduleTimeBounds(sch);
+        const bounds = resolveScheduleTimeBounds(sch, breakSchedules);
         const cur = effectiveSecondsOfDay;
 
         const isActiveNow =
@@ -558,7 +1159,7 @@ export default function ScheduleKioskModal({
           progressPercent
         };
       });
-  }, [schedules, effectiveDayName, effectiveSecondsOfDay, breakState.isBreakWindow]);
+  }, [schedules, effectiveDayName, effectiveSecondsOfDay, breakState.isBreakWindow, breakSchedules]);
 
   // Per-class active / next session cards for the main KIOSK screen
   const classKioskCards = useMemo(() => {
@@ -765,10 +1366,15 @@ export default function ScheduleKioskModal({
         <div className="flex items-center gap-1.5 flex-wrap">
           {/* Break Schedule Badge */}
           {breakConfig && (
-            <div className="hidden 2xl:flex items-center gap-1.5 bg-amber-500/15 border border-amber-500/30 text-amber-300 px-2.5 py-1 rounded-xl text-[10px] font-black">
+            <button
+              type="button"
+              onClick={() => setIsBreakSettingsOpen(true)}
+              className="hidden 2xl:flex items-center gap-1.5 bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/30 text-amber-300 px-2.5 py-1 rounded-xl text-[10px] font-black transition-all cursor-pointer"
+              title="Klik untuk Mengatur Jam Istirahat (Senin - Sabtu)"
+            >
               <Coffee size={12} />
               <span>Istirahat {effectiveDisplayDay}: {breakConfig.displayDot} WIB</span>
-            </div>
+            </button>
           )}
 
           {/* Mode Simulation Selector */}
@@ -863,6 +1469,16 @@ export default function ScheduleKioskModal({
               <option key={d} value={d}>{d === 'Jumat' ? "Jum'at" : d}</option>
             ))}
           </select>
+
+          <button
+            type="button"
+            onClick={() => setIsBreakSettingsOpen(true)}
+            className="px-2.5 py-1.5 bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/40 text-amber-300 rounded-xl text-[10px] font-extrabold transition-all cursor-pointer flex items-center gap-1"
+            title="Pengaturan Jam Istirahat (Senin - Sabtu)"
+          >
+            <Settings size={12} />
+            <span className="hidden sm:inline">Atur Istirahat</span>
+          </button>
 
           <button
             type="button"
@@ -962,17 +1578,23 @@ export default function ScheduleKioskModal({
               </div>
             </div>
 
-            <div className="grid grid-cols-3 gap-3 text-left">
-              {BREAK_SCHEDULE_SUMMARY.map((item) => (
+            {/* DYNAMIC SUMMARIZED BREAK SCHEDULE CARDS */}
+            <div
+              className="grid gap-3 text-left"
+              style={{
+                gridTemplateColumns: `repeat(${Math.min(6, Math.max(1, breakSummary.length))}, minmax(0, 1fr))`
+              }}
+            >
+              {breakSummary.map((item) => (
                 <div
                   key={item.days}
-                  className="bg-slate-900/80 border border-slate-800 rounded-2xl p-3 flex items-center justify-between"
+                  className="bg-slate-900/80 border border-slate-800 rounded-2xl p-3 flex items-center justify-between gap-2"
                 >
                   <div>
                     <div className="text-[10px] font-black uppercase tracking-wider text-amber-400">{item.days}</div>
                     <div className="text-xs sm:text-sm font-black text-white mt-0.5">{item.time} WIB</div>
                   </div>
-                  <span className="px-2 py-0.5 rounded-lg bg-amber-500/15 border border-amber-500/30 text-amber-300 text-[11px] font-extrabold">
+                  <span className="px-2 py-0.5 rounded-lg bg-amber-500/15 border border-amber-500/30 text-amber-300 text-[11px] font-extrabold shrink-0">
                     {item.duration}
                   </span>
                 </div>
@@ -1233,25 +1855,31 @@ export default function ScheduleKioskModal({
             ))}
           </div>
 
-          {/* COMPACT BOTTOM FOOTER: JADWAL JAM ISTIRAHAT RESMI */}
+          {/* COMPACT BOTTOM FOOTER: RINGKASAN JADWAL JAM ISTIRAHAT RESMI */}
           <div className="bg-slate-900/90 border border-slate-800 rounded-xl px-3 py-1.5 flex flex-wrap items-center justify-between gap-2 text-[11px] shrink-0">
             <div className="flex items-center gap-2 font-black text-amber-300">
               <Coffee size={13} />
               <span>JADWAL JAM ISTIRAHAT (WIB):</span>
             </div>
             <div className="flex flex-wrap items-center gap-3">
-              {BREAK_SCHEDULE_SUMMARY.map(b => (
+              {breakSummary.map(b => (
                 <span key={b.days} className="text-slate-300 font-bold">
                   <strong className="text-amber-300">{b.days}:</strong> <span className="font-mono text-white">{b.time}</span> ({b.duration})
                 </span>
               ))}
             </div>
             <div className="text-[10px] text-slate-400 font-semibold hidden xl:block">
-              Saat istirahat tampilan Full <strong className="text-amber-300">&quot;ISTIRAHAT&quot;</strong> & kembali otomatis 1 menit sebelum jam masuk.
+              Saat istirahat tampilan Full <strong className="text-amber-300">&quot;ISTIRAHAT&quot;</strong> &amp; kembali otomatis 1 menit sebelum jam masuk.
             </div>
           </div>
         </div>
       )}
+
+      {/* MODAL PENGATURAN JAM ISTIRAHAT (SENIN - SABTU) */}
+      <BreakScheduleSettingsModal
+        isOpen={isBreakSettingsOpen}
+        onClose={() => setIsBreakSettingsOpen(false)}
+      />
     </div>
   );
 }

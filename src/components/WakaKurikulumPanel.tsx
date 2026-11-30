@@ -50,9 +50,13 @@ import {
   PanelLeftClose,
   PanelLeftOpen,
   Monitor,
-  Coffee
+  Coffee,
+  Settings
 } from 'lucide-react';
-import ScheduleKioskModal, { BREAK_SCHEDULE_SUMMARY } from './ScheduleKioskModal';
+import ScheduleKioskModal, {
+  BreakScheduleSettingsModal,
+  useBreakScheduleConfig
+} from './ScheduleKioskModal';
 import * as XLSX from 'xlsx';
 import { CurriculumTpDescription, SharedLearningObjective } from '../types';
 import {
@@ -273,6 +277,8 @@ export default function WakaKurikulumPanel({
   const [showMoreMenu, setShowMoreMenu] = useState<boolean>(false);
   const [isScheduleKioskOpen, setIsScheduleKioskOpen] = useState<boolean>(false);
   const [isKioskUrlCopied, setIsKioskUrlCopied] = useState<boolean>(false);
+  const [isBreakSettingsModalOpen, setIsBreakSettingsModalOpen] = useState<boolean>(false);
+  const { breakSummary } = useBreakScheduleConfig();
 
   const handleCopyKioskDirectLink = () => {
     const url = `${window.location.origin}/?page=kiosk-jadwal`;
@@ -3382,15 +3388,26 @@ export default function WakaKurikulumPanel({
               </div>
               <div className="text-[11px] text-slate-300 mt-0.5 flex flex-wrap items-center gap-x-3 gap-y-1">
                 <span>Link Langsung: <code className="text-teal-300 font-mono bg-slate-900 px-1.5 py-0.5 rounded">{typeof window !== 'undefined' ? `${window.location.origin}/?page=kiosk-jadwal` : '/?page=kiosk-jadwal'}</code></span>
-                <span className="text-amber-300 font-bold flex items-center gap-1">
+                <span className="text-amber-300 font-bold flex items-center gap-1 flex-wrap">
                   <Coffee size={11} />
-                  Jam Istirahat: Senin-Kamis (09.40 - 10.15) • Jum&apos;at (08.45 - 09.15) • Sabtu (09.30 - 10.00)
+                  <span>
+                    Jam Istirahat: {breakSummary.map(b => `${b.days} (${b.time})`).join(' • ')}
+                  </span>
                 </span>
               </div>
             </div>
           </div>
 
           <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => setIsBreakSettingsModalOpen(true)}
+              className="px-3.5 py-2 bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/40 text-amber-300 rounded-xl text-xs font-extrabold transition-all flex items-center gap-1.5 cursor-pointer"
+              title="Pengaturan Jam Istirahat Jadwal Pelajaran & Layar KIOSK (Senin - Sabtu)"
+            >
+              <Settings size={14} />
+              <span>Atur Jam Istirahat (Senin - Sabtu)</span>
+            </button>
             <button
               type="button"
               onClick={() => setIsScheduleKioskOpen(true)}
@@ -8179,6 +8196,12 @@ export default function WakaKurikulumPanel({
         availableClasses={availableClasses}
         schoolIdentity={schoolIdentity}
         academicYear={selectedAcademicYear === 'all' ? (globalAcademicYear || schoolIdentity?.activeAcademicYear || '2026/2027') : selectedAcademicYear}
+      />
+
+      {/* MODAL PENGATURAN JAM ISTIRAHAT (SENIN - SABTU) */}
+      <BreakScheduleSettingsModal
+        isOpen={isBreakSettingsModalOpen}
+        onClose={() => setIsBreakSettingsModalOpen(false)}
       />
     </div>
   );

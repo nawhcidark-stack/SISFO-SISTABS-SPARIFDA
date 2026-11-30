@@ -48,8 +48,11 @@ import {
   ChevronRight,
   ListFilter,
   PanelLeftClose,
-  PanelLeftOpen
+  PanelLeftOpen,
+  Monitor,
+  Coffee
 } from 'lucide-react';
+import ScheduleKioskModal, { BREAK_SCHEDULE_SUMMARY } from './ScheduleKioskModal';
 import * as XLSX from 'xlsx';
 import { CurriculumTpDescription, SharedLearningObjective } from '../types';
 import {
@@ -268,6 +271,16 @@ export default function WakaKurikulumPanel({
   const [raporSubTab, setRaporSubTab] = useState<'tengah_semester' | 'akhir_semester'>('tengah_semester');
   const [isRaporSidebarCollapsed, setIsRaporSidebarCollapsed] = useState<boolean>(false);
   const [showMoreMenu, setShowMoreMenu] = useState<boolean>(false);
+  const [isScheduleKioskOpen, setIsScheduleKioskOpen] = useState<boolean>(false);
+  const [isKioskUrlCopied, setIsKioskUrlCopied] = useState<boolean>(false);
+
+  const handleCopyKioskDirectLink = () => {
+    const url = `${window.location.origin}/?page=kiosk-jadwal`;
+    navigator.clipboard.writeText(url).then(() => {
+      setIsKioskUrlCopied(true);
+      setTimeout(() => setIsKioskUrlCopied(false), 2500);
+    }).catch(() => {});
+  };
 
   // Rapor Release State (Kontrol Rilis Rapor ke Akun Siswa - Permanen di MySQL)
   const [reportReleaseConfig, setReportReleaseConfig] = useState<{
@@ -3297,6 +3310,39 @@ export default function WakaKurikulumPanel({
 
           <div className="flex flex-wrap items-center gap-2.5 shrink-0">
             <button
+              type="button"
+              onClick={() => setIsScheduleKioskOpen(true)}
+              className="px-4 py-2 bg-gradient-to-r from-emerald-500 to-teal-600 hover:from-emerald-400 hover:to-teal-500 text-slate-950 rounded-xl text-xs font-black transition-all flex items-center gap-2 cursor-pointer shadow-lg shadow-emerald-950/40"
+              title="Buka Layar KIOSK Fullscreen Interaktif Jadwal Pelajaran Aktif (WIB)"
+            >
+              <Monitor size={15} />
+              <span>Buka Layar KIOSK Jadwal (Fullscreen)</span>
+            </button>
+
+            <a
+              href="/?page=kiosk-jadwal"
+              onClick={(e) => {
+                e.preventDefault();
+                setIsScheduleKioskOpen(true);
+              }}
+              className="px-3.5 py-2 bg-teal-500/20 hover:bg-teal-500/30 border border-teal-400/40 text-teal-200 rounded-xl text-xs font-extrabold transition-all flex items-center gap-1.5 cursor-pointer"
+              title="Link Layar KIOSK Jadwal Pelajaran Fullscreen"
+            >
+              <ExternalLink size={14} />
+              <span>Link Layar KIOSK</span>
+            </a>
+
+            <button
+              type="button"
+              onClick={handleCopyKioskDirectLink}
+              className="px-3.5 py-2 bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 rounded-xl text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer"
+              title="Salin Link URL Layar KIOSK Jadwal Pelajaran"
+            >
+              {isKioskUrlCopied ? <Check size={14} className="text-emerald-400" /> : <Copy size={14} />}
+              <span>{isKioskUrlCopied ? 'Link KIOSK Tersalin!' : 'Salin Link KIOSK'}</span>
+            </button>
+
+            <button
               onClick={handleExportTeacherWorkloadExcel}
               className="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-bold transition-all flex items-center gap-2 cursor-pointer shadow-md"
               title="Export Laporan Monitoring Jumlah Jam Mengajar Guru ke Excel (.xlsx)"
@@ -3315,6 +3361,51 @@ export default function WakaKurikulumPanel({
             >
               <RefreshCw size={14} className={isRefreshingLive ? 'animate-spin' : ''} />
               <span>{isRefreshingLive ? 'Memuat Data...' : 'Muat Ulang Data'}</span>
+            </button>
+          </div>
+        </div>
+
+        {/* Dedicated Waka Kurikulum Quick-Access Link Bar for Layar KIOSK Jadwal & Jam Istirahat */}
+        <div className="mt-5 pt-4 border-t border-slate-800/90 flex flex-col lg:flex-row lg:items-center justify-between gap-3 bg-slate-950/60 border border-teal-500/30 rounded-2xl p-3.5">
+          <div className="flex items-center gap-3">
+            <div className="w-10 h-10 rounded-xl bg-teal-500/20 border border-teal-400/40 flex items-center justify-center text-teal-300 shrink-0">
+              <Monitor size={19} />
+            </div>
+            <div>
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-xs font-black text-white uppercase tracking-wide">
+                  Link Layar KIOSK Jadwal Pelajaran Fullscreen (Waktu WIB)
+                </span>
+                <span className="px-2 py-0.5 rounded bg-emerald-500/20 border border-emerald-400/30 text-emerald-300 text-[10px] font-black">
+                  LIVE WIB
+                </span>
+              </div>
+              <div className="text-[11px] text-slate-300 mt-0.5 flex flex-wrap items-center gap-x-3 gap-y-1">
+                <span>Link Langsung: <code className="text-teal-300 font-mono bg-slate-900 px-1.5 py-0.5 rounded">{typeof window !== 'undefined' ? `${window.location.origin}/?page=kiosk-jadwal` : '/?page=kiosk-jadwal'}</code></span>
+                <span className="text-amber-300 font-bold flex items-center gap-1">
+                  <Coffee size={11} />
+                  Jam Istirahat: Senin-Kamis (09.40 - 10.15) • Jum&apos;at (08.45 - 09.15) • Sabtu (09.30 - 10.00)
+                </span>
+              </div>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => setIsScheduleKioskOpen(true)}
+              className="px-3.5 py-2 bg-emerald-500 hover:bg-emerald-400 text-slate-950 rounded-xl text-xs font-black transition-all flex items-center gap-1.5 cursor-pointer shadow-sm"
+            >
+              <Monitor size={14} />
+              <span>Tampilkan Layar KIOSK Sekarang</span>
+            </button>
+            <button
+              type="button"
+              onClick={handleCopyKioskDirectLink}
+              className="px-3 py-2 bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 rounded-xl text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer"
+            >
+              {isKioskUrlCopied ? <Check size={13} className="text-emerald-400" /> : <Copy size={13} />}
+              <span>{isKioskUrlCopied ? 'Tersalin' : 'Salin Link'}</span>
             </button>
           </div>
         </div>
@@ -3388,6 +3479,16 @@ export default function WakaKurikulumPanel({
         >
           <Calendar size={15} />
           <span>Atur Jadwal Mengajar</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setIsScheduleKioskOpen(true)}
+          className="pb-3 px-4 text-xs font-extrabold flex items-center gap-2 border-b-2 border-transparent text-emerald-700 hover:text-emerald-800 hover:border-emerald-500 transition-all cursor-pointer whitespace-nowrap"
+          title="Buka Layar KIOSK Fullscreen Jadwal Pelajaran Aktif (Waktu WIB)"
+        >
+          <Monitor size={15} className="text-emerald-600" />
+          <span>Layar KIOSK Jadwal (Fullscreen WIB)</span>
         </button>
 
         <button
@@ -8047,11 +8148,38 @@ export default function WakaKurikulumPanel({
                     Muat Ulang
                   </span>
                 </button>
+
+                {/* 6. Layar KIOSK Jadwal */}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsScheduleKioskOpen(true);
+                    setShowMoreMenu(false);
+                  }}
+                  className="flex flex-col items-center justify-start text-center p-2 rounded-2xl active:scale-90 transition-transform cursor-pointer group"
+                >
+                  <div className="w-14 h-14 rounded-2xl bg-gradient-to-br from-emerald-500 to-teal-700 shadow-md shadow-emerald-500/20 flex items-center justify-center text-white text-2xl group-hover:scale-105 transition-transform">
+                    🖥️
+                  </div>
+                  <span className="text-[11px] font-semibold text-slate-800 text-center leading-tight mt-1.5 line-clamp-2 max-w-[85px]">
+                    Layar KIOSK
+                  </span>
+                </button>
               </div>
             </motion.div>
           </>
         )}
       </AnimatePresence>
+
+      {/* LAYAR KIOSK FULLSCREEN INTERAKTIF JADWAL PELAJARAN (WIB) */}
+      <ScheduleKioskModal
+        isOpen={isScheduleKioskOpen}
+        onClose={() => setIsScheduleKioskOpen(false)}
+        schedules={classSchedules}
+        availableClasses={availableClasses}
+        schoolIdentity={schoolIdentity}
+        academicYear={selectedAcademicYear === 'all' ? (globalAcademicYear || schoolIdentity?.activeAcademicYear || '2026/2027') : selectedAcademicYear}
+      />
     </div>
   );
 }

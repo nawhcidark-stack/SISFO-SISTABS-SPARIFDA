@@ -27,8 +27,17 @@ import {
   CheckCircle,
   Info,
   CheckSquare,
-  Copy
+  Copy,
+  Coffee,
+  Monitor,
+  ExternalLink,
+  Check
 } from 'lucide-react';
+import ScheduleKioskModal, {
+  BREAK_SCHEDULE_SUMMARY,
+  getBreakConfigForDay,
+  resolveScheduleTimeBounds
+} from './ScheduleKioskModal';
 
 interface ScheduleViewProps {
   role: 'waka_kurikulum' | 'admin' | 'principal' | 'bk' | 'homeroom' | 'subject_teacher' | 'student';
@@ -83,6 +92,16 @@ export default function ScheduleView({
   const isEditable = role === 'waka_kurikulum';
 
   const [isCopyingYear, setIsCopyingYear] = useState(false);
+  const [isKioskOpen, setIsKioskOpen] = useState(false);
+  const [isKioskLinkCopied, setIsKioskLinkCopied] = useState(false);
+
+  const handleCopyKioskUrl = () => {
+    const url = `${window.location.origin}/?page=kiosk-jadwal`;
+    navigator.clipboard.writeText(url).then(() => {
+      setIsKioskLinkCopied(true);
+      setTimeout(() => setIsKioskLinkCopied(false), 2500);
+    }).catch(() => {});
+  };
 
   const handleCopyFromPreviousYear = async () => {
     if (!confirm(`Konfirmasi Tindakan:\n\nSalin seluruh jadwal dari Tahun Ajaran 2025/2026 ke Tahun Ajaran ${academicYear}?\nJadwal akan siap digunakan langsung untuk T.A ${academicYear}.`)) {
@@ -950,25 +969,61 @@ export default function ScheduleView({
     '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', '10'
   ];
 
-  const handleJamKePresetChange = (val: string) => {
+  const handleJamKePresetChange = (val: string, dayOverride?: string) => {
     setFormJamKe(val);
     if (val !== 'custom') {
       setCustomJamInput('');
       setFormAlokasi('1 JP');
 
-      const timeMap: Record<string, { start: string; end: string }> = {
-        '0': { start: '06:45', end: '07:15' },
-        '1': { start: '07:15', end: '07:55' },
-        '2': { start: '07:55', end: '08:35' },
-        '3': { start: '08:35', end: '09:15' },
-        '4': { start: '09:15', end: '09:55' },
-        '5': { start: '10:30', end: '11:10' },
-        '6': { start: '11:10', end: '11:50' },
-        '7': { start: '11:50', end: '12:30' },
-        '8': { start: '12:30', end: '13:10' },
-        '9': { start: '13:10', end: '13:50' },
-        '10': { start: '13:50', end: '14:30' },
-      };
+      const activeDay = (dayOverride || formDay || 'Senin').toLowerCase();
+      let timeMap: Record<string, { start: string; end: string }>;
+
+      if (activeDay === 'jumat' || activeDay === "jum'at") {
+        // Jum'at: Istirahat 08.45 - 09.15
+        timeMap = {
+          '0': { start: '06:30', end: '07:00' },
+          '1': { start: '07:00', end: '07:35' },
+          '2': { start: '07:35', end: '08:10' },
+          '3': { start: '08:10', end: '08:45' },
+          '4': { start: '09:15', end: '09:50' },
+          '5': { start: '09:50', end: '10:25' },
+          '6': { start: '10:25', end: '11:00' },
+          '7': { start: '11:00', end: '11:35' },
+          '8': { start: '11:35', end: '12:10' },
+          '9': { start: '12:10', end: '12:45' },
+          '10': { start: '12:45', end: '13:20' },
+        };
+      } else if (activeDay === 'sabtu') {
+        // Sabtu: Istirahat 09.30 - 10.00
+        timeMap = {
+          '0': { start: '06:30', end: '07:00' },
+          '1': { start: '07:00', end: '07:50' },
+          '2': { start: '07:50', end: '08:40' },
+          '3': { start: '08:40', end: '09:30' },
+          '4': { start: '10:00', end: '10:25' },
+          '5': { start: '10:25', end: '10:50' },
+          '6': { start: '10:50', end: '11:30' },
+          '7': { start: '11:30', end: '12:10' },
+          '8': { start: '12:10', end: '12:50' },
+          '9': { start: '12:50', end: '13:30' },
+          '10': { start: '13:30', end: '14:10' },
+        };
+      } else {
+        // Senin - Kamis: Istirahat 09.40 - 10.15
+        timeMap = {
+          '0': { start: '06:30', end: '07:00' },
+          '1': { start: '07:00', end: '07:40' },
+          '2': { start: '07:40', end: '08:20' },
+          '3': { start: '08:20', end: '09:00' },
+          '4': { start: '09:00', end: '09:40' },
+          '5': { start: '10:15', end: '10:55' },
+          '6': { start: '10:55', end: '11:35' },
+          '7': { start: '11:35', end: '12:15' },
+          '8': { start: '12:15', end: '12:55' },
+          '9': { start: '12:55', end: '13:35' },
+          '10': { start: '13:35', end: '14:15' },
+        };
+      }
 
       if (timeMap[val]) {
         setFormStartTime(timeMap[val].start);
@@ -1116,6 +1171,36 @@ export default function ScheduleView({
             {role === 'waka_kurikulum' && (
               <>
                 <button
+                  type="button"
+                  onClick={() => setIsKioskOpen(true)}
+                  className="px-4 py-2 bg-gradient-to-r from-emerald-500 to-teal-600 hover:from-emerald-400 hover:to-teal-500 text-slate-950 rounded-xl text-xs font-black transition-all flex items-center gap-2 cursor-pointer shadow-lg shadow-emerald-950/40"
+                  title="Buka Layar KIOSK Fullscreen Interaktif Jadwal Pelajaran (Waktu WIB)"
+                >
+                  <Monitor size={15} />
+                  <span>Layar KIOSK Jadwal (Fullscreen)</span>
+                </button>
+                <a
+                  href="/?page=kiosk-jadwal"
+                  onClick={(e) => {
+                    e.preventDefault();
+                    setIsKioskOpen(true);
+                  }}
+                  className="px-3 py-2 bg-teal-500/20 hover:bg-teal-500/30 border border-teal-400/40 text-teal-200 rounded-xl text-xs font-extrabold transition-all flex items-center gap-1.5 cursor-pointer"
+                  title="Link Layar KIOSK Fullscreen Jadwal Pelajaran Aktif"
+                >
+                  <ExternalLink size={13} />
+                  <span>Link Layar KIOSK</span>
+                </a>
+                <button
+                  type="button"
+                  onClick={handleCopyKioskUrl}
+                  className="px-3 py-2 bg-slate-800/90 hover:bg-slate-700 border border-slate-700 text-slate-200 rounded-xl text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer"
+                  title="Salin URL Link Layar KIOSK Jadwal Pelajaran"
+                >
+                  {isKioskLinkCopied ? <Check size={13} className="text-emerald-400" /> : <Copy size={13} />}
+                  <span>{isKioskLinkCopied ? 'Link KIOSK Tersalin' : 'Salin Link KIOSK'}</span>
+                </button>
+                <button
                   onClick={handleCopyFromPreviousYear}
                   disabled={isCopyingYear}
                   className="px-3.5 py-2 bg-indigo-500/20 hover:bg-indigo-500/30 border border-indigo-500/40 text-indigo-300 rounded-xl text-xs font-bold transition-all flex items-center gap-2 cursor-pointer shadow-sm disabled:opacity-50"
@@ -1156,55 +1241,102 @@ export default function ScheduleView({
           </div>
         </div>
 
+        {/* JADWAL JAM ISTIRAHAT RESMI BANNER */}
+        <div className="mt-5 pt-4 border-t border-slate-800/80">
+          <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 bg-slate-950/70 border border-amber-500/30 rounded-2xl p-3.5">
+            <div className="flex items-center gap-2.5">
+              <div className="w-9 h-9 rounded-xl bg-amber-500/20 border border-amber-400/40 flex items-center justify-center text-amber-300 shrink-0">
+                <Coffee size={18} />
+              </div>
+              <div>
+                <div className="text-[11px] font-black uppercase tracking-wider text-amber-300 flex items-center gap-1.5">
+                  <span>Ketentuan Jam Istirahat Jadwal Pelajaran (WIB)</span>
+                </div>
+                <p className="text-[11px] text-slate-300 font-medium">
+                  Terintegrasi otomatis pada Matriks Jadwal & Layar KIOSK (Tampilan Full <strong className="text-amber-300">"ISTIRAHAT"</strong> & kembali 1 menit sebelum jam masuk).
+                </p>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 shrink-0">
+              {BREAK_SCHEDULE_SUMMARY.map((brk) => (
+                <div
+                  key={brk.days}
+                  className="bg-slate-900/90 border border-amber-500/30 rounded-xl px-3.5 py-2 flex items-center justify-between gap-3"
+                >
+                  <div>
+                    <div className="text-[10px] font-black uppercase tracking-wider text-amber-400">{brk.days}</div>
+                    <div className="text-xs font-black text-white font-mono mt-0.5">{brk.time} WIB</div>
+                  </div>
+                  <span className="px-2 py-0.5 rounded-md bg-amber-500/20 text-amber-300 text-[10px] font-extrabold">
+                    {brk.duration}
+                  </span>
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
+
         {/* View Sub-Tabs (Waka Kurikulum Only) */}
         {role === 'waka_kurikulum' && (
-          <div className="mt-6 pt-4 border-t border-slate-800/80 flex flex-wrap gap-2">
-            <button
-              onClick={() => setViewSubTab('class_matrix')}
-              className={`px-4 py-2 rounded-xl text-xs font-extrabold transition-all flex items-center gap-2 cursor-pointer ${
-                viewSubTab === 'class_matrix'
-                  ? 'bg-indigo-600 text-white shadow-md'
-                  : 'bg-slate-800/60 text-slate-300 hover:bg-slate-800'
-              }`}
-            >
-              <Layers size={14} />
-              <span>Matriks Jadwal Per Kelas</span>
-            </button>
+          <div className="mt-4 pt-4 border-t border-slate-800/80 flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap gap-2">
+              <button
+                onClick={() => setViewSubTab('class_matrix')}
+                className={`px-4 py-2 rounded-xl text-xs font-extrabold transition-all flex items-center gap-2 cursor-pointer ${
+                  viewSubTab === 'class_matrix'
+                    ? 'bg-indigo-600 text-white shadow-md'
+                    : 'bg-slate-800/60 text-slate-300 hover:bg-slate-800'
+                }`}
+              >
+                <Layers size={14} />
+                <span>Matriks Jadwal Per Kelas</span>
+              </button>
+
+              <button
+                onClick={() => setViewSubTab('teacher_mapping')}
+                className={`px-4 py-2 rounded-xl text-xs font-extrabold transition-all flex items-center gap-2 cursor-pointer ${
+                  viewSubTab === 'teacher_mapping'
+                    ? 'bg-indigo-600 text-white shadow-md'
+                    : 'bg-slate-800/60 text-slate-300 hover:bg-slate-800'
+                }`}
+              >
+                <BookOpen size={14} />
+                <span>Guru & Mapel Diampu</span>
+              </button>
+
+              <button
+                onClick={() => setViewSubTab('teacher_workload')}
+                className={`px-4 py-2 rounded-xl text-xs font-extrabold transition-all flex items-center gap-2 cursor-pointer ${
+                  viewSubTab === 'teacher_workload'
+                    ? 'bg-indigo-600 text-white shadow-md'
+                    : 'bg-slate-800/60 text-slate-300 hover:bg-slate-800'
+                }`}
+              >
+                <BarChart2 size={14} />
+                <span>Monitoring Jam Mengajar (JP Guru)</span>
+              </button>
+
+              <button
+                onClick={() => setViewSubTab('manage')}
+                className={`px-4 py-2 rounded-xl text-xs font-extrabold transition-all flex items-center gap-2 cursor-pointer ${
+                  viewSubTab === 'manage'
+                    ? 'bg-indigo-600 text-white shadow-md'
+                    : 'bg-slate-800/60 text-slate-300 hover:bg-slate-800'
+                }`}
+              >
+                <Edit3 size={14} />
+                <span>Kelola Seluruh Daftar Jadwal ({schedules.length})</span>
+              </button>
+            </div>
 
             <button
-              onClick={() => setViewSubTab('teacher_mapping')}
-              className={`px-4 py-2 rounded-xl text-xs font-extrabold transition-all flex items-center gap-2 cursor-pointer ${
-                viewSubTab === 'teacher_mapping'
-                  ? 'bg-indigo-600 text-white shadow-md'
-                  : 'bg-slate-800/60 text-slate-300 hover:bg-slate-800'
-              }`}
+              type="button"
+              onClick={() => setIsKioskOpen(true)}
+              className="px-4 py-2 rounded-xl text-xs font-black bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-400/40 text-emerald-300 transition-all flex items-center gap-2 cursor-pointer"
             >
-              <BookOpen size={14} />
-              <span>Guru & Mapel Diampu</span>
-            </button>
-
-            <button
-              onClick={() => setViewSubTab('teacher_workload')}
-              className={`px-4 py-2 rounded-xl text-xs font-extrabold transition-all flex items-center gap-2 cursor-pointer ${
-                viewSubTab === 'teacher_workload'
-                  ? 'bg-indigo-600 text-white shadow-md'
-                  : 'bg-slate-800/60 text-slate-300 hover:bg-slate-800'
-              }`}
-            >
-              <BarChart2 size={14} />
-              <span>Monitoring Jam Mengajar (JP Guru)</span>
-            </button>
-
-            <button
-              onClick={() => setViewSubTab('manage')}
-              className={`px-4 py-2 rounded-xl text-xs font-extrabold transition-all flex items-center gap-2 cursor-pointer ${
-                viewSubTab === 'manage'
-                  ? 'bg-indigo-600 text-white shadow-md'
-                  : 'bg-slate-800/60 text-slate-300 hover:bg-slate-800'
-              }`}
-            >
-              <Edit3 size={14} />
-              <span>Kelola Seluruh Daftar Jadwal ({schedules.length})</span>
+              <Monitor size={14} />
+              <span>Buka Layar KIOSK Jadwal Aktif (WIB)</span>
             </button>
           </div>
         )}
@@ -1254,50 +1386,95 @@ export default function ScheduleView({
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
               {DAYS.filter(d => selectedDayFilter === 'all' || selectedDayFilter === d).map(dayName => {
                 const daySchedules = mySchedules.filter(s => s.day === dayName).sort((a, b) => a.jamKe.localeCompare(b.jamKe, undefined, { numeric: true }));
+                const dayBreak = getBreakConfigForDay(dayName);
 
                 return (
                   <div key={dayName} className="bg-slate-50/70 border border-slate-200/80 rounded-2xl p-4 space-y-3">
                     <div className="flex items-center justify-between pb-2 border-b border-slate-200">
                       <span className="font-extrabold text-sm text-indigo-950 flex items-center gap-1.5">
                         <Calendar size={14} className="text-indigo-600" />
-                        {dayName}
+                        {dayName === 'Jumat' ? "Jum'at" : dayName}
                       </span>
-                      <span className="px-2 py-0.5 bg-indigo-100/80 text-indigo-700 rounded-md text-[10px] font-black">
-                        {daySchedules.length} Sesi
-                      </span>
+                      <div className="flex items-center gap-1.5">
+                        {dayBreak && (
+                          <span className="px-2 py-0.5 bg-amber-100 text-amber-800 border border-amber-200 rounded-md text-[10px] font-black flex items-center gap-1">
+                            <Coffee size={10} />
+                            Istirahat: {dayBreak.displayDot}
+                          </span>
+                        )}
+                        <span className="px-2 py-0.5 bg-indigo-100/80 text-indigo-700 rounded-md text-[10px] font-black">
+                          {daySchedules.length} Sesi
+                        </span>
+                      </div>
                     </div>
 
                     {daySchedules.length === 0 ? (
-                      <p className="text-[11px] text-slate-400 italic py-4 text-center">Tidak ada jam mengajar / pelajaran.</p>
+                      <div className="space-y-2">
+                        <p className="text-[11px] text-slate-400 italic py-3 text-center">Tidak ada jam mengajar / pelajaran.</p>
+                        {dayBreak && (
+                          <div className="bg-amber-50/90 border border-amber-200 rounded-xl p-2.5 flex items-center justify-between text-[11px]">
+                            <span className="font-black text-amber-900 flex items-center gap-1.5">
+                              <Coffee size={13} className="text-amber-600" />
+                              JAM ISTIRAHAT
+                            </span>
+                            <span className="font-mono font-extrabold text-amber-800">{dayBreak.displayDot} WIB</span>
+                          </div>
+                        )}
+                      </div>
                     ) : (
                       <div className="space-y-2">
-                        {daySchedules.map(item => (
-                          <div key={item.id} className="bg-white border border-slate-200/90 rounded-xl p-3 shadow-2xs space-y-1 hover:border-indigo-300 transition-all">
-                            <div className="flex items-center justify-between text-[11px]">
-                              <span className="font-extrabold text-indigo-600 bg-indigo-50 px-2 py-0.5 rounded-md">
-                                Jam Ke-{item.jamKe}
-                              </span>
-                              <span className="font-bold text-slate-500 flex items-center gap-1 text-[10px]">
-                                <Clock size={11} />
-                                {item.startTime && item.endTime ? `${item.startTime} - ${item.endTime}` : item.alokasiWaktu || '2 JP'}
-                              </span>
-                            </div>
+                        {daySchedules.map((item, sIdx) => {
+                          const bounds = resolveScheduleTimeBounds(item);
+                          const [, jamEnd] = parseJamRange(item.jamKe);
+                          const nextItem = daySchedules[sIdx + 1];
+                          const [nextJamStart] = nextItem ? parseJamRange(nextItem.jamKe) : [99, 99];
+                          const shouldShowBreakAfter =
+                            dayBreak &&
+                            ((jamEnd <= dayBreak.afterJamKe && nextJamStart > dayBreak.afterJamKe) ||
+                             (dayName === 'Sabtu' && sIdx === daySchedules.length - 1));
 
-                            <h4 className="font-extrabold text-xs text-slate-900 pt-0.5">
-                              {item.subject}
-                            </h4>
+                          return (
+                            <React.Fragment key={item.id}>
+                              <div className="bg-white border border-slate-200/90 rounded-xl p-3 shadow-2xs space-y-1 hover:border-indigo-300 transition-all">
+                                <div className="flex items-center justify-between text-[11px]">
+                                  <span className="font-extrabold text-indigo-600 bg-indigo-50 px-2 py-0.5 rounded-md">
+                                    Jam Ke-{item.jamKe}
+                                  </span>
+                                  <span className="font-bold text-slate-500 flex items-center gap-1 text-[10px]">
+                                    <Clock size={11} />
+                                    {`${bounds.startStr} - ${bounds.endStr}`} ({bounds.durationMinutes} Mnt)
+                                  </span>
+                                </div>
 
-                            <div className="flex items-center justify-between text-[11px] text-slate-600 pt-1 border-t border-slate-100 mt-1">
-                              <span className="font-bold text-slate-700 flex items-center gap-1">
-                                <BookOpen size={11} className="text-indigo-500" />
-                                Kelas {item.className}
-                              </span>
-                              <span className="text-slate-500 truncate max-w-[140px]" title={item.teacherName}>
-                                {item.teacherName}
-                              </span>
-                            </div>
-                          </div>
-                        ))}
+                                <h4 className="font-extrabold text-xs text-slate-900 pt-0.5">
+                                  {item.subject}
+                                </h4>
+
+                                <div className="flex items-center justify-between text-[11px] text-slate-600 pt-1 border-t border-slate-100 mt-1">
+                                  <span className="font-bold text-slate-700 flex items-center gap-1">
+                                    <BookOpen size={11} className="text-indigo-500" />
+                                    Kelas {item.className}
+                                  </span>
+                                  <span className="text-slate-500 truncate max-w-[140px]" title={item.teacherName}>
+                                    {item.teacherName}
+                                  </span>
+                                </div>
+                              </div>
+
+                              {shouldShowBreakAfter && dayBreak && (
+                                <div className="bg-amber-50 border border-amber-300/80 rounded-xl px-3 py-2 flex items-center justify-between text-[11px] shadow-2xs">
+                                  <span className="font-black text-amber-900 flex items-center gap-1.5">
+                                    <Coffee size={13} className="text-amber-600" />
+                                    <span>ISTIRAHAT ({dayBreak.durationMinutes} Menit)</span>
+                                  </span>
+                                  <span className="font-mono font-extrabold text-amber-800 bg-amber-100/80 px-2 py-0.5 rounded-md">
+                                    {dayBreak.displayDot} WIB
+                                  </span>
+                                </div>
+                              )}
+                            </React.Fragment>
+                          );
+                        })}
                       </div>
                     )}
                   </div>
@@ -1368,77 +1545,104 @@ export default function ScheduleView({
                 <tbody className="divide-y divide-slate-200 font-medium">
                   {DAYS.map((dayName, idx) => {
                     const dayItems = schedules.filter(s => s.day === dayName && s.className.trim().toUpperCase() === activeClass.trim().toUpperCase());
+                    const dayBreak = getBreakConfigForDay(dayName);
 
                     return (
                       <tr key={dayName} className={idx % 2 === 0 ? 'bg-white' : 'bg-slate-50/60'}>
                         <td className="py-3.5 px-3 font-extrabold text-slate-900 bg-slate-100/80 text-center border-r border-slate-200">
-                          <div className="flex flex-col items-center justify-center">
-                            <span className="text-xs">{dayName}</span>
-                            <span className="text-[10px] font-bold text-indigo-600 bg-indigo-50 px-1.5 py-0.5 rounded-md mt-0.5">
+                          <div className="flex flex-col items-center justify-center gap-1">
+                            <span className="text-xs">{dayName === 'Jumat' ? "Jum'at" : dayName}</span>
+                            <span className="text-[10px] font-bold text-indigo-600 bg-indigo-50 px-1.5 py-0.5 rounded-md">
                               {dayItems.length} Mapel
                             </span>
+                            {dayBreak && (
+                              <span
+                                className="text-[9px] font-black text-amber-800 bg-amber-100 border border-amber-300 px-1.5 py-0.5 rounded-md flex items-center gap-1 whitespace-nowrap"
+                                title={`Jam Istirahat Hari ${dayName}: ${dayBreak.displayDot} WIB`}
+                              >
+                                <Coffee size={9} />
+                                {dayBreak.displayDot}
+                              </span>
+                            )}
                           </div>
                         </td>
 
                         {activeJamSlots.map(jamSlot => {
                           const matchedList = dayItems.filter(s => doesJamOverlap(s.jamKe, jamSlot));
+                          const jamNum = parseInt(jamSlot, 10);
+                          const isBreakAfterThisJam = dayBreak && jamNum === dayBreak.afterJamKe;
 
                           return (
                             <td key={jamSlot} className="py-3 px-3 border-r border-slate-200 align-top">
                               {matchedList.length > 0 ? (
                                 <div className="space-y-2">
-                                  {matchedList.map(matched => (
-                                    <div key={matched.id} className="bg-indigo-50/80 border border-indigo-200/90 rounded-xl p-2.5 space-y-1 relative group hover:shadow-sm transition-all">
-                                      <div className="flex items-center justify-between text-[10px]">
-                                        <span className="font-extrabold text-indigo-700 uppercase">
-                                          Jam {matched.jamKe}
-                                        </span>
-                                        {matched.startTime && (
-                                          <span className="text-slate-500 font-bold">{matched.startTime}</span>
+                                  {matchedList.map(matched => {
+                                    const bounds = resolveScheduleTimeBounds(matched);
+                                    return (
+                                      <div key={matched.id} className="bg-indigo-50/80 border border-indigo-200/90 rounded-xl p-2.5 space-y-1 relative group hover:shadow-sm transition-all">
+                                        <div className="flex items-center justify-between text-[10px]">
+                                          <span className="font-extrabold text-indigo-700 uppercase">
+                                            Jam {matched.jamKe}
+                                          </span>
+                                          <span className="text-slate-500 font-bold">
+                                            {bounds.startStr}-{bounds.endStr}
+                                          </span>
+                                        </div>
+                                        
+                                        <div className="font-black text-xs text-slate-900 leading-tight">
+                                          {matched.subject}
+                                        </div>
+
+                                        <div className="text-[11px] font-semibold text-slate-600 truncate flex items-center gap-1 pt-0.5" title={matched.teacherName}>
+                                          <User size={10} className="text-indigo-500 shrink-0" />
+                                          <span className="truncate">{matched.teacherName}</span>
+                                        </div>
+
+                                        {isEditable && (
+                                          <div className="absolute top-2 right-2 opacity-0 group-hover:opacity-100 transition-all flex items-center gap-1 bg-white/90 p-1 rounded-lg border border-slate-200 shadow-sm">
+                                            <button
+                                              onClick={() => handleOpenEditModal(matched)}
+                                              className="p-1 hover:bg-slate-100 rounded text-indigo-600 cursor-pointer"
+                                              title="Edit"
+                                            >
+                                              <Edit3 size={11} />
+                                            </button>
+                                            <button
+                                              onClick={() => handleDeleteSchedule(matched.id)}
+                                              className="p-1 hover:bg-rose-50 rounded text-rose-600 cursor-pointer"
+                                              title="Hapus"
+                                            >
+                                              <Trash2 size={11} />
+                                            </button>
+                                          </div>
                                         )}
                                       </div>
-                                      
-                                      <div className="font-black text-xs text-slate-900 leading-tight">
-                                        {matched.subject}
-                                      </div>
-
-                                      <div className="text-[11px] font-semibold text-slate-600 truncate flex items-center gap-1 pt-0.5" title={matched.teacherName}>
-                                        <User size={10} className="text-indigo-500 shrink-0" />
-                                        <span className="truncate">{matched.teacherName}</span>
-                                      </div>
-
-                                      {isEditable && (
-                                        <div className="absolute top-2 right-2 opacity-0 group-hover:opacity-100 transition-all flex items-center gap-1 bg-white/90 p-1 rounded-lg border border-slate-200 shadow-sm">
-                                          <button
-                                            onClick={() => handleOpenEditModal(matched)}
-                                            className="p-1 hover:bg-slate-100 rounded text-indigo-600 cursor-pointer"
-                                            title="Edit"
-                                          >
-                                            <Edit3 size={11} />
-                                          </button>
-                                          <button
-                                            onClick={() => handleDeleteSchedule(matched.id)}
-                                            className="p-1 hover:bg-rose-50 rounded text-rose-600 cursor-pointer"
-                                            title="Hapus"
-                                          >
-                                            <Trash2 size={11} />
-                                          </button>
-                                        </div>
-                                      )}
-                                    </div>
-                                  ))}
+                                    );
+                                  })}
                                 </div>
                               ) : (
-                              <div className="h-16 rounded-xl border border-dashed border-slate-200 flex items-center justify-center text-[10px] text-slate-300 font-bold">
-                                kosong
-                              </div>
-                            )}
-                          </td>
-                        );
-                      })}
-                    </tr>
-                  );
-                })}
+                                <div className="h-16 rounded-xl border border-dashed border-slate-200 flex items-center justify-center text-[10px] text-slate-300 font-bold">
+                                  kosong
+                                </div>
+                              )}
+
+                              {isBreakAfterThisJam && dayBreak && (
+                                <div className="mt-2 bg-amber-100/90 border border-amber-300 rounded-lg px-2 py-1 text-center">
+                                  <div className="text-[9px] font-black text-amber-900 uppercase flex items-center justify-center gap-1">
+                                    <Coffee size={10} className="text-amber-700" />
+                                    <span>ISTIRAHAT</span>
+                                  </div>
+                                  <div className="text-[10px] font-mono font-extrabold text-amber-800">
+                                    {dayBreak.displayDot} WIB
+                                  </div>
+                                </div>
+                              )}
+                            </td>
+                          );
+                        })}
+                      </tr>
+                    );
+                  })}
               </tbody>
             </table>
           </div>
@@ -2476,6 +2680,15 @@ export default function ScheduleView({
           </div>
         </div>
       )}
+
+      {/* LAYAR KIOSK FULLSCREEN INTERAKTIF JADWAL PELAJARAN (WIB) */}
+      <ScheduleKioskModal
+        isOpen={isKioskOpen}
+        onClose={() => setIsKioskOpen(false)}
+        schedules={schedules}
+        availableClasses={availableClasses}
+        academicYear={academicYear}
+      />
     </div>
   );
 }

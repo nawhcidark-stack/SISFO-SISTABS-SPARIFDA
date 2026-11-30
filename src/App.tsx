@@ -15,6 +15,7 @@ const CounselorPanel = lazy(() => import('./components/CounselorPanel'));
 const WakaKurikulumPanel = lazy(() => import('./components/WakaKurikulumPanel'));
 const SpmbLandingPage = lazy(() => import('./components/SpmbLandingPage'));
 const GuestBookPublicForm = lazy(() => import('./components/GuestBookPublicForm'));
+const ScheduleKioskModal = lazy(() => import('./components/ScheduleKioskModal'));
 
 // Eagerly preload the active user role's panel chunk so there is zero Suspense loading wait on startup
 if (typeof window !== 'undefined') {
@@ -156,6 +157,14 @@ export default function App() {
     return path.startsWith('/bukutamu') || path.startsWith('/buku-tamu') || path.startsWith('/tamu') || hash.startsWith('#bukutamu') || hash.startsWith('#buku-tamu') || params.get('page') === 'bukutamu' || params.get('page') === 'buku-tamu' || params.get('buku_tamu') === '1' || params.get('bukutamu') === 'true';
   });
 
+  const [isScheduleKioskView, setIsScheduleKioskView] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return false;
+    const path = window.location.pathname.toLowerCase();
+    const hash = window.location.hash.toLowerCase();
+    const params = new URLSearchParams(window.location.search);
+    return path.startsWith('/kiosk-jadwal') || path.startsWith('/kiosk') || hash.startsWith('#kiosk-jadwal') || params.get('page') === 'kiosk-jadwal' || params.get('kiosk') === 'jadwal';
+  });
+
   useEffect(() => {
     const handlePopState = () => {
       const path = window.location.pathname.toLowerCase();
@@ -163,6 +172,7 @@ export default function App() {
       const params = new URLSearchParams(window.location.search);
       setIsSpmbView(path.startsWith('/spmb') || path === '/daftar' || hash.startsWith('#spmb') || params.get('page') === 'spmb');
       setIsGuestBookView(path.startsWith('/bukutamu') || path.startsWith('/buku-tamu') || path.startsWith('/tamu') || hash.startsWith('#bukutamu') || hash.startsWith('#buku-tamu') || params.get('page') === 'bukutamu' || params.get('page') === 'buku-tamu' || params.get('buku_tamu') === '1' || params.get('bukutamu') === 'true');
+      setIsScheduleKioskView(path.startsWith('/kiosk-jadwal') || path.startsWith('/kiosk') || hash.startsWith('#kiosk-jadwal') || params.get('page') === 'kiosk-jadwal' || params.get('kiosk') === 'jadwal');
     };
     window.addEventListener('popstate', handlePopState);
     window.addEventListener('hashchange', handlePopState);
@@ -2340,6 +2350,33 @@ export default function App() {
       }>
         <GuestBookPublicForm
           schoolIdentity={schoolIdentity}
+        />
+      </Suspense>
+    );
+  }
+
+  if (isScheduleKioskView) {
+    return (
+      <Suspense fallback={
+        <div className="min-h-screen flex items-center justify-center bg-slate-950 text-white">
+          <div className="flex flex-col items-center gap-3">
+            <Loader2 className="w-8 h-8 text-emerald-400 animate-spin" />
+            <p className="text-xs font-bold text-slate-300">Membuka Layar KIOSK Jadwal Pelajaran Aktif (WIB)...</p>
+          </div>
+        </div>
+      }>
+        <ScheduleKioskModal
+          isOpen={true}
+          isStandalonePage={true}
+          onClose={() => {
+            setIsScheduleKioskView(false);
+            const cleanUrl = window.location.origin + '/';
+            window.history.pushState({}, document.title, cleanUrl);
+          }}
+          schedules={periodicSchedules}
+          availableClasses={Array.from(new Set(periodicHomerooms.map(h => h.className).filter(Boolean)))}
+          schoolIdentity={schoolIdentity}
+          academicYear={selectedAcademicYear}
         />
       </Suspense>
     );

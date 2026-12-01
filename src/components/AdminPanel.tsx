@@ -469,8 +469,10 @@ export default function AdminPanel({
   const [miscDailyMethodFilter, setMiscDailyMethodFilter] = useState<"all" | "tunai" | "online">("all");
   const [showMiscDailyReportPanel, setShowMiscDailyReportPanel] = useState<boolean>(true);
 
-  // States for Pembayaran Massal (Bulk Payment) Pembayaran Lain-lain
+  // States for Pembayaran Massal (Bulk Payment) & Nota Kolektif Pembayaran Lain-lain
   const [isPayMiscBulkOpen, setIsPayMiscBulkOpen] = useState(false);
+  const [payMiscBulkMode, setPayMiscBulkMode] = useState<"pay_unpaid" | "print_paid">("pay_unpaid");
+  const [collectivePageBreakMode, setCollectivePageBreakMode] = useState<"cutline" | "pagebreak">("cutline");
   const [payMiscBulkTitleFilter, setPayMiscBulkTitleFilter] = useState<string>("all");
   const [payMiscBulkGradeFilter, setPayMiscBulkGradeFilter] = useState<string>("all");
   const [payMiscBulkClassFilter, setPayMiscBulkClassFilter] = useState<string>("all");
@@ -789,7 +791,123 @@ export default function AdminPanel({
     }
   };
 
-  const handlePayMiscBulk = async (billIdsToPay: string[]) => {
+  const handleOpenCollectiveMiscReceipt = (
+    billsToPrint: MiscBill[],
+    forcePaidStatus: boolean = false
+  ) => {
+    if (!billsToPrint || billsToPrint.length === 0) {
+      alert("Pilih minimal 1 tagihan untuk mencetak nota kolektif.");
+      return;
+    }
+
+    const nowIso = new Date().toISOString();
+    // Group bills by studentId so each student gets their own individual receipt (nota per siswa masing-masing)
+    const groupedByStudent = new Map<string, MiscBill[]>();
+    billsToPrint.forEach((bill) => {
+      const sId = bill.studentId || "UNKNOWN";
+      if (!groupedByStudent.has(sId)) {
+        groupedByStudent.set(sId, []);
+      }
+      groupedByStudent.get(sId)!.push(bill);
+    });
+
+    const studentReceipts = Array.from(groupedByStudent.entries())
+      .map(([studentId, studentBills]) => {
+        const st = students.find((s) => s.id === studentId) || {
+          id: studentId,
+          nis: "-",
+          name: "Siswa",
+          class: "-",
+          email: "",
+          phone: "",
+          savingsBalance: 0,
+        };
+        const items = studentBills.map((b) => {
+          const isPaid = forcePaidStatus || b.status === "paid";
+          const paymentMethodStr = (
+            forcePaidStatus
+              ? "MANUAL TELLER (KOLEKTIF)"
+              : b.paymentMethod || "MANUAL TELLER"
+          ).toUpperCase();
+          return {
+            name: `${b.title}${b.isMonthly && b.month ? ` (Bulan ${b.month})` : ""}`,
+            amount: b.amount || 0,
+            desc: `Pembayaran Iuran Lain-lain &bull; Metode: ${paymentMethodStr} &bull; Status: <strong>${isPaid ? "LUNAS" : "BELUM LUNAS"}</strong>`,
+            type: "misc" as const,
+            billId: b.id,
+            month: b.month,
+            studentId: st.id,
+            studentNis: st.nis,
+            notes: b.title,
+            status: isPaid ? "paid" : b.status,
+            paidAt: forcePaidStatus ? nowIso : b.paidAt || nowIso,
+            paymentMethod: forcePaidStatus ? "Manual Teller (Kolektif)" : b.paymentMethod || "Manual Teller",
+          };
+        });
+        const totalAmount = items.reduce((sum, item) => sum + item.amount, 0);
+        const latestPaidAt =
+          studentBills.find((b) => b.paidAt)?.paidAt || nowIso;
+        const refId =
+          studentBills.length === 1
+            ? studentBills[0].id
+            : `KOL-${st.nis !== "-" ? st.nis : st.id}-${Date.now().toString().slice(-5)}`;
+
+        return {
+          student: st,
+          bills: studentBills.map((b) =>
+            forcePaidStatus
+              ? {
+                  ...b,
+                  status: "paid" as const,
+                  paidAt: b.paidAt || nowIso,
+                  paymentMethod: b.paymentMethod || "Manual Teller (Kolektif)",
+                }
+              : b
+          ),
+          items,
+          totalAmount,
+          refId,
+          paidAt: forcePaidStatus ? nowIso : latestPaidAt,
+          paymentMethod: forcePaidStatus
+            ? "Manual Teller (Kolektif)"
+            : studentBills[0]?.paymentMethod || "Manual Teller (Kolektif)",
+          isPaid: forcePaidStatus || studentBills.every((b) => b.status === "paid"),
+        };
+      })
+      .sort((a, b) => {
+        const clsCmp = (a.student.class || "").localeCompare(b.student.class || "");
+        if (clsCmp !== 0) return clsCmp;
+        return (a.student.name || "").localeCompare(b.student.name || "");
+      });
+
+    if (studentReceipts.length === 0) return;
+
+    const firstEntry = studentReceipts[0];
+    const grandTotal = studentReceipts.reduce((sum, sr) => sum + sr.totalAmount, 0);
+
+    setReceiptToPrint({
+      type: "consolidated",
+      detail: {
+        id: firstEntry.refId,
+        amount: grandTotal,
+        items: firstEntry.items,
+        paidAt: firstEntry.paidAt,
+        paymentMethod: "Manual Teller (Kolektif)",
+        student: firstEntry.student,
+        isCollectivePerStudent: true,
+        studentReceipts,
+        totalBillsCount: billsToPrint.length,
+        totalStudentsCount: studentReceipts.length,
+      },
+      student: firstEntry.student,
+    });
+    setPrintId("print-receipt-section");
+  };
+
+  const handlePayMiscBulk = async (
+    billIdsToPay: string[],
+    shouldPrintCollectiveNote: boolean = true
+  ) => {
     if (!billIdsToPay || billIdsToPay.length === 0) {
       alert("Pilih minimal 1 tagihan berstatus belum lunas untuk diproses.");
       return;
@@ -801,12 +919,14 @@ export default function AdminPanel({
       return;
     }
 
+    const distinctStudentsCount = new Set(targetBills.map(b => b.studentId)).size;
     const totalNominal = targetBills.reduce((sum, b) => sum + b.amount, 0);
     const confirmPay = window.confirm(
-      `KONFIRMASI PEMBAYARAN MASSAL TELLER:\n\n` +
-      `Anda akan melunaskan secara MASSAL sebanyak ${targetBills.length} tagihan siswa.\n` +
+      `KONFIRMASI PEMBAYARAN KOLEKTIF TELLER:\n\n` +
+      `Anda akan melunaskan secara KOLEKTIF sebanyak ${targetBills.length} tagihan (${distinctStudentsCount} siswa).\n` +
       `Total Nominal: Rp ${totalNominal.toLocaleString("id-ID")}\n` +
-      `Metode: Manual Teller (Sekolah)\n\n` +
+      `Metode: Manual Teller (Sekolah)\n` +
+      `${shouldPrintCollectiveNote ? "Nota Kolektif: Otomatis cetak nota per siswa masing-masing setelah lunas.\n" : ""}\n` +
       `Apakah Anda yakin ingin memproses pembayaran lunas ini?`
     );
     if (!confirmPay) return;
@@ -822,11 +942,16 @@ export default function AdminPanel({
       if (!res.ok) {
         throw new Error(data.error || "Gagal memproses pembayaran massal.");
       }
-      alert(`Berhasil! ${data.count} tagihan pembayaran lain-lain telah dilunaskan.`);
       setSelectedMiscBillIds([]);
       setIsPayMiscBulkOpen(false);
       notifyFinancialUpdateLocally();
       onRefresh();
+
+      if (shouldPrintCollectiveNote) {
+        handleOpenCollectiveMiscReceipt(targetBills, true);
+      } else {
+        alert(`Berhasil! ${data.count} tagihan pembayaran lain-lain telah dilunaskan.`);
+      }
     } catch (err: any) {
       console.error(err);
       alert(err.message || "Terjadi kesalahan saat memproses pembayaran massal.");
@@ -8816,6 +8941,7 @@ export default function AdminPanel({
                 <button
                   type="button"
                   onClick={() => {
+                    setPayMiscBulkMode("pay_unpaid");
                     setIsPayMiscBulkOpen(true);
                     setPayMiscBulkTitleFilter("all");
                     setPayMiscBulkGradeFilter("all");
@@ -8825,7 +8951,34 @@ export default function AdminPanel({
                   className="px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white font-bold rounded-xl text-xs flex items-center gap-2 cursor-pointer transition-all shadow-sm shadow-emerald-600/10"
                 >
                   <CheckSquare size={15} />
-                  <span>Bayar Massal Siswa</span>
+                  <span>Bayar Kolektif Siswa</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (selectedMiscBillIds.length > 0) {
+                      const selectedBills = miscBills.filter((b) =>
+                        selectedMiscBillIds.includes(b.id)
+                      );
+                      handleOpenCollectiveMiscReceipt(selectedBills, false);
+                    } else {
+                      setPayMiscBulkMode("print_paid");
+                      setIsPayMiscBulkOpen(true);
+                      setPayMiscBulkTitleFilter("all");
+                      setPayMiscBulkGradeFilter("all");
+                      setPayMiscBulkClassFilter("all");
+                      setPayMiscBulkSearch("");
+                    }
+                  }}
+                  className="px-4 py-2 bg-amber-600 hover:bg-amber-700 text-white font-bold rounded-xl text-xs flex items-center gap-2 cursor-pointer transition-all shadow-sm shadow-amber-600/10"
+                  title="Cetak Nota Kolektif (tercetak per siswa masing-masing)"
+                >
+                  <Printer size={15} />
+                  <span>
+                    {selectedMiscBillIds.length > 0
+                      ? `Cetak Nota Kolektif (${selectedMiscBillIds.length})`
+                      : "Cetak Nota Kolektif"}
+                  </span>
                 </button>
                 <button
                   type="button"
@@ -9067,13 +9220,26 @@ export default function AdminPanel({
 
                       {/* Tabel Rincian Transaksi Harian Pembayaran Lain-lain */}
                       <div className="border border-slate-200 rounded-xl overflow-hidden">
-                        <div className="bg-slate-50 px-4 py-2.5 border-b border-slate-200 flex items-center justify-between">
-                          <span className="text-[11px] font-extrabold text-slate-700 uppercase tracking-wider">
-                            Rincian Jurnal Pembayaran Lain-lain Hari Ini ({dailyPaidList.length} Transaksi)
-                          </span>
-                          <span className="text-[10px] text-slate-500">
-                            Menampilkan pembayaran lunas pada tanggal terpilih
-                          </span>
+                        <div className="bg-slate-50 px-4 py-2.5 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
+                          <div>
+                            <span className="text-[11px] font-extrabold text-slate-700 uppercase tracking-wider block">
+                              Rincian Jurnal Pembayaran Lain-lain Hari Ini ({dailyPaidList.length} Transaksi)
+                            </span>
+                            <span className="text-[10px] text-slate-500">
+                              Menampilkan pembayaran lunas pada tanggal terpilih
+                            </span>
+                          </div>
+                          {dailyPaidList.length > 0 && (
+                            <button
+                              type="button"
+                              onClick={() => handleOpenCollectiveMiscReceipt(dailyPaidList, false)}
+                              className="px-3 py-1.5 bg-amber-600 hover:bg-amber-700 text-white font-bold rounded-xl text-[11px] flex items-center gap-1.5 cursor-pointer transition-all shadow-xs"
+                              title="Cetak Nota Kolektif (tercetak per siswa masing-masing) untuk seluruh transaksi harian yang tampil"
+                            >
+                              <Printer size={13} />
+                              <span>Cetak Nota Kolektif Hari Ini ({new Set(dailyPaidList.map((b) => b.studentId)).size} Siswa)</span>
+                            </button>
+                          )}
                         </div>
                         <div className="overflow-x-auto max-h-96">
                           <table className="w-full text-left text-xs divide-y divide-slate-100">
@@ -9718,63 +9884,115 @@ export default function AdminPanel({
               </div>
             </div>
 
-            {/* Sticky Batch Pay Action Bar */}
-            {selectedMiscBillIds.length > 0 && (
-              <div className="sticky bottom-4 bg-slate-900 text-white p-4 rounded-2xl shadow-xl flex flex-col sm:flex-row items-center justify-between gap-3 z-30 animate-slide-up border border-slate-800">
-                <div className="flex items-center gap-3">
-                  <div className="w-9 h-9 rounded-xl bg-emerald-500/20 text-emerald-400 flex items-center justify-center font-black text-sm border border-emerald-500/30">
-                    {selectedMiscBillIds.length}
-                  </div>
-                  <div>
-                    <p className="text-xs font-bold text-slate-100">
-                      {selectedMiscBillIds.length} Tagihan Terpilih
-                    </p>
-                    <p className="text-[10px] text-slate-400">
-                      Total Nominal:{" "}
-                      <strong className="text-emerald-400 font-mono text-xs">
-                        Rp{" "}
-                        {miscBills
-                          .filter(b => selectedMiscBillIds.includes(b.id))
-                          .reduce((sum, b) => sum + b.amount, 0)
-                          .toLocaleString("id-ID")}
-                      </strong>
-                    </p>
-                  </div>
-                </div>
-                <div className="flex items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() => setSelectedMiscBillIds([])}
-                    className="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-300 font-bold rounded-xl text-xs transition-all cursor-pointer"
-                  >
-                    Batal Pilih
-                  </button>
-                  <button
-                    type="button"
-                    disabled={isSubmittingPayMiscBulk}
-                    onClick={() => handlePayMiscBulk(selectedMiscBillIds)}
-                    className="px-4 py-2 bg-emerald-600 hover:bg-emerald-500 text-white font-extrabold rounded-xl text-xs flex items-center gap-2 transition-all cursor-pointer shadow-md disabled:opacity-50"
-                  >
-                    <CheckCircle size={15} />
-                    <span>{isSubmittingPayMiscBulk ? "Memproses..." : `Bayar Lunas (${selectedMiscBillIds.length} Siswa)`}</span>
-                  </button>
-                </div>
-              </div>
-            )}
+            {/* Sticky Batch Pay & Collective Receipt Action Bar */}
+            {selectedMiscBillIds.length > 0 && (() => {
+              const selectedBills = miscBills.filter(b => selectedMiscBillIds.includes(b.id));
+              const selectedUnpaidBills = selectedBills.filter(b => b.status !== "paid");
+              const selectedPaidBills = selectedBills.filter(b => b.status === "paid");
+              const distinctStudentsCount = new Set(selectedBills.map(b => b.studentId)).size;
+              const distinctUnpaidStudentsCount = new Set(selectedUnpaidBills.map(b => b.studentId)).size;
+              const totalSelectedAmount = selectedBills.reduce((sum, b) => sum + b.amount, 0);
 
-            {/* Pembayaran Massal Bill Modal Overlay */}
+              return (
+                <div className="sticky bottom-4 bg-slate-900 text-white p-4 rounded-2xl shadow-xl flex flex-col lg:flex-row items-start lg:items-center justify-between gap-3 z-30 animate-slide-up border border-slate-800">
+                  <div className="flex items-center gap-3">
+                    <div className="w-10 h-10 rounded-xl bg-emerald-500/20 text-emerald-400 flex items-center justify-center font-black text-sm border border-emerald-500/30 shrink-0">
+                      {selectedBills.length}
+                    </div>
+                    <div>
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <p className="text-xs font-extrabold text-slate-100">
+                          {selectedBills.length} Tagihan Terpilih ({distinctStudentsCount} Siswa)
+                        </p>
+                        {selectedUnpaidBills.length > 0 && (
+                          <span className="px-2 py-0.5 rounded-md bg-amber-500/20 text-amber-300 border border-amber-500/30 text-[10px] font-bold">
+                            {selectedUnpaidBills.length} Belum Lunas
+                          </span>
+                        )}
+                        {selectedPaidBills.length > 0 && (
+                          <span className="px-2 py-0.5 rounded-md bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 text-[10px] font-bold">
+                            {selectedPaidBills.length} Sudah Lunas
+                          </span>
+                        )}
+                      </div>
+                      <p className="text-[10px] text-slate-400 mt-0.5">
+                        Total Nominal:{" "}
+                        <strong className="text-emerald-400 font-mono text-xs">
+                          Rp {totalSelectedAmount.toLocaleString("id-ID")}
+                        </strong>
+                        {" "}&bull; Nota Kolektif akan tercetak otomatis per siswa masing-masing ({distinctStudentsCount} nota).
+                      </p>
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2 w-full lg:w-auto justify-end">
+                    <button
+                      type="button"
+                      onClick={() => setSelectedMiscBillIds([])}
+                      className="px-3 py-2 bg-slate-800 hover:bg-slate-700 text-slate-300 font-bold rounded-xl text-xs transition-all cursor-pointer"
+                    >
+                      Batal Pilih
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleOpenCollectiveMiscReceipt(selectedBills, false)}
+                      className="px-3.5 py-2 bg-amber-600 hover:bg-amber-500 text-white font-extrabold rounded-xl text-xs flex items-center gap-1.5 transition-all cursor-pointer shadow-md"
+                      title="Cetak Nota Kolektif untuk tagihan terpilih (tercetak per siswa masing-masing)"
+                    >
+                      <Printer size={14} />
+                      <span>Cetak Nota Kolektif ({distinctStudentsCount} Siswa)</span>
+                    </button>
+                    {selectedUnpaidBills.length > 0 && (
+                      <>
+                        <button
+                          type="button"
+                          disabled={isSubmittingPayMiscBulk}
+                          onClick={() => handlePayMiscBulk(selectedMiscBillIds, false)}
+                          className="px-3.5 py-2 bg-slate-700 hover:bg-slate-600 text-white font-bold rounded-xl text-xs flex items-center gap-1.5 transition-all cursor-pointer disabled:opacity-50"
+                          title="Proses lunas tanpa langsung membuka cetak nota"
+                        >
+                          <CheckCircle size={14} />
+                          <span>Bayar Saja ({selectedUnpaidBills.length})</span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isSubmittingPayMiscBulk}
+                          onClick={() => handlePayMiscBulk(selectedMiscBillIds, true)}
+                          className="px-4 py-2 bg-emerald-600 hover:bg-emerald-500 text-white font-extrabold rounded-xl text-xs flex items-center gap-2 transition-all cursor-pointer shadow-md disabled:opacity-50"
+                          title="Lunaskan tagihan terpilih dan langsung cetak nota kolektif per siswa masing-masing"
+                        >
+                          <Printer size={15} />
+                          <span>
+                            {isSubmittingPayMiscBulk
+                              ? "Memproses..."
+                              : `Bayar & Cetak Nota Kolektif (${distinctUnpaidStudentsCount} Siswa)`}
+                          </span>
+                        </button>
+                      </>
+                    )}
+                  </div>
+                </div>
+              );
+            })()}
+
+            {/* Pembayaran Kolektif & Cetak Nota Kolektif Bill Modal Overlay */}
             {isPayMiscBulkOpen && (
               <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center z-[100] p-4 font-sans">
                 <div className="bg-white rounded-2xl w-full max-w-2xl border border-slate-150 shadow-2xl overflow-hidden animate-slide-up flex flex-col max-h-[90vh]">
                   {/* Modal Header */}
                   <div className="px-6 py-4 bg-slate-900 text-white flex justify-between items-center shrink-0">
                     <div className="flex items-center gap-2.5">
-                      <div className="p-2 bg-emerald-500/20 text-emerald-400 rounded-xl border border-emerald-500/30">
-                        <CheckSquare size={18} />
+                      <div className={`p-2 rounded-xl border ${payMiscBulkMode === "pay_unpaid" ? "bg-emerald-500/20 text-emerald-400 border-emerald-500/30" : "bg-amber-500/20 text-amber-400 border-amber-500/30"}`}>
+                        {payMiscBulkMode === "pay_unpaid" ? <CheckSquare size={18} /> : <Printer size={18} />}
                       </div>
                       <div>
-                        <h4 className="font-extrabold text-sm">Pembayaran Massal Tagihan Lain-lain</h4>
-                        <p className="text-[10px] text-slate-400">Pilih tagihan siswa yang akan dilunaskan sekaligus oleh Teller</p>
+                        <h4 className="font-extrabold text-sm">
+                          {payMiscBulkMode === "pay_unpaid"
+                            ? "Pembayaran Kolektif & Cetak Nota Kolektif"
+                            : "Cetak Nota Kolektif Pembayaran Lain-lain"}
+                        </h4>
+                        <p className="text-[10px] text-slate-400">
+                          Nota kolektif otomatis tercetak terpisah per siswa masing-masing
+                        </p>
                       </div>
                     </div>
                     <button
@@ -9784,6 +10002,42 @@ export default function AdminPanel({
                     >
                       &times;
                     </button>
+                  </div>
+
+                  {/* Mode Switcher Tabs */}
+                  <div className="px-6 pt-4 pb-0 bg-white shrink-0">
+                    <div className="grid grid-cols-2 gap-1.5 p-1 bg-slate-100 rounded-xl border border-slate-200 text-xs font-bold">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setPayMiscBulkMode("pay_unpaid");
+                          setSelectedMiscBillIds([]);
+                        }}
+                        className={`py-2 px-3 rounded-lg flex items-center justify-center gap-1.5 transition-all cursor-pointer ${
+                          payMiscBulkMode === "pay_unpaid"
+                            ? "bg-emerald-600 text-white shadow-xs"
+                            : "text-slate-600 hover:text-slate-900 hover:bg-white/60"
+                        }`}
+                      >
+                        <CheckSquare size={14} />
+                        <span>Bayar Kolektif (Belum Lunas)</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setPayMiscBulkMode("print_paid");
+                          setSelectedMiscBillIds([]);
+                        }}
+                        className={`py-2 px-3 rounded-lg flex items-center justify-center gap-1.5 transition-all cursor-pointer ${
+                          payMiscBulkMode === "print_paid"
+                            ? "bg-amber-600 text-white shadow-xs"
+                            : "text-slate-600 hover:text-slate-900 hover:bg-white/60"
+                        }`}
+                      >
+                        <Printer size={14} />
+                        <span>Cetak Nota Kolektif (Sudah Lunas)</span>
+                      </button>
+                    </div>
                   </div>
 
                   {/* Modal Body & Filters */}
@@ -9869,10 +10123,11 @@ export default function AdminPanel({
                       )}
                     </div>
 
-                    {/* Candidate Unpaid List */}
+                    {/* Candidate List based on payMiscBulkMode */}
                     {(() => {
-                      const candidateUnpaid = miscBills.filter(bill => {
-                        if (bill.status === "paid") return false;
+                      const candidateList = miscBills.filter(bill => {
+                        if (payMiscBulkMode === "pay_unpaid" && bill.status === "paid") return false;
+                        if (payMiscBulkMode === "print_paid" && bill.status !== "paid") return false;
                         if (payMiscBulkTitleFilter !== "all" && bill.title !== payMiscBulkTitleFilter) return false;
                         const s = students.find(st => st.id === bill.studentId);
                         if (!s) return false;
@@ -9889,13 +10144,17 @@ export default function AdminPanel({
                         return true;
                       });
 
-                      const candidateIds = candidateUnpaid.map(b => b.id);
+                      const candidateIds = candidateList.map(b => b.id);
                       const isAllCandidateSelected = candidateIds.length > 0 && candidateIds.every(id => selectedMiscBillIds.includes(id));
 
                       return (
                         <div className="flex flex-col gap-2">
                           <div className="flex justify-between items-center text-[11px] font-bold text-slate-600 bg-slate-100 px-3 py-2 rounded-lg">
-                            <span>Daftar Tagihan Belum Lunas ({candidateUnpaid.length} Tagihan)</span>
+                            <span>
+                              {payMiscBulkMode === "pay_unpaid"
+                                ? `Daftar Tagihan Belum Lunas (${candidateList.length} Tagihan)`
+                                : `Daftar Tagihan Sudah Lunas (${candidateList.length} Tagihan)`}
+                            </span>
                             <button
                               type="button"
                               onClick={() => {
@@ -9907,17 +10166,19 @@ export default function AdminPanel({
                               }}
                               className="text-emerald-700 hover:text-emerald-900 font-extrabold cursor-pointer"
                             >
-                              {isAllCandidateSelected ? "Batal Pilih Semua" : `Pilih Semua (${candidateUnpaid.length})`}
+                              {isAllCandidateSelected ? "Batal Pilih Semua" : `Pilih Semua (${candidateList.length})`}
                             </button>
                           </div>
 
-                          {candidateUnpaid.length === 0 ? (
+                          {candidateList.length === 0 ? (
                             <div className="py-8 text-center text-slate-400 bg-slate-50 rounded-xl border border-dashed border-slate-200">
-                              Tidak ada tagihan belum lunas yang sesuai dengan filter di atas.
+                              {payMiscBulkMode === "pay_unpaid"
+                                ? "Tidak ada tagihan belum lunas yang sesuai dengan filter di atas."
+                                : "Tidak ada tagihan lunas yang sesuai dengan filter di atas."}
                             </div>
                           ) : (
                             <div className="max-h-60 overflow-y-auto border border-slate-200 rounded-xl divide-y divide-slate-100">
-                              {candidateUnpaid.map(bill => {
+                              {candidateList.map(bill => {
                                 const s = students.find(st => st.id === bill.studentId);
                                 const isChecked = selectedMiscBillIds.includes(bill.id);
                                 return (
@@ -9944,12 +10205,18 @@ export default function AdminPanel({
                                         <span className="font-extrabold text-slate-800">{s?.name || "Siswa"}</span>
                                         <span className="text-[10px] text-slate-500 font-mono">
                                           NIS: {s?.nis || "-"} &bull; Kelas: {s?.class || "-"} &bull; Tagihan: <strong className="text-slate-700">{bill.title}</strong>
+                                          {bill.isMonthly && bill.month ? ` (${bill.month})` : ""}
                                         </span>
                                       </div>
                                     </div>
-                                    <span className="font-mono font-bold text-slate-800 text-xs">
-                                      Rp {bill.amount.toLocaleString("id-ID")}
-                                    </span>
+                                    <div className="flex flex-col items-end">
+                                      <span className="font-mono font-bold text-slate-800 text-xs">
+                                        Rp {bill.amount.toLocaleString("id-ID")}
+                                      </span>
+                                      <span className={`text-[9px] font-bold uppercase ${bill.status === "paid" ? "text-emerald-600" : "text-amber-600"}`}>
+                                        {bill.status === "paid" ? "LUNAS" : "BELUM LUNAS"}
+                                      </span>
+                                    </div>
                                   </label>
                                 );
                               })}
@@ -9961,40 +10228,76 @@ export default function AdminPanel({
                   </div>
 
                   {/* Modal Footer */}
-                  <div className="p-4 bg-slate-50 border-t border-slate-150 flex flex-col sm:flex-row justify-between items-center gap-3 shrink-0">
-                    <div className="text-left w-full sm:w-auto">
-                      <span className="text-[10px] text-slate-400 uppercase font-bold block">Ringkasan Pilihan:</span>
-                      <span className="text-xs font-black text-slate-800">
-                        {selectedMiscBillIds.length} Siswa Terpilih &bull; Total:{" "}
-                        <span className="text-emerald-600 font-mono">
-                          Rp{" "}
-                          {miscBills
-                            .filter(b => selectedMiscBillIds.includes(b.id))
-                            .reduce((sum, b) => sum + b.amount, 0)
-                            .toLocaleString("id-ID")}
-                        </span>
-                      </span>
-                    </div>
+                  {(() => {
+                    const selectedInModal = miscBills.filter(b => selectedMiscBillIds.includes(b.id));
+                    const distinctModalStudents = new Set(selectedInModal.map(b => b.studentId)).size;
+                    const totalModalAmount = selectedInModal.reduce((sum, b) => sum + b.amount, 0);
 
-                    <div className="flex gap-2.5 w-full sm:w-auto justify-end">
-                      <button
-                        type="button"
-                        onClick={() => setIsPayMiscBulkOpen(false)}
-                        className="px-4 py-2 bg-slate-200 hover:bg-slate-300 text-slate-700 font-bold rounded-xl text-xs transition-all cursor-pointer"
-                      >
-                        Batal
-                      </button>
-                      <button
-                        type="button"
-                        disabled={isSubmittingPayMiscBulk || selectedMiscBillIds.length === 0}
-                        onClick={() => handlePayMiscBulk(selectedMiscBillIds)}
-                        className="px-5 py-2 bg-emerald-600 hover:bg-emerald-700 text-white font-extrabold rounded-xl text-xs flex items-center justify-center gap-2 transition-all cursor-pointer shadow-md disabled:opacity-50"
-                      >
-                        <CheckSquare size={15} />
-                        <span>{isSubmittingPayMiscBulk ? "Memproses..." : `Proses Bayar Lunas (${selectedMiscBillIds.length})`}</span>
-                      </button>
-                    </div>
-                  </div>
+                    return (
+                      <div className="p-4 bg-slate-50 border-t border-slate-150 flex flex-col sm:flex-row justify-between items-center gap-3 shrink-0">
+                        <div className="text-left w-full sm:w-auto">
+                          <span className="text-[10px] text-slate-400 uppercase font-bold block">
+                            Ringkasan Nota Kolektif (Per Siswa):
+                          </span>
+                          <span className="text-xs font-black text-slate-800">
+                            {selectedInModal.length} Tagihan ({distinctModalStudents} Nota Siswa) &bull; Total:{" "}
+                            <span className="text-emerald-600 font-mono">
+                              Rp {totalModalAmount.toLocaleString("id-ID")}
+                            </span>
+                          </span>
+                        </div>
+
+                        <div className="flex flex-wrap gap-2 w-full sm:w-auto justify-end">
+                          <button
+                            type="button"
+                            onClick={() => setIsPayMiscBulkOpen(false)}
+                            className="px-3.5 py-2 bg-slate-200 hover:bg-slate-300 text-slate-700 font-bold rounded-xl text-xs transition-all cursor-pointer"
+                          >
+                            Batal
+                          </button>
+                          {payMiscBulkMode === "print_paid" ? (
+                            <button
+                              type="button"
+                              disabled={selectedInModal.length === 0}
+                              onClick={() => {
+                                setIsPayMiscBulkOpen(false);
+                                handleOpenCollectiveMiscReceipt(selectedInModal, false);
+                              }}
+                              className="px-4 py-2 bg-amber-600 hover:bg-amber-700 text-white font-extrabold rounded-xl text-xs flex items-center justify-center gap-1.5 transition-all cursor-pointer shadow-md disabled:opacity-50"
+                            >
+                              <Printer size={15} />
+                              <span>Cetak Nota Kolektif ({distinctModalStudents} Siswa)</span>
+                            </button>
+                          ) : (
+                            <>
+                              <button
+                                type="button"
+                                disabled={isSubmittingPayMiscBulk || selectedInModal.length === 0}
+                                onClick={() => handlePayMiscBulk(selectedMiscBillIds, false)}
+                                className="px-3.5 py-2 bg-slate-700 hover:bg-slate-800 text-white font-bold rounded-xl text-xs flex items-center justify-center gap-1.5 transition-all cursor-pointer disabled:opacity-50"
+                              >
+                                <CheckSquare size={14} />
+                                <span>Bayar Saja ({selectedInModal.length})</span>
+                              </button>
+                              <button
+                                type="button"
+                                disabled={isSubmittingPayMiscBulk || selectedInModal.length === 0}
+                                onClick={() => handlePayMiscBulk(selectedMiscBillIds, true)}
+                                className="px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white font-extrabold rounded-xl text-xs flex items-center justify-center gap-1.5 transition-all cursor-pointer shadow-md disabled:opacity-50"
+                              >
+                                <Printer size={15} />
+                                <span>
+                                  {isSubmittingPayMiscBulk
+                                    ? "Memproses..."
+                                    : `Bayar & Cetak Nota Kolektif (${distinctModalStudents} Siswa)`}
+                                </span>
+                              </button>
+                            </>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })()}
                 </div>
               </div>
             )}
@@ -20230,9 +20533,15 @@ export default function AdminPanel({
                 <div className="flex items-center gap-2 min-w-0">
                   <span className="p-1.5 bg-emerald-100 text-emerald-800 rounded-xl text-xs font-bold shrink-0">🧾</span>
                   <div className="truncate">
-                    <h3 className="font-black text-xs sm:text-sm text-slate-900 leading-tight truncate">Cetak Kuitansi Pembayaran</h3>
+                    <h3 className="font-black text-xs sm:text-sm text-slate-900 leading-tight truncate">
+                      {receiptToPrint.detail?.isCollectivePerStudent
+                        ? `Cetak Nota Kolektif (${receiptToPrint.detail.studentReceipts?.length || 1} Nota Siswa)`
+                        : "Cetak Kuitansi Pembayaran"}
+                    </h3>
                     <p className="text-[10px] text-slate-500 font-medium truncate">
-                      {receiptToPrint.type === "consolidated" 
+                      {receiptToPrint.detail?.isCollectivePerStudent
+                        ? `Tercetak Per Siswa Masing-masing (${receiptToPrint.detail.totalBillsCount || 1} Tagihan • Total Rp ${(receiptToPrint.detail.amount || 0).toLocaleString("id-ID")})`
+                        : receiptToPrint.type === "consolidated" 
                         ? `Keranjang Gabungan (${receiptToPrint.detail.items?.length || 0} Item: SPP / Tabungan / Lain-lain)` 
                         : receiptToPrint.type === "spp" 
                         ? `Iuran SPP (${receiptToPrint.detail.month} ${receiptToPrint.detail.year})` 
@@ -20273,6 +20582,41 @@ export default function AdminPanel({
                   Format Thermal (Roll Kasir)
                 </button>
               </div>
+
+              {/* Page Break Mode Switcher for Multi-Student Collective Standard Print */}
+              {receiptToPrint.detail?.isCollectivePerStudent &&
+                (receiptToPrint.detail?.studentReceipts?.length || 0) > 1 &&
+                receiptPrintFormat === "standard" && (
+                  <div className="flex items-center justify-between gap-2 bg-amber-50/90 border border-amber-200 rounded-xl px-3 py-1.5 text-[11px]">
+                    <span className="font-bold text-amber-900">
+                      Tata Letak Cetak ({receiptToPrint.detail.studentReceipts.length} Siswa):
+                    </span>
+                    <div className="flex items-center gap-1">
+                      <button
+                        type="button"
+                        onClick={() => setCollectivePageBreakMode("cutline")}
+                        className={`px-2.5 py-1 rounded-lg font-bold text-[10px] cursor-pointer transition-all ${
+                          collectivePageBreakMode === "cutline"
+                            ? "bg-amber-600 text-white shadow-2xs"
+                            : "bg-white text-amber-800 border border-amber-200 hover:bg-amber-100"
+                        }`}
+                      >
+                        ✂️ Garis Potong (Hemat Kertas)
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setCollectivePageBreakMode("pagebreak")}
+                        className={`px-2.5 py-1 rounded-lg font-bold text-[10px] cursor-pointer transition-all ${
+                          collectivePageBreakMode === "pagebreak"
+                            ? "bg-amber-600 text-white shadow-2xs"
+                            : "bg-white text-amber-800 border border-amber-200 hover:bg-amber-100"
+                        }`}
+                      >
+                        📄 1 Halaman / Siswa
+                      </button>
+                    </div>
+                  </div>
+                )}
             </div>
 
             {/* Scrollable Middle Container: min-h-0 is essential so flexbox shrinks inside max-height */}
@@ -20280,592 +20624,681 @@ export default function AdminPanel({
               {/* Kuitansi core print page section starting here */}
               <div
                 id="print-receipt-section"
-              className={
-                receiptPrintFormat === "thermal"
-                  ? "bg-white text-slate-900 p-2 font-mono flex flex-col gap-2.5 text-[10px] leading-tight text-center relative print-thermal w-full max-w-[76mm] mx-auto border-none select-all"
-                  : "bg-white text-slate-900 p-6 rounded-lg font-sans border border-slate-100 flex flex-col gap-6 text-[11px] leading-relaxed relative"
-              }
-            >
-              {receiptPrintFormat === "thermal" ? (
-                /* THERMAL RECEIPT LAYOUT */
-                <div className="flex flex-col gap-2.5 text-slate-900 font-mono text-left select-all">
-                  {/* Small Header */}
-                  <div className="flex items-center gap-1.5 border-b border-dashed border-slate-900 pb-2.5">
-                    {schoolIdentity?.logo && (
-                      <img
-                        src={schoolIdentity.logo}
-                        className="w-8 h-8 object-contain shrink-0 grayscale"
-                        alt="Logo Left"
-                        referrerPolicy="no-referrer"
-                      />
-                    )}
-                    <div className="flex-1 text-center font-black uppercase text-xs tracking-wider">
-                      <span className="block text-sm font-extrabold leading-tight">
-                        {schoolIdentity?.name || "SMP MA'ARIF NU PANDAAN"}
-                      </span>
-                      <span className="block text-[8px] font-normal normal-case leading-none mt-1">
-                        {schoolIdentity?.subheading ||
-                          "Lembaga Pendidikan Maarif Nahdlatul Ulama"}
-                      </span>
-                      <span className="block text-[7.5px] font-normal mt-0.5 leading-tight">
-                        {schoolIdentity?.address || "Pasuruan, Jawa Timur"}
-                      </span>
-                    </div>
-                    {schoolIdentity?.logo2 && (
-                      <img
-                        src={schoolIdentity.logo2}
-                        className="w-8 h-8 object-contain shrink-0 grayscale"
-                        alt="Logo Right"
-                        referrerPolicy="no-referrer"
-                      />
-                    )}
-                  </div>
+                className={
+                  receiptPrintFormat === "thermal"
+                    ? "bg-white text-slate-900 p-2 font-mono flex flex-col gap-4 text-[10px] leading-tight text-center relative print-thermal w-full max-w-[76mm] mx-auto border-none select-all"
+                    : "bg-white text-slate-900 rounded-lg font-sans flex flex-col gap-6 text-[11px] leading-relaxed relative"
+                }
+              >
+                {(() => {
+                  const receiptEntries: Array<{
+                    type: "spp" | "savings" | "misc" | "consolidated";
+                    detail: any;
+                    student: Student;
+                  }> =
+                    receiptToPrint.detail?.isCollectivePerStudent &&
+                    Array.isArray(receiptToPrint.detail?.studentReceipts)
+                      ? receiptToPrint.detail.studentReceipts.map((sr: any) => ({
+                          type: "consolidated" as const,
+                          detail: {
+                            id: sr.refId,
+                            amount: sr.totalAmount,
+                            items: sr.items,
+                            paidAt: sr.paidAt,
+                            paymentMethod: sr.paymentMethod,
+                            status: sr.isPaid ? "paid" : "unpaid",
+                            student: sr.student,
+                          },
+                          student: sr.student,
+                        }))
+                      : [receiptToPrint];
 
-                  <div className="text-center font-mono font-bold uppercase text-[9px] py-1 border-b border-dashed border-slate-900">
-                    <span>* BUKTI PEMBAYARAN RESMI *</span>
-                    <p className="text-[8px] font-mono normal-case tracking-tight mt-0.5">
-                      Ref: #
-                      {receiptToPrint.detail.id.substring(0, 10).toUpperCase()}
-                    </p>
-                    <div className="flex flex-col gap-0.5 text-[8px] font-semibold normal-case mt-1 border-t border-dotted border-slate-300 pt-1 text-left">
-                      <div className="flex justify-between">
-                        <span className="text-slate-600">Tgl. Bayar:</span>
-                        <span className="font-bold text-slate-900">
-                          {receiptToPrint.type === "spp"
-                            ? receiptToPrint.detail.paidAt
-                              ? new Date(receiptToPrint.detail.paidAt).toLocaleDateString("id-ID", {
-                                  day: "numeric",
-                                  month: "short",
-                                  year: "numeric",
-                                })
-                              : receiptToPrint.detail.status === "paid"
-                                ? new Date().toLocaleDateString("id-ID", {
-                                    day: "numeric",
-                                    month: "short",
-                                    year: "numeric",
-                                  })
-                                : "Belum Lunas"
-                            : receiptToPrint.type === "consolidated" || receiptToPrint.type === "misc"
-                              ? receiptToPrint.detail.paidAt
-                                ? new Date(receiptToPrint.detail.paidAt).toLocaleDateString("id-ID", {
-                                    day: "numeric",
-                                    month: "short",
-                                    year: "numeric",
-                                  })
-                                : new Date().toLocaleDateString("id-ID", {
-                                    day: "numeric",
-                                    month: "short",
-                                    year: "numeric",
-                                  })
-                              : receiptToPrint.detail.createdAt
-                                ? new Date(receiptToPrint.detail.createdAt).toLocaleDateString("id-ID", {
-                                    day: "numeric",
-                                    month: "short",
-                                    year: "numeric",
-                                  })
-                                : new Date().toLocaleDateString("id-ID", {
-                                    day: "numeric",
-                                    month: "short",
-                                    year: "numeric",
-                                  })}
-                        </span>
-                      </div>
-                      <div className="flex justify-between">
-                        <span className="text-slate-600">Tgl. Cetak:</span>
-                        <span className="font-mono text-slate-900">
-                          {new Date().toLocaleDateString("id-ID", {
-                            day: "numeric",
-                            month: "short",
-                            year: "numeric",
-                          })}{" "}
-                          &bull;{" "}
-                          {new Date().toLocaleTimeString("id-ID", {
-                            hour: "2-digit",
-                            minute: "2-digit",
-                          })}
-                        </span>
-                      </div>
-                    </div>
-                  </div>
+                  return receiptEntries.map((entryReceipt, entryIdx) => {
+                    const isLastEntry = entryIdx === receiptEntries.length - 1;
+                    const isMultiEntry = receiptEntries.length > 1;
 
-                  {/* Student details */}
-                  <div className="flex flex-col gap-0.5 text-[8.5px] pb-1.5 border-b border-dashed border-slate-900 uppercase">
-                    <div className="flex justify-between">
-                      <span>Murid:</span>
-                      <span className="font-bold">
-                        {receiptToPrint.student.name}
-                      </span>
-                    </div>
-                    <div className="flex justify-between">
-                      <span>NIS:</span>
-                      <span className="font-mono">
-                        {receiptToPrint.student.nis}
-                      </span>
-                    </div>
-                    <div className="flex justify-between">
-                      <span>Kelas:</span>
-                      <span>Kelas {receiptToPrint.student.class}</span>
-                    </div>
-                  </div>
-
-                  {/* Items list */}
-                  <div className="flex flex-col gap-1.5 py-1 text-[8.5px] border-b border-dashed border-slate-900">
-                    <div className="flex justify-between font-bold uppercase border-b border-dotted border-slate-950 pb-0.5">
-                      <span>Pesanan / Item</span>
-                      <span>Subtotal</span>
-                    </div>
-                    {receiptToPrint.type === "consolidated" ? (
-                      receiptToPrint.detail.items.map(
-                        (item: any, i: number) => (
-                          <div key={i} className="flex flex-col gap-0.5 py-0.5">
-                            <div className="flex justify-between font-bold">
-                              <span className="uppercase">{item.name}</span>
-                              <span className="font-mono shrink-0">
-                                Rp {item.amount.toLocaleString("id-ID")}
-                              </span>
-                            </div>
-                            {item.desc && (
-                              <span
-                                className="text-[7.5px] text-slate-600 leading-tight normal-case"
-                                dangerouslySetInnerHTML={{ __html: item.desc }}
-                              />
-                            )}
+                    return (
+                      <div
+                        key={`${entryReceipt.student.id}-${entryReceipt.detail.id}-${entryIdx}`}
+                        style={{
+                          pageBreakInside: "avoid",
+                          breakInside: "avoid",
+                          pageBreakAfter:
+                            !isLastEntry &&
+                            (receiptPrintFormat === "thermal" ||
+                              collectivePageBreakMode === "pagebreak")
+                              ? "always"
+                              : "auto",
+                        }}
+                        className="flex flex-col"
+                      >
+                        {/* Screen-only student badge when printing collective per-student receipts */}
+                        {isMultiEntry && (
+                          <div className="no-print mb-2 px-3 py-1.5 bg-indigo-50 border border-indigo-200 rounded-xl flex items-center justify-between text-[11px] font-bold text-indigo-900">
+                            <span>
+                              Nota Siswa #{entryIdx + 1} dari {receiptEntries.length}:{" "}
+                              <strong className="font-black">{entryReceipt.student.name}</strong>
+                            </span>
+                            <span className="font-mono text-[10px] text-indigo-700">
+                              NIS: {entryReceipt.student.nis} &bull; Kelas {entryReceipt.student.class}
+                            </span>
                           </div>
-                        ),
-                      )
-                    ) : (
-                      <div className="flex justify-between font-bold py-0.5 uppercase">
-                        <div>
-                          {receiptToPrint.type === "spp" ? (
-                            <>
-                              <span>Iuran SPP Bulanan</span>
-                              <p className="text-[7.5px] text-slate-650 normal-case">
-                                Bulan: {receiptToPrint.detail.month}{" "}
-                                {receiptToPrint.detail.year}
-                              </p>
-                            </>
-                          ) : receiptToPrint.type === "misc" ? (
-                            <>
-                              <span>{receiptToPrint.detail.title}</span>
-                              <p className="text-[7.5px] text-slate-650 normal-case">
-                                Status: LUNAS (PAID)
-                              </p>
-                            </>
-                          ) : (
-                            <>
-                              <span>
-                                Tabungan (
-                                {receiptToPrint.detail.type === "deposit"
-                                  ? "Penyetoran"
-                                  : "Penarikan"}
-                                )
-                              </span>
-                              <p className="text-[7.5px] text-slate-650 normal-case">
-                                Memo: "
-                                {receiptToPrint.detail.notes ||
-                                  "Transaksi Tabungan"}
-                                "
-                              </p>
-                            </>
-                          )}
-                        </div>
-                        <span className="font-mono shrink-0">
-                          Rp{" "}
-                          {receiptToPrint.detail.amount.toLocaleString("id-ID")}
-                        </span>
-                      </div>
-                    )}
-                  </div>
-
-                  {/* Grand total */}
-                  <div className="flex justify-between items-center text-[10px] font-bold uppercase py-1 border-b border-dashed border-slate-900">
-                    <span>Total Pembayaran:</span>
-                    <span className="font-mono text-xs">
-                      Rp {receiptToPrint.detail.amount.toLocaleString("id-ID")}
-                    </span>
-                  </div>
-
-                  {/* Words */}
-                  <div className="text-[7.5px] leading-tight italic pb-2 border-b border-dashed border-slate-900">
-                    Terbilang:{" "}
-                    {indonesianWordsForRupiah(receiptToPrint.detail.amount)}
-                  </div>
-
-                  {/* Penyetor & Bendahara Info (No signature space) */}
-                  <div className="grid grid-cols-2 text-[8px] text-center uppercase gap-1 pt-2">
-                    <div>
-                      <span className="block text-[6.5px] text-slate-500">Penyetor/Murid</span>
-                      <span className="font-bold block truncate">({receiptToPrint.student.name.substring(0, 14)})</span>
-                    </div>
-                    <div>
-                      <span className="block text-[6.5px] text-slate-500">Bendahara/Admin</span>
-                      <span className="font-bold block truncate">({schoolIdentity?.treasurer || "Bendahara"})</span>
-                    </div>
-                  </div>
-
-                  {/* Ringkasan Status Keuangan Siswa & QR Code NIS */}
-                  <ReceiptFinancialFooter
-                    student={receiptToPrint.student}
-                    bills={billsByStudentId.get(receiptToPrint.student.id) || []}
-                    miscBills={miscBillsByStudentId.get(receiptToPrint.student.id) || []}
-                    allStudents={students}
-                    currentReceipt={receiptToPrint}
-                    format="thermal"
-                  />
-
-                  <div className="text-center text-[7px] leading-none tracking-tight mt-4 text-slate-550 border-t border-dotted border-slate-900 pt-2 uppercase">
-                    *** TERIMA KASIH ***
-                    <p className="mt-1 font-mono text-[6.5px] tracking-widest text-[6px]">
-                      SMP Ma'arif NU Pandaan
-                    </p>
-                  </div>
-                </div>
-              ) : (
-                /* STANDARD RECEIPT LAYOUT */
-                <>
-                  {/* Paid Status Watermark Badge on the Receipt itself */}
-                  {((receiptToPrint.type === "spp" &&
-                    receiptToPrint.detail.status === "paid") ||
-                    receiptToPrint.type === "consolidated" ||
-                    (receiptToPrint.type === "misc" &&
-                      receiptToPrint.detail.status === "paid") ||
-                    (receiptToPrint.type === "savings" &&
-                      (receiptToPrint.detail.status === "success" ||
-                        !receiptToPrint.detail.status ||
-                        receiptToPrint.detail.status === "completed"))) && (
-                    <div className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 rotate-12 border-4 border-dashed border-emerald-500/15 rounded-2xl px-6 py-2 pointer-events-none select-none z-0">
-                      <span className="font-sans font-black tracking-widest text-[36px] uppercase text-emerald-500/15">
-                        {receiptToPrint.type === "consolidated" || receiptToPrint.type === "misc"
-                          ? "LUNAS"
-                          : receiptToPrint.type === "spp"
-                            ? "LUNAS"
-                            : "SUKSES"}
-                      </span>
-                    </div>
-                  )}
-
-                  {/* Receipt Header */}
-                  {schoolIdentity?.letterhead ? (
-                    <div className="border-b-2 border-slate-900 pb-2 flex flex-col items-center">
-                      <img
-                        src={schoolIdentity.letterhead}
-                        className="w-full h-auto block"
-                        alt="Kop Surat"
-                        referrerPolicy="no-referrer"
-                      />
-                      <div className="w-full text-right font-mono mt-1 text-[8px] text-slate-400 flex justify-between items-center select-none">
-                        <span className="font-extrabold text-slate-800 text-[9px]">
-                          KUITANSI RESMI
-                        </span>
-                        <span>
-                          Ref: #
-                          {receiptToPrint.detail.id
-                            .substring(0, 10)
-                            .toUpperCase()}
-                        </span>
-                      </div>
-                    </div>
-                  ) : (
-                    <div className="border-b-2 border-slate-900 pb-4 flex justify-between items-center gap-3">
-                      <div className="flex items-center gap-3">
-                        {schoolIdentity?.logo && (
-                          <img
-                            src={schoolIdentity.logo}
-                            className="w-10 h-10 object-contain print-receipt-logo"
-                            alt="Logo"
-                            referrerPolicy="no-referrer"
-                          />
                         )}
-                        <div className="flex flex-col gap-0.5 text-left">
-                          <span className="text-xs font-black uppercase tracking-wider text-slate-800">
-                            {schoolIdentity?.name || "SMP MA'ARIF NU PANDAAN"}
-                          </span>
-                          <span className="text-[9px] text-slate-500 uppercase tracking-widest leading-none block">
-                            {schoolIdentity?.subheading ||
-                              "Lembaga Pendidikan Maarif Nahdlatul Ulama"}
-                          </span>
-                          <span className="text-[8px] text-slate-400 block font-medium mt-0.5">
-                            {schoolIdentity?.accreditation || "Terakreditasi A"}{" "}
-                            &bull;{" "}
-                            {schoolIdentity?.address ||
-                              "Pasuruan, Jawa Timur, Indonesia"}{" "}
-                            &bull; Telp:{" "}
-                            {schoolIdentity?.phone || "(0343) 631234"}
-                          </span>
-                        </div>
-                      </div>
-                      <div className="flex items-center gap-3 shrink-0">
-                        {schoolIdentity?.logo2 && (
-                          <img
-                            src={schoolIdentity.logo2}
-                            className="w-10 h-10 object-contain print-receipt-logo"
-                            alt="Logo 2"
-                            referrerPolicy="no-referrer"
-                          />
-                        )}
-                        <div className="text-right flex flex-col gap-0.5 font-mono">
-                          <span className="text-xs font-extrabold text-slate-850">
-                            KUITANSI RESMI
-                          </span>
-                          <span className="text-[8px] text-slate-400 block">
-                            Ref: #
-                            {receiptToPrint.detail.id
-                              .substring(0, 10)
-                              .toUpperCase()}
-                          </span>
-                        </div>
-                      </div>
-                    </div>
-                  )}
 
-                  {/* Patient/Student Data Row */}
-                  <div className="flex flex-col gap-1 text-left pb-3 border-b border-dashed border-slate-300 text-slate-700 font-sans text-xs">
-                    <div className="grid grid-cols-[120px_12px_1fr] leading-relaxed">
-                      <span className="font-bold text-slate-500">
-                        Wali Murid/Siswa
-                      </span>
-                      <span className="text-slate-400 font-bold">:</span>
-                      <span className="font-bold text-slate-900">
-                        {receiptToPrint.student.name}
-                      </span>
-                    </div>
-                    <div className="grid grid-cols-[120px_12px_1fr] leading-relaxed">
-                      <span className="font-bold text-slate-500">NIS</span>
-                      <span className="text-slate-400 font-bold">:</span>
-                      <span className="font-mono font-bold text-slate-800">
-                        {receiptToPrint.student.nis}
-                      </span>
-                    </div>
-                    <div className="grid grid-cols-[120px_12px_1fr] leading-relaxed">
-                      <span className="font-bold text-slate-500">Kelas</span>
-                      <span className="text-slate-400 font-bold">:</span>
-                      <span className="font-bold text-slate-800 text-normal">
-                        {receiptToPrint.student.class}
-                      </span>
-                    </div>
-                  </div>
-
-                  {/* Transactions details */}
-                  <div className="flex flex-col gap-3 py-2">
-                    <div className="flex justify-between font-bold border-b border-slate-200 pb-1 text-[9px] uppercase text-slate-400">
-                      <span>Deskripsi Item Pembayaran</span>
-                      <span>Total Rupiah</span>
-                    </div>
-                    <div className="flex flex-col gap-2 w-full text-slate-800">
-                      {receiptToPrint.type === "consolidated" ? (
-                        receiptToPrint.detail.items.map(
-                          (item: any, i: number) => (
-                            <div
-                              key={i}
-                              className="flex justify-between items-center text-xs py-1 border-b border-dotted border-slate-200"
-                            >
-                              <div className="flex flex-col text-left">
-                                <span className="font-extrabold text-slate-800 text-[11px]">
-                                  {item.name}
+                        {receiptPrintFormat === "thermal" ? (
+                          /* THERMAL RECEIPT LAYOUT (PER STUDENT) */
+                          <div className="flex flex-col gap-2.5 text-slate-900 font-mono text-left select-all">
+                            {/* Small Header */}
+                            <div className="flex items-center gap-1.5 border-b border-dashed border-slate-900 pb-2.5">
+                              {schoolIdentity?.logo && (
+                                <img
+                                  src={schoolIdentity.logo}
+                                  className="w-8 h-8 object-contain shrink-0 grayscale"
+                                  alt="Logo Left"
+                                  referrerPolicy="no-referrer"
+                                />
+                              )}
+                              <div className="flex-1 text-center font-black uppercase text-xs tracking-wider">
+                                <span className="block text-sm font-extrabold leading-tight">
+                                  {schoolIdentity?.name || "SMP MA'ARIF NU PANDAAN"}
                                 </span>
-                                <span
-                                  className="text-[9px] text-slate-500 font-medium leading-none mt-1"
-                                  dangerouslySetInnerHTML={{
-                                    __html: item.desc || "",
-                                  }}
-                                ></span>
+                                <span className="block text-[8px] font-normal normal-case leading-none mt-1">
+                                  {schoolIdentity?.subheading ||
+                                    "Lembaga Pendidikan Maarif Nahdlatul Ulama"}
+                                </span>
+                                <span className="block text-[7.5px] font-normal mt-0.5 leading-tight">
+                                  {schoolIdentity?.address || "Pasuruan, Jawa Timur"}
+                                </span>
                               </div>
-                              <span className="font-mono font-bold text-slate-800 text-xs text-right shrink-0">
-                                Rp {item.amount.toLocaleString("id-ID")},00
+                              {schoolIdentity?.logo2 && (
+                                <img
+                                  src={schoolIdentity.logo2}
+                                  className="w-8 h-8 object-contain shrink-0 grayscale"
+                                  alt="Logo Right"
+                                  referrerPolicy="no-referrer"
+                                />
+                              )}
+                            </div>
+
+                            <div className="text-center font-mono font-bold uppercase text-[9px] py-1 border-b border-dashed border-slate-900">
+                              <span>* BUKTI PEMBAYARAN RESMI *</span>
+                              <p className="text-[8px] font-mono normal-case tracking-tight mt-0.5">
+                                Ref: #{entryReceipt.detail.id.substring(0, 10).toUpperCase()}
+                              </p>
+                              <div className="flex flex-col gap-0.5 text-[8px] font-semibold normal-case mt-1 border-t border-dotted border-slate-300 pt-1 text-left">
+                                <div className="flex justify-between">
+                                  <span className="text-slate-600">Tgl. Bayar:</span>
+                                  <span className="font-bold text-slate-900">
+                                    {entryReceipt.type === "spp"
+                                      ? entryReceipt.detail.paidAt
+                                        ? new Date(entryReceipt.detail.paidAt).toLocaleDateString("id-ID", {
+                                            day: "numeric",
+                                            month: "short",
+                                            year: "numeric",
+                                          })
+                                        : entryReceipt.detail.status === "paid"
+                                          ? new Date().toLocaleDateString("id-ID", {
+                                              day: "numeric",
+                                              month: "short",
+                                              year: "numeric",
+                                            })
+                                          : "Belum Lunas"
+                                      : entryReceipt.type === "consolidated" || entryReceipt.type === "misc"
+                                        ? entryReceipt.detail.paidAt
+                                          ? new Date(entryReceipt.detail.paidAt).toLocaleDateString("id-ID", {
+                                              day: "numeric",
+                                              month: "short",
+                                              year: "numeric",
+                                            })
+                                          : new Date().toLocaleDateString("id-ID", {
+                                              day: "numeric",
+                                              month: "short",
+                                              year: "numeric",
+                                            })
+                                        : entryReceipt.detail.createdAt
+                                          ? new Date(entryReceipt.detail.createdAt).toLocaleDateString("id-ID", {
+                                              day: "numeric",
+                                              month: "short",
+                                              year: "numeric",
+                                            })
+                                          : new Date().toLocaleDateString("id-ID", {
+                                              day: "numeric",
+                                              month: "short",
+                                              year: "numeric",
+                                            })}
+                                  </span>
+                                </div>
+                                <div className="flex justify-between">
+                                  <span className="text-slate-600">Tgl. Cetak:</span>
+                                  <span className="font-mono text-slate-900">
+                                    {new Date().toLocaleDateString("id-ID", {
+                                      day: "numeric",
+                                      month: "short",
+                                      year: "numeric",
+                                    })}{" "}
+                                    &bull;{" "}
+                                    {new Date().toLocaleTimeString("id-ID", {
+                                      hour: "2-digit",
+                                      minute: "2-digit",
+                                    })}
+                                  </span>
+                                </div>
+                              </div>
+                            </div>
+
+                            {/* Student details */}
+                            <div className="flex flex-col gap-0.5 text-[8.5px] pb-1.5 border-b border-dashed border-slate-900 uppercase">
+                              <div className="flex justify-between">
+                                <span>Murid:</span>
+                                <span className="font-bold">
+                                  {entryReceipt.student.name}
+                                </span>
+                              </div>
+                              <div className="flex justify-between">
+                                <span>NIS:</span>
+                                <span className="font-mono">
+                                  {entryReceipt.student.nis}
+                                </span>
+                              </div>
+                              <div className="flex justify-between">
+                                <span>Kelas:</span>
+                                <span>Kelas {entryReceipt.student.class}</span>
+                              </div>
+                            </div>
+
+                            {/* Items list */}
+                            <div className="flex flex-col gap-1.5 py-1 text-[8.5px] border-b border-dashed border-slate-900">
+                              <div className="flex justify-between font-bold uppercase border-b border-dotted border-slate-950 pb-0.5">
+                                <span>Pesanan / Item</span>
+                                <span>Subtotal</span>
+                              </div>
+                              {entryReceipt.type === "consolidated" ? (
+                                entryReceipt.detail.items.map(
+                                  (item: any, i: number) => (
+                                    <div key={i} className="flex flex-col gap-0.5 py-0.5">
+                                      <div className="flex justify-between font-bold">
+                                        <span className="uppercase">{item.name}</span>
+                                        <span className="font-mono shrink-0">
+                                          Rp {item.amount.toLocaleString("id-ID")}
+                                        </span>
+                                      </div>
+                                      {item.desc && (
+                                        <span
+                                          className="text-[7.5px] text-slate-600 leading-tight normal-case"
+                                          dangerouslySetInnerHTML={{ __html: item.desc }}
+                                        />
+                                      )}
+                                    </div>
+                                  ),
+                                )
+                              ) : (
+                                <div className="flex justify-between font-bold py-0.5 uppercase">
+                                  <div>
+                                    {entryReceipt.type === "spp" ? (
+                                      <>
+                                        <span>Iuran SPP Bulanan</span>
+                                        <p className="text-[7.5px] text-slate-650 normal-case">
+                                          Bulan: {entryReceipt.detail.month}{" "}
+                                          {entryReceipt.detail.year}
+                                        </p>
+                                      </>
+                                    ) : entryReceipt.type === "misc" ? (
+                                      <>
+                                        <span>{entryReceipt.detail.title}</span>
+                                        <p className="text-[7.5px] text-slate-650 normal-case">
+                                          Status: LUNAS (PAID)
+                                        </p>
+                                      </>
+                                    ) : (
+                                      <>
+                                        <span>
+                                          Tabungan (
+                                          {entryReceipt.detail.type === "deposit"
+                                            ? "Penyetoran"
+                                            : "Penarikan"}
+                                          )
+                                        </span>
+                                        <p className="text-[7.5px] text-slate-650 normal-case">
+                                          Memo: "
+                                          {entryReceipt.detail.notes ||
+                                            "Transaksi Tabungan"}
+                                          "
+                                        </p>
+                                      </>
+                                    )}
+                                  </div>
+                                  <span className="font-mono shrink-0">
+                                    Rp{" "}
+                                    {entryReceipt.detail.amount.toLocaleString("id-ID")}
+                                  </span>
+                                </div>
+                              )}
+                            </div>
+
+                            {/* Grand total */}
+                            <div className="flex justify-between items-center text-[10px] font-bold uppercase py-1 border-b border-dashed border-slate-900">
+                              <span>Total Pembayaran:</span>
+                              <span className="font-mono text-xs">
+                                Rp {entryReceipt.detail.amount.toLocaleString("id-ID")}
                               </span>
                             </div>
-                          ),
-                        )
-                      ) : (
-                        <div className="flex justify-between items-center w-full">
-                          <div className="flex flex-col gap-0.5 text-left">
-                            {receiptToPrint.type === "spp" ? (
-                              <>
-                                <span className="font-bold text-slate-800 text-xs">
-                                  Pembayaran Iuran SPP Wajib Bulanan
-                                </span>
-                                <span className="text-[9px] text-slate-500 font-medium leading-none mt-1">
-                                  Bulan periodik: {receiptToPrint.detail.month}{" "}
-                                  {receiptToPrint.detail.year} &bull; Metode:{" "}
-                                  {receiptToPrint.detail.paymentMethod?.toUpperCase() ||
-                                    "CASH / MANUALLY ENTERED"}
-                                </span>
-                              </>
-                            ) : receiptToPrint.type === "misc" ? (
-                              <>
-                                <span className="font-bold text-slate-800 text-xs">
-                                  {receiptToPrint.detail.title}
-                                </span>
-                                <span className="text-[9px] text-slate-500 font-medium leading-none mt-1">
-                                  Pembayaran Iuran Lain-lain &bull; Metode:{" "}
-                                  {receiptToPrint.detail.paymentMethod?.toUpperCase() ||
-                                    "CASH / MANUALLY ENTERED"}
-                                </span>
-                              </>
-                            ) : (
-                              <>
-                                <span className="font-bold text-slate-800 text-xs">
-                                  Mutasi Keuangan Rekening Tabungan
-                                </span>
-                                <span className="text-[9px] text-slate-500 font-medium leading-none mt-1">
-                                  {receiptToPrint.detail.type === "deposit"
-                                    ? "Penyetoran Saldo Tunai"
-                                    : "Penarikan Saldo Tunai"}{" "}
-                                  &bull; Memo: "
-                                  {receiptToPrint.detail.notes ||
-                                    "Transaksi Teller Tabungan"}
-                                  "
-                                </span>
-                              </>
+
+                            {/* Words */}
+                            <div className="text-[7.5px] leading-tight italic pb-2 border-b border-dashed border-slate-900">
+                              Terbilang:{" "}
+                              {indonesianWordsForRupiah(entryReceipt.detail.amount)}
+                            </div>
+
+                            {/* Penyetor & Bendahara Info (No signature space) */}
+                            <div className="grid grid-cols-2 text-[8px] text-center uppercase gap-1 pt-2">
+                              <div>
+                                <span className="block text-[6.5px] text-slate-500">Penyetor/Murid</span>
+                                <span className="font-bold block truncate">({entryReceipt.student.name.substring(0, 14)})</span>
+                              </div>
+                              <div>
+                                <span className="block text-[6.5px] text-slate-500">Bendahara/Admin</span>
+                                <span className="font-bold block truncate">({schoolIdentity?.treasurer || "Bendahara"})</span>
+                              </div>
+                            </div>
+
+                            {/* Ringkasan Status Keuangan Siswa & QR Code NIS */}
+                            <ReceiptFinancialFooter
+                              student={entryReceipt.student}
+                              bills={billsByStudentId.get(entryReceipt.student.id) || []}
+                              miscBills={miscBillsByStudentId.get(entryReceipt.student.id) || []}
+                              allStudents={students}
+                              currentReceipt={entryReceipt}
+                              format="thermal"
+                            />
+
+                            <div className="text-center text-[7px] leading-none tracking-tight mt-4 text-slate-550 border-t border-dotted border-slate-900 pt-2 uppercase">
+                              *** TERIMA KASIH ***
+                              <p className="mt-1 font-mono text-[6.5px] tracking-widest text-[6px]">
+                                SMP Ma'arif NU Pandaan
+                              </p>
+                            </div>
+
+                            {!isLastEntry && (
+                              <div className="py-3 text-center text-[8px] font-mono text-slate-400 border-b-2 border-dashed border-slate-400 my-2">
+                                --- ✂ POTONG STRUK SISWA ✂ ---
+                              </div>
                             )}
                           </div>
-                          <span className="font-mono font-bold text-slate-800 text-xs">
-                            Rp{" "}
-                            {receiptToPrint.detail.amount.toLocaleString(
-                              "id-ID",
+                        ) : (
+                          /* STANDARD RECEIPT LAYOUT (PER STUDENT) */
+                          <div className="bg-white text-slate-900 p-6 rounded-lg font-sans border border-slate-200 flex flex-col gap-5 text-[11px] leading-relaxed relative">
+                            {/* Paid Status Watermark Badge on the Receipt itself */}
+                            {((entryReceipt.type === "spp" &&
+                              entryReceipt.detail.status === "paid") ||
+                              (entryReceipt.type === "consolidated" &&
+                                entryReceipt.detail.status !== "unpaid") ||
+                              (entryReceipt.type === "misc" &&
+                                entryReceipt.detail.status === "paid") ||
+                              (entryReceipt.type === "savings" &&
+                                (entryReceipt.detail.status === "success" ||
+                                  !entryReceipt.detail.status ||
+                                  entryReceipt.detail.status === "completed"))) && (
+                              <div className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 rotate-12 border-4 border-dashed border-emerald-500/15 rounded-2xl px-6 py-2 pointer-events-none select-none z-0">
+                                <span className="font-sans font-black tracking-widest text-[36px] uppercase text-emerald-500/15">
+                                  {entryReceipt.type === "consolidated" || entryReceipt.type === "misc"
+                                    ? "LUNAS"
+                                    : entryReceipt.type === "spp"
+                                      ? "LUNAS"
+                                      : "SUKSES"}
+                                </span>
+                              </div>
                             )}
-                            ,00
-                          </span>
-                        </div>
-                      )}
-                    </div>
-                  </div>
 
-                  {/* Wordify Terbilang Words */}
-                  <div className="flex flex-col gap-2">
-                    <div className="bg-slate-50 p-3 rounded-lg border border-slate-100 font-medium italic text-slate-650 text-[10px] text-left">
-                      Terbilang:{" "}
-                      <span className="font-bold not-italic font-sans text-slate-850">
-                        #
-                        {indonesianWordsForRupiah(receiptToPrint.detail.amount)}
-                        #
-                      </span>
-                    </div>
-                    <div className="text-[9px] text-slate-500 font-semibold pl-1 text-left">
-                      Tanggal Cetak:{" "}
-                      {new Date().toLocaleDateString("id-ID", {
-                        day: "numeric",
-                        month: "long",
-                        year: "numeric",
-                      })}
-                    </div>
-                  </div>
+                            {/* Receipt Header */}
+                            {schoolIdentity?.letterhead ? (
+                              <div className="border-b-2 border-slate-900 pb-2 flex flex-col items-center">
+                                <img
+                                  src={schoolIdentity.letterhead}
+                                  className="w-full h-auto block"
+                                  alt="Kop Surat"
+                                  referrerPolicy="no-referrer"
+                                />
+                                <div className="w-full text-right font-mono mt-1 text-[8px] text-slate-400 flex justify-between items-center select-none">
+                                  <span className="font-extrabold text-slate-800 text-[9px]">
+                                    KUITANSI RESMI
+                                  </span>
+                                  <span>
+                                    Ref: #
+                                    {entryReceipt.detail.id
+                                      .substring(0, 10)
+                                      .toUpperCase()}
+                                  </span>
+                                </div>
+                              </div>
+                            ) : (
+                              <div className="border-b-2 border-slate-900 pb-4 flex justify-between items-center gap-3">
+                                <div className="flex items-center gap-3">
+                                  {schoolIdentity?.logo && (
+                                    <img
+                                      src={schoolIdentity.logo}
+                                      className="w-10 h-10 object-contain print-receipt-logo"
+                                      alt="Logo"
+                                      referrerPolicy="no-referrer"
+                                    />
+                                  )}
+                                  <div className="flex flex-col gap-0.5 text-left">
+                                    <span className="text-xs font-black uppercase tracking-wider text-slate-800">
+                                      {schoolIdentity?.name || "SMP MA'ARIF NU PANDAAN"}
+                                    </span>
+                                    <span className="text-[9px] text-slate-500 uppercase tracking-widest leading-none block">
+                                      {schoolIdentity?.subheading ||
+                                        "Lembaga Pendidikan Maarif Nahdlatul Ulama"}
+                                    </span>
+                                    <span className="text-[8px] text-slate-400 block font-medium mt-0.5">
+                                      {schoolIdentity?.accreditation || "Terakreditasi A"}{" "}
+                                      &bull;{" "}
+                                      {schoolIdentity?.address ||
+                                        "Pasuruan, Jawa Timur, Indonesia"}{" "}
+                                      &bull; Telp:{" "}
+                                      {schoolIdentity?.phone || "(0343) 631234"}
+                                    </span>
+                                  </div>
+                                </div>
+                                <div className="flex items-center gap-3 shrink-0">
+                                  {schoolIdentity?.logo2 && (
+                                    <img
+                                      src={schoolIdentity.logo2}
+                                      className="w-10 h-10 object-contain print-receipt-logo"
+                                      alt="Logo 2"
+                                      referrerPolicy="no-referrer"
+                                    />
+                                  )}
+                                  <div className="text-right flex flex-col gap-0.5 font-mono">
+                                    <span className="text-xs font-extrabold text-slate-850">
+                                      KUITANSI RESMI
+                                    </span>
+                                    <span className="text-[8px] text-slate-400 block">
+                                      Ref: #
+                                      {entryReceipt.detail.id
+                                        .substring(0, 10)
+                                        .toUpperCase()}
+                                    </span>
+                                  </div>
+                                </div>
+                              </div>
+                            )}
 
-                  {/* Signatures */}
-                  <div className="grid grid-cols-2 mt-6 pt-4 border-t border-slate-100 text-[10px]">
-                    <div className="flex flex-col justify-between h-[120px] text-left">
-                      <span className="text-[8px] font-bold text-slate-400 uppercase tracking-wider block">
-                        Wali Murid / Penyetor
-                      </span>
-                      <span className="font-bold text-slate-700 font-sans border-t border-slate-300 w-32 pt-1 text-center font-bold">
-                        ({receiptToPrint.student.name.substring(0, 16)})
-                      </span>
-                    </div>
-                    <div className="flex flex-col justify-between items-end h-[120px] text-right relative">
-                      <div className="flex flex-col items-end gap-0.5">
-                        <span className="text-[10px] font-bold text-slate-800 font-sans">
-                          Pandaan,{" "}
-                          {receiptToPrint.type === "spp"
-                            ? receiptToPrint.detail.paidAt
-                              ? new Date(
-                                  receiptToPrint.detail.paidAt,
-                                ).toLocaleDateString("id-ID", {
-                                  day: "numeric",
-                                  month: "long",
-                                  year: "numeric",
-                                })
-                              : receiptToPrint.detail.status === "paid"
-                                ? new Date().toLocaleDateString("id-ID", {
-                                    day: "numeric",
-                                    month: "long",
-                                    year: "numeric",
-                                  })
-                                : "Belum Lunas"
-                            : receiptToPrint.type === "consolidated"
-                              ? new Date(
-                                  receiptToPrint.detail.paidAt,
-                                ).toLocaleDateString("id-ID", {
-                                  day: "numeric",
-                                  month: "long",
-                                  year: "numeric",
-                                })
-                              : new Date(
-                                  receiptToPrint.detail.createdAt,
-                                ).toLocaleDateString("id-ID", {
+                            {/* Student Data Row (Per Student Masing-masing) */}
+                            <div className="flex flex-col gap-1 text-left pb-3 border-b border-dashed border-slate-300 text-slate-700 font-sans text-xs">
+                              <div className="grid grid-cols-[120px_12px_1fr] leading-relaxed">
+                                <span className="font-bold text-slate-500">
+                                  Wali Murid/Siswa
+                                </span>
+                                <span className="text-slate-400 font-bold">:</span>
+                                <span className="font-bold text-slate-900">
+                                  {entryReceipt.student.name}
+                                </span>
+                              </div>
+                              <div className="grid grid-cols-[120px_12px_1fr] leading-relaxed">
+                                <span className="font-bold text-slate-500">NIS</span>
+                                <span className="text-slate-400 font-bold">:</span>
+                                <span className="font-mono font-bold text-slate-800">
+                                  {entryReceipt.student.nis}
+                                </span>
+                              </div>
+                              <div className="grid grid-cols-[120px_12px_1fr] leading-relaxed">
+                                <span className="font-bold text-slate-500">Kelas</span>
+                                <span className="text-slate-400 font-bold">:</span>
+                                <span className="font-bold text-slate-800 text-normal">
+                                  {entryReceipt.student.class}
+                                </span>
+                              </div>
+                            </div>
+
+                            {/* Transactions details */}
+                            <div className="flex flex-col gap-3 py-1">
+                              <div className="flex justify-between font-bold border-b border-slate-200 pb-1 text-[9px] uppercase text-slate-400">
+                                <span>Deskripsi Item Pembayaran</span>
+                                <span>Total Rupiah</span>
+                              </div>
+                              <div className="flex flex-col gap-2 w-full text-slate-800">
+                                {entryReceipt.type === "consolidated" ? (
+                                  <>
+                                    {entryReceipt.detail.items.map(
+                                      (item: any, i: number) => (
+                                        <div
+                                          key={i}
+                                          className="flex justify-between items-center text-xs py-1 border-b border-dotted border-slate-200"
+                                        >
+                                          <div className="flex flex-col text-left">
+                                            <span className="font-extrabold text-slate-800 text-[11px]">
+                                              {item.name}
+                                            </span>
+                                            <span
+                                              className="text-[9px] text-slate-500 font-medium leading-none mt-1"
+                                              dangerouslySetInnerHTML={{
+                                                __html: item.desc || "",
+                                              }}
+                                            ></span>
+                                          </div>
+                                          <span className="font-mono font-bold text-slate-800 text-xs text-right shrink-0">
+                                            Rp {item.amount.toLocaleString("id-ID")},00
+                                          </span>
+                                        </div>
+                                      ),
+                                    )}
+                                    <div className="flex justify-between items-center pt-1.5 text-xs font-black text-slate-900">
+                                      <span className="uppercase text-[10px] tracking-wider text-slate-600">
+                                        Total Pembayaran ({entryReceipt.detail.items.length} Tagihan)
+                                      </span>
+                                      <span className="font-mono text-sm text-emerald-700">
+                                        Rp {entryReceipt.detail.amount.toLocaleString("id-ID")},00
+                                      </span>
+                                    </div>
+                                  </>
+                                ) : (
+                                  <div className="flex justify-between items-center w-full">
+                                    <div className="flex flex-col gap-0.5 text-left">
+                                      {entryReceipt.type === "spp" ? (
+                                        <>
+                                          <span className="font-bold text-slate-800 text-xs">
+                                            Pembayaran Iuran SPP Wajib Bulanan
+                                          </span>
+                                          <span className="text-[9px] text-slate-500 font-medium leading-none mt-1">
+                                            Bulan periodik: {entryReceipt.detail.month}{" "}
+                                            {entryReceipt.detail.year} &bull; Metode:{" "}
+                                            {entryReceipt.detail.paymentMethod?.toUpperCase() ||
+                                              "CASH / MANUALLY ENTERED"}
+                                          </span>
+                                        </>
+                                      ) : entryReceipt.type === "misc" ? (
+                                        <>
+                                          <span className="font-bold text-slate-800 text-xs">
+                                            {entryReceipt.detail.title}
+                                          </span>
+                                          <span className="text-[9px] text-slate-500 font-medium leading-none mt-1">
+                                            Pembayaran Iuran Lain-lain &bull; Metode:{" "}
+                                            {entryReceipt.detail.paymentMethod?.toUpperCase() ||
+                                              "CASH / MANUALLY ENTERED"}
+                                          </span>
+                                        </>
+                                      ) : (
+                                        <>
+                                          <span className="font-bold text-slate-800 text-xs">
+                                            Mutasi Keuangan Rekening Tabungan
+                                          </span>
+                                          <span className="text-[9px] text-slate-500 font-medium leading-none mt-1">
+                                            {entryReceipt.detail.type === "deposit"
+                                              ? "Penyetoran Saldo Tunai"
+                                              : "Penarikan Saldo Tunai"}{" "}
+                                            &bull; Memo: "
+                                            {entryReceipt.detail.notes ||
+                                              "Transaksi Teller Tabungan"}
+                                            "
+                                          </span>
+                                        </>
+                                      )}
+                                    </div>
+                                    <span className="font-mono font-bold text-slate-800 text-xs">
+                                      Rp{" "}
+                                      {entryReceipt.detail.amount.toLocaleString(
+                                        "id-ID",
+                                      )}
+                                      ,00
+                                    </span>
+                                  </div>
+                                )}
+                              </div>
+                            </div>
+
+                            {/* Wordify Terbilang Words */}
+                            <div className="flex flex-col gap-2">
+                              <div className="bg-slate-50 p-3 rounded-lg border border-slate-100 font-medium italic text-slate-650 text-[10px] text-left">
+                                Terbilang:{" "}
+                                <span className="font-bold not-italic font-sans text-slate-850">
+                                  #
+                                  {indonesianWordsForRupiah(entryReceipt.detail.amount)}
+                                  #
+                                </span>
+                              </div>
+                              <div className="text-[9px] text-slate-500 font-semibold pl-1 text-left">
+                                Tanggal Cetak:{" "}
+                                {new Date().toLocaleDateString("id-ID", {
                                   day: "numeric",
                                   month: "long",
                                   year: "numeric",
                                 })}
-                        </span>
-                        <span className="text-[8px] font-bold text-slate-400 uppercase tracking-wider block">
-                          {schoolIdentity?.name || "SMP MA'ARIF NU PANDAAN"}
-                        </span>
+                              </div>
+                            </div>
+
+                            {/* Signatures */}
+                            <div className="grid grid-cols-2 mt-4 pt-4 border-t border-slate-100 text-[10px]">
+                              <div className="flex flex-col justify-between h-[120px] text-left">
+                                <span className="text-[8px] font-bold text-slate-400 uppercase tracking-wider block">
+                                  Wali Murid / Penyetor
+                                </span>
+                                <span className="font-bold text-slate-700 font-sans border-t border-slate-300 w-32 pt-1 text-center">
+                                  ({entryReceipt.student.name.substring(0, 16)})
+                                </span>
+                              </div>
+                              <div className="flex flex-col justify-between items-end h-[120px] text-right relative">
+                                <div className="flex flex-col items-end gap-0.5">
+                                  <span className="text-[10px] font-bold text-slate-800 font-sans">
+                                    Pandaan,{" "}
+                                    {entryReceipt.type === "spp"
+                                      ? entryReceipt.detail.paidAt
+                                        ? new Date(
+                                            entryReceipt.detail.paidAt,
+                                          ).toLocaleDateString("id-ID", {
+                                            day: "numeric",
+                                            month: "long",
+                                            year: "numeric",
+                                          })
+                                        : entryReceipt.detail.status === "paid"
+                                          ? new Date().toLocaleDateString("id-ID", {
+                                              day: "numeric",
+                                              month: "long",
+                                              year: "numeric",
+                                            })
+                                          : "Belum Lunas"
+                                      : entryReceipt.type === "consolidated" || entryReceipt.type === "misc"
+                                        ? new Date(
+                                            entryReceipt.detail.paidAt || new Date().toISOString(),
+                                          ).toLocaleDateString("id-ID", {
+                                            day: "numeric",
+                                            month: "long",
+                                            year: "numeric",
+                                          })
+                                        : new Date(
+                                            entryReceipt.detail.createdAt || new Date().toISOString(),
+                                          ).toLocaleDateString("id-ID", {
+                                            day: "numeric",
+                                            month: "long",
+                                            year: "numeric",
+                                          })}
+                                  </span>
+                                  <span className="text-[8px] font-bold text-slate-400 uppercase tracking-wider block">
+                                    {schoolIdentity?.name || "SMP MA'ARIF NU PANDAAN"}
+                                  </span>
+                                </div>
+
+                                {/* Signature and Stamp layer for paid/completed receipts */}
+                                {((entryReceipt.type === "spp" &&
+                                  entryReceipt.detail.status === "paid") ||
+                                  (entryReceipt.type === "consolidated" &&
+                                    entryReceipt.detail.status !== "unpaid") ||
+                                  (entryReceipt.type === "misc" &&
+                                    entryReceipt.detail.status === "paid") ||
+                                  (entryReceipt.type === "savings" &&
+                                    (entryReceipt.detail.status === "success" ||
+                                      !entryReceipt.detail.status ||
+                                      entryReceipt.detail.status === "completed"))) && (
+                                  <div className="absolute top-[28px] right-2 w-32 h-[55px] pointer-events-none select-none z-10 flex items-center justify-center">
+                                    {/* Treasurer signature */}
+                                    {schoolIdentity?.treasurerSignature && (
+                                      <img
+                                        src={schoolIdentity.treasurerSignature}
+                                        alt="Ttd Bendahara"
+                                        className="absolute -bottom-1 right-2 max-h-12 max-w-[90px] object-contain z-10 mix-blend-multiply"
+                                        referrerPolicy="no-referrer"
+                                      />
+                                    )}
+
+                                    {/* School stamp */}
+                                    {schoolIdentity?.schoolStamp && (
+                                      <img
+                                        src={schoolIdentity.schoolStamp}
+                                        alt="Stempel Sekolah"
+                                        className="absolute -bottom-2 right-[60px] max-h-[70px] max-w-[112px] object-contain z-20 mix-blend-multiply opacity-85"
+                                        referrerPolicy="no-referrer"
+                                      />
+                                    )}
+                                  </div>
+                                )}
+
+                                <span className="font-bold text-slate-700 font-sans border-t border-slate-300 w-32 pt-1 text-center">
+                                  ({schoolIdentity?.treasurer || "Bendahara Sekolah"})
+                                </span>
+                              </div>
+                            </div>
+
+                            {/* Ringkasan Status Keuangan Siswa & QR Code NIS (Per Siswa Masing-masing) */}
+                            <ReceiptFinancialFooter
+                              student={entryReceipt.student}
+                              bills={billsByStudentId.get(entryReceipt.student.id) || []}
+                              miscBills={miscBillsByStudentId.get(entryReceipt.student.id) || []}
+                              allStudents={students}
+                              currentReceipt={entryReceipt}
+                              format="standard"
+                            />
+
+                            {/* Footer */}
+                            <div className="text-center text-[8px] text-slate-400 mt-1 font-medium">
+                              Bukti pembayaran sah diterbitkan otomatis oleh{" "}
+                              {schoolIdentity?.name || "SMP MA'ARIF NU PANDAAN"}. Terima
+                              kasih atas partisipasi Anda.
+                            </div>
+                          </div>
+                        )}
+
+                        {/* Cut line between students in Standard Cutline mode */}
+                        {!isLastEntry &&
+                          receiptPrintFormat === "standard" &&
+                          collectivePageBreakMode === "cutline" && (
+                            <div className="my-4 py-1 flex items-center justify-center gap-3 text-[9px] font-mono font-bold text-slate-400 uppercase tracking-widest">
+                              <div className="flex-1 border-b-2 border-dashed border-slate-300" />
+                              <span>✂ Garis Potong Nota Siswa ({entryIdx + 1}/{receiptEntries.length}) ✂</span>
+                              <div className="flex-1 border-b-2 border-dashed border-slate-300" />
+                            </div>
+                          )}
                       </div>
-
-                      {/* Signature and Stamp layer for paid/completed receipts */}
-                      {((receiptToPrint.type === "spp" &&
-                        receiptToPrint.detail.status === "paid") ||
-                        receiptToPrint.type === "consolidated" ||
-                        (receiptToPrint.type === "misc" &&
-                          receiptToPrint.detail.status === "paid") ||
-                        (receiptToPrint.type === "savings" &&
-                          (receiptToPrint.detail.status === "success" ||
-                            !receiptToPrint.detail.status ||
-                            receiptToPrint.detail.status === "completed"))) && (
-                        <div className="absolute top-[28px] right-2 w-32 h-[55px] pointer-events-none select-none z-10 flex items-center justify-center">
-                          {/* Treasurer signature */}
-                          {schoolIdentity?.treasurerSignature && (
-                            <img
-                              src={schoolIdentity.treasurerSignature}
-                              alt="Ttd Bendahara"
-                              className="absolute -bottom-1 right-2 max-h-12 max-w-[90px] object-contain z-10 mix-blend-multiply"
-                              referrerPolicy="no-referrer"
-                            />
-                          )}
-
-                          {/* School stamp */}
-                          {schoolIdentity?.schoolStamp && (
-                            <img
-                              src={schoolIdentity.schoolStamp}
-                              alt="Stempel Sekolah"
-                              className="absolute -bottom-2 right-[60px] max-h-[70px] max-w-[112px] object-contain z-20 mix-blend-multiply opacity-85"
-                              referrerPolicy="no-referrer"
-                            />
-                          )}
-                        </div>
-                      )}
-
-                      <span className="font-bold text-slate-700 font-sans border-t border-slate-300 w-32 pt-1 text-center font-bold">
-                        ({schoolIdentity?.treasurer || "Bendahara Sekolah"})
-                      </span>
-                    </div>
-                  </div>
-
-                  {/* Ringkasan Status Keuangan Siswa & QR Code NIS */}
-                  <ReceiptFinancialFooter
-                    student={receiptToPrint.student}
-                    bills={billsByStudentId.get(receiptToPrint.student.id) || []}
-                    miscBills={miscBillsByStudentId.get(receiptToPrint.student.id) || []}
-                    allStudents={students}
-                    currentReceipt={receiptToPrint}
-                    format="standard"
-                  />
-
-                  {/* Footer */}
-                  <div className="text-center text-[8px] text-slate-400 mt-2 font-medium">
-                    Bukti pembayaran sah diterbitkan otomatis oleh{" "}
-                    {schoolIdentity?.name || "SMP MA'ARIF NU PANDAAN"}. Terima
-                    kasih atas partisipasi Anda.
-                  </div>
-                </>
-              )}
+                    );
+                  });
+                })()}
               </div>
             </div>
 
             {/* Bottom Fixed Sticky Action Bar: Always visible on mobile & desktop */}
             <div className="sticky bottom-0 z-20 p-3 sm:p-4 bg-white border-t border-slate-200 flex flex-row items-center justify-between gap-2.5 shrink-0 no-print shadow-[0_-4px_16px_rgba(0,0,0,0.08)]">
               <span className="text-[10px] sm:text-xs font-bold uppercase tracking-wider text-slate-400 hidden sm:inline">
-                Kuitansi Resmi SMP Maarif
+                {receiptToPrint.detail?.isCollectivePerStudent
+                  ? `Nota Kolektif (${receiptToPrint.detail.studentReceipts?.length || 1} Siswa Masing-masing)`
+                  : "Kuitansi Resmi SMP Maarif"}
               </span>
               <div className="flex gap-2 w-full sm:w-auto justify-end">
                 <button
@@ -20884,7 +21317,10 @@ export default function AdminPanel({
                   }}
                   className="flex-1 sm:flex-none px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white font-bold rounded-xl text-xs uppercase tracking-wide flex items-center justify-center gap-1.5 shadow-sm transition-all cursor-pointer"
                 >
-                  <Printer size={15} /> Cetak Kuitansi 🖨️
+                  <Printer size={15} />{" "}
+                  {receiptToPrint.detail?.isCollectivePerStudent
+                    ? `Cetak Semua Nota (${receiptToPrint.detail.studentReceipts?.length || 1} Siswa) 🖨️`
+                    : "Cetak Kuitansi 🖨️"}
                 </button>
               </div>
             </div>

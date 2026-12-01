@@ -25,13 +25,15 @@ import {
   Camera,
   CameraOff,
   Zap,
-  QrCode
+  QrCode,
+  History
 } from 'lucide-react';
 import { Html5Qrcode } from 'html5-qrcode';
 import * as XLSX from 'xlsx';
 import {
   KoperasiProduct,
   KoperasiSaleTransaction,
+  KoperasiRestockRecord,
   TreasurerTransaction,
   SchoolIdentity,
   Student,
@@ -93,9 +95,10 @@ export const KoperasiAdminPanel: React.FC<KoperasiAdminPanelProps> = ({
   onRefreshTreasurerTransactions
 }) => {
   // Default subTab is 'cashier' so Bendahara can immediately perform direct POS transactions in the panel
-  const [subTab, setSubTab] = useState<'cashier' | 'inventory' | 'daily_report' | 'item_report' | 'financial_report'>('cashier');
+  const [subTab, setSubTab] = useState<'cashier' | 'inventory' | 'restock_history' | 'daily_report' | 'item_report' | 'financial_report'>('cashier');
   const [products, setProducts] = useState<KoperasiProduct[]>([]);
   const [sales, setSales] = useState<KoperasiSaleTransaction[]>([]);
+  const [restockHistory, setRestockHistory] = useState<KoperasiRestockRecord[]>([]);
   const [loading, setLoading] = useState<boolean>(true);
   const [fallbackHomerooms, setFallbackHomerooms] = useState<HomeroomTeacher[]>([]);
   const [fallbackSubjectTeachers, setFallbackSubjectTeachers] = useState<SubjectTeacher[]>([]);
@@ -209,6 +212,8 @@ export const KoperasiAdminPanel: React.FC<KoperasiAdminPanelProps> = ({
   const [restockRecordExpense, setRestockRecordExpense] = useState<boolean>(true);
   const [restockPaymentMethod, setRestockPaymentMethod] = useState<'kas' | 'bank'>('kas');
   const [restockSupplier, setRestockSupplier] = useState<string>('');
+  const [restockNotes, setRestockNotes] = useState<string>('');
+  const [restockDate, setRestockDate] = useState<string>(() => new Date().toISOString().split('T')[0]);
 
   // Barcode Print Modal
   const [showBarcodeModal, setShowBarcodeModal] = useState<boolean>(false);
@@ -220,6 +225,17 @@ export const KoperasiAdminPanel: React.FC<KoperasiAdminPanelProps> = ({
 
   const todayIso = new Date().toISOString().split('T')[0];
   const currentMonthIso = todayIso.slice(0, 7);
+
+  // Riwayat Penambahan Stok Barang Filters
+  const [restockHistoryFilterMode, setRestockHistoryFilterMode] = useState<'all' | 'single_day' | 'date_range'>('all');
+  const [restockHistorySingleDate, setRestockHistorySingleDate] = useState<string>(todayIso);
+  const [restockHistoryStartDate, setRestockHistoryStartDate] = useState<string>(`${currentMonthIso}-01`);
+  const [restockHistoryEndDate, setRestockHistoryEndDate] = useState<string>(todayIso);
+  const [restockHistoryProductId, setRestockHistoryProductId] = useState<string>('Semua');
+  const [restockHistoryCategory, setRestockHistoryCategory] = useState<string>('Semua');
+  const [restockHistoryTypeFilter, setRestockHistoryTypeFilter] = useState<'all' | 'restock' | 'initial_stock' | 'manual_adjustment'>('all');
+  const [restockHistorySearch, setRestockHistorySearch] = useState<string>('');
+  const [quickRestockProductId, setQuickRestockProductId] = useState<string>('');
 
   // Daily Sales Filter
   const [dailyFilterMode, setDailyFilterMode] = useState<'single_day' | 'date_range' | 'all'>('single_day');
@@ -253,9 +269,10 @@ export const KoperasiAdminPanel: React.FC<KoperasiAdminPanelProps> = ({
   const loadKoperasiData = async () => {
     setLoading(true);
     try {
-      const [pRes, sRes] = await Promise.all([
+      const [pRes, sRes, rRes] = await Promise.all([
         fetch('/api/koperasi/products'),
-        fetch('/api/koperasi/sales')
+        fetch('/api/koperasi/sales'),
+        fetch('/api/koperasi/restock-history')
       ]);
       if (pRes.ok) {
         const pData = await pRes.json();
@@ -264,6 +281,10 @@ export const KoperasiAdminPanel: React.FC<KoperasiAdminPanelProps> = ({
       if (sRes.ok) {
         const sData = await sRes.json();
         if (Array.isArray(sData)) setSales(sData);
+      }
+      if (rRes.ok) {
+        const rData = await rRes.json();
+        if (Array.isArray(rData)) setRestockHistory(rData);
       }
       if (homerooms.length === 0 || subjectTeachers.length === 0) {
         const [hrRes, stRes] = await Promise.all([
@@ -1022,7 +1043,9 @@ export const KoperasiAdminPanel: React.FC<KoperasiAdminPanelProps> = ({
           recordAsExpense: restockRecordExpense,
           paymentMethod: restockPaymentMethod,
           supplierName: restockSupplier.trim(),
-          date: todayIso
+          notes: restockNotes.trim(),
+          date: restockDate || todayIso,
+          createdBy: cashierName || 'Bendahara / Pengelola Koperasi'
         })
       });
 
@@ -1033,18 +1056,180 @@ export const KoperasiAdminPanel: React.FC<KoperasiAdminPanelProps> = ({
       }
 
       setRestockProduct(null);
+      setRestockNotes('');
       await loadKoperasiData();
       if (onRefreshTreasurerTransactions) onRefreshTreasurerTransactions();
       showMessage(
         'success',
-        `Stok "${restockProduct.name}" berhasil ditambah +${addStock} ${restockProduct.unit}${
-          restockRecordExpense ? ' dan pengeluaran belanja modal telah tercatat di Buku Kas Bendahara.' : '.'
-        }`
+        `Stok "${restockProduct.name}" berhasil ditambah +${addStock} ${restockProduct.unit} (tercatat di Riwayat Penambahan Stok${
+          restockRecordExpense ? ' & Buku Kas Bendahara' : ''
+        }).`
       );
     } catch (err: any) {
       showMessage('error', err?.message || 'Gagal memproses penambahan stok.');
     }
   };
+
+  const handleDeleteRestockRecord = async (record: KoperasiRestockRecord, rollbackStock: boolean = true) => {
+    if (record.id.startsWith('legacy-tx-')) {
+      showMessage('error', 'Data kulakan historis dari Buku Kas Bendahara hanya dapat dihapus melalui menu BKU Bendahara.');
+      return;
+    }
+    try {
+      const res = await fetch(
+        `/api/koperasi/restock-history/${encodeURIComponent(record.id)}?rollbackStock=${rollbackStock ? 'true' : 'false'}`,
+        { method: 'DELETE' }
+      );
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        showMessage('error', data.error || 'Gagal menghapus riwayat penambahan stok.');
+        return;
+      }
+      await loadKoperasiData();
+      if (onRefreshTreasurerTransactions) onRefreshTreasurerTransactions();
+      showMessage(
+        'success',
+        data.message ||
+          `Riwayat penambahan stok ${record.productName} (+${record.addedQty} ${record.unit}) berhasil dihapus.`
+      );
+    } catch (err: any) {
+      showMessage('error', err?.message || 'Gagal menghapus riwayat penambahan stok.');
+    }
+  };
+
+  // Gabungkan riwayat penambahan stok dari /api/koperasi/restock-history dengan histori kulakan lama di BKU jika ada
+  const effectiveRestockHistory = useMemo(() => {
+    const list: KoperasiRestockRecord[] = [...restockHistory];
+    const seenTxIds = new Set<string>();
+    const seenRefs = new Set<string>();
+
+    list.forEach(r => {
+      if (r.treasurerTxId) seenTxIds.add(r.treasurerTxId);
+      if (r.referenceNumber) seenRefs.add(r.referenceNumber);
+    });
+
+    treasurerTransactions.forEach(tx => {
+      if (!tx || tx.type !== 'outgoing') return;
+      if (seenTxIds.has(tx.id) || (tx.noBukti && seenRefs.has(tx.noBukti))) return;
+      const desc = String(tx.description || '');
+      if (!desc.includes('[Kulakan Stok Koperasi]')) return;
+
+      // Parse "[Kulakan Stok Koperasi] Belanja Stok <Name> (<Size>) sebanyak <Qty> <Unit> @ Rp <Base>"
+      const m = desc.match(/Belanja Stok\s+(.+?)\s+\((.+?)\)\s+sebanyak\s+(\d+)\s+(\S+)\s+@\s+Rp\s+([\d.,]+)/i);
+      const parsedName = m ? m[1].trim() : 'Barang Koperasi';
+      const parsedSize = m ? m[2].trim() : 'All Size';
+      const parsedQty = m ? Number(m[3]) || 1 : 1;
+      const parsedUnit = m ? m[4].trim() : 'Pcs';
+      const parsedBase = m ? Number(String(m[5]).replace(/[^0-9]/g, '')) || 0 : Number(tx.amount) || 0;
+
+      const matchedProd = products.find(
+        p => p.name.toLowerCase() === parsedName.toLowerCase() && (p.size === parsedSize || !parsedSize)
+      ) || products.find(p => p.name.toLowerCase() === parsedName.toLowerCase());
+
+      list.push({
+        id: `legacy-tx-${tx.id}`,
+        referenceNumber: tx.noBukti || `KULAK-${(tx.date || '').replace(/-/g, '')}`,
+        date: tx.date || todayIso,
+        createdAt: `${tx.date || todayIso}T08:00:00.000Z`,
+        productId: matchedProd?.id || '',
+        productCode: matchedProd?.code || 'KOP-STK',
+        productName: matchedProd?.name || parsedName,
+        category: matchedProd?.category || 'Atribut',
+        size: matchedProd?.size || parsedSize,
+        unit: matchedProd?.unit || parsedUnit,
+        type: 'restock',
+        previousStock: 0,
+        addedQty: parsedQty,
+        newStock: matchedProd?.stock || parsedQty,
+        basePrice: parsedBase,
+        sellingPrice: matchedProd?.sellingPrice || parsedBase,
+        totalCost: Number(tx.amount) || parsedQty * parsedBase,
+        supplierName: tx.recipientName || 'Supplier Atribut Koperasi',
+        notes: desc,
+        recordAsExpense: true,
+        paymentMethod: tx.paymentMethod === 'bank' ? 'bank' : 'kas',
+        treasurerTxId: tx.id,
+        createdBy: tx.createdBy || 'Bendahara'
+      });
+    });
+
+    return list.sort((a, b) => {
+      const dateCmp = String(b.date || '').localeCompare(String(a.date || ''));
+      if (dateCmp !== 0) return dateCmp;
+      return String(b.createdAt || '').localeCompare(String(a.createdAt || ''));
+    });
+  }, [restockHistory, treasurerTransactions, products, todayIso]);
+
+  const filteredRestockHistory = useMemo(() => {
+    return effectiveRestockHistory.filter(r => {
+      if (restockHistoryFilterMode === 'single_day') {
+        if (r.date !== restockHistorySingleDate) return false;
+      } else if (restockHistoryFilterMode === 'date_range') {
+        if (restockHistoryStartDate && r.date < restockHistoryStartDate) return false;
+        if (restockHistoryEndDate && r.date > restockHistoryEndDate) return false;
+      }
+
+      if (restockHistoryProductId !== 'Semua' && r.productId !== restockHistoryProductId && r.productName !== restockHistoryProductId) {
+        return false;
+      }
+
+      if (restockHistoryCategory !== 'Semua' && r.category !== restockHistoryCategory) {
+        return false;
+      }
+
+      if (restockHistoryTypeFilter !== 'all' && r.type !== restockHistoryTypeFilter) {
+        return false;
+      }
+
+      if (restockHistorySearch.trim()) {
+        const q = restockHistorySearch.trim().toLowerCase();
+        const matchName = (r.productName || '').toLowerCase().includes(q);
+        const matchCode = (r.productCode || '').toLowerCase().includes(q);
+        const matchRef = (r.referenceNumber || '').toLowerCase().includes(q);
+        const matchSup = (r.supplierName || '').toLowerCase().includes(q);
+        const matchNotes = (r.notes || '').toLowerCase().includes(q);
+        if (!matchName && !matchCode && !matchRef && !matchSup && !matchNotes) return false;
+      }
+
+      return true;
+    });
+  }, [
+    effectiveRestockHistory,
+    restockHistoryFilterMode,
+    restockHistorySingleDate,
+    restockHistoryStartDate,
+    restockHistoryEndDate,
+    restockHistoryProductId,
+    restockHistoryCategory,
+    restockHistoryTypeFilter,
+    restockHistorySearch
+  ]);
+
+  const restockHistoryStats = useMemo(() => {
+    let totalRecords = 0;
+    let totalAddedUnits = 0;
+    let totalCostAmount = 0;
+    let recordedBkuCount = 0;
+    let recordedBkuAmount = 0;
+
+    for (const r of filteredRestockHistory) {
+      totalRecords += 1;
+      totalAddedUnits += Number(r.addedQty) || 0;
+      totalCostAmount += Number(r.totalCost) || 0;
+      if (r.recordAsExpense) {
+        recordedBkuCount += 1;
+        recordedBkuAmount += Number(r.totalCost) || 0;
+      }
+    }
+
+    return {
+      totalRecords,
+      totalAddedUnits,
+      totalCostAmount,
+      recordedBkuCount,
+      recordedBkuAmount
+    };
+  }, [filteredRestockHistory]);
 
   const handleVoidSale = async (sale: KoperasiSaleTransaction) => {
     try {
@@ -2100,6 +2285,192 @@ export const KoperasiAdminPanel: React.FC<KoperasiAdminPanelProps> = ({
     instantPrintHtmlDocument(html, css, `Laporan_Keuangan_Koperasi_${periodLabel}`);
   };
 
+  // =========================================================================
+  // EKSPOR EXCEL & CETAK PDF RIWAYAT PENAMBAHAN STOK BARANG KOPERASI
+  // =========================================================================
+  const getRestockTypeLabel = (type: KoperasiRestockRecord['type']) => {
+    if (type === 'initial_stock') return 'Stok Awal Barang Baru';
+    if (type === 'manual_adjustment') return 'Penyesuaian Stok Manual';
+    return 'Kulakan / Penambahan Stok';
+  };
+
+  const handleExportRestockHistoryExcel = () => {
+    const rows = filteredRestockHistory.map((r, idx) => ({
+      No: idx + 1,
+      Tanggal: r.date,
+      'No. Bukti / Referensi': r.referenceNumber,
+      'Jenis Penambahan': getRestockTypeLabel(r.type),
+      'Kode Barcode': r.productCode,
+      'Nama Barang / Atribut': r.productName,
+      Kategori: r.category,
+      Ukuran: r.size,
+      'Stok Sebelumnya': r.previousStock,
+      'Jumlah Ditambah (+)': r.addedQty,
+      'Stok Akhir': r.newStock,
+      Satuan: r.unit,
+      'Harga Dasar / HPP (Rp)': r.basePrice,
+      'Harga Jual (Rp)': r.sellingPrice,
+      'Total Nilai Modal Masuk (Rp)': r.totalCost,
+      'Supplier / Sumber': r.supplierName || '-',
+      'Status BKU Bendahara': r.recordAsExpense
+        ? `Tercatat BKU (${r.paymentMethod === 'bank' ? 'Bank' : 'Kas Tunai'})`
+        : 'Tidak Dicatat BKU',
+      Keterangan: r.notes || '-',
+      Petugas: r.createdBy || 'Pengelola Koperasi'
+    }));
+
+    const ws = XLSX.utils.json_to_sheet(rows);
+    const wb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(wb, ws, 'Riwayat_Tambah_Stok');
+    XLSX.writeFile(wb, `Riwayat_Penambahan_Stok_Koperasi_${todayIso}.xlsx`);
+  };
+
+  const handlePrintRestockHistoryPdf = () => {
+    const periodLabel =
+      restockHistoryFilterMode === 'single_day'
+        ? `Tanggal ${restockHistorySingleDate}`
+        : restockHistoryFilterMode === 'date_range'
+        ? `${restockHistoryStartDate} s/d ${restockHistoryEndDate}`
+        : 'Seluruh Riwayat Penambahan Stok';
+
+    const rowsHtml = filteredRestockHistory
+      .map(
+        (r, idx) => `
+        <tr>
+          <td style="text-align:center;">${idx + 1}</td>
+          <td style="text-align:center;">${r.date}</td>
+          <td style="font-family:monospace;font-weight:bold;">${r.referenceNumber}</td>
+          <td>${getRestockTypeLabel(r.type)}</td>
+          <td><strong>${r.productName}</strong><br/><span style="font-size:9px;color:#555;">Kode: ${r.productCode} • ${r.category} • Uk: ${r.size}</span></td>
+          <td style="text-align:center;">${r.previousStock}</td>
+          <td style="text-align:center;font-weight:bold;color:#047857;">+${r.addedQty} ${r.unit}</td>
+          <td style="text-align:center;font-weight:bold;">${r.newStock} ${r.unit}</td>
+          <td style="text-align:right;">Rp ${(r.basePrice || 0).toLocaleString('id-ID')}</td>
+          <td style="text-align:right;font-weight:bold;">Rp ${(r.totalCost || 0).toLocaleString('id-ID')}</td>
+          <td>${r.supplierName || '-'}${r.notes ? `<br/><span style="font-size:9px;color:#555;">${r.notes}</span>` : ''}</td>
+          <td style="text-align:center;">${r.recordAsExpense ? `BKU (${r.paymentMethod === 'bank' ? 'Bank' : 'Kas'})` : 'Non-BKU'}</td>
+        </tr>
+      `
+      )
+      .join('');
+
+    const css = `
+      @page { size: A4 landscape; margin: 12mm; }
+      body { font-family: Arial, sans-serif; color: #111; }
+      .header { text-align: center; border-bottom: 2px solid #000; padding-bottom: 8px; margin-bottom: 12px; }
+      .title { font-size: 16px; font-weight: bold; }
+      .summary { display: table; width: 100%; margin-bottom: 12px; border: 1px solid #000; }
+      .summary-cell { display: table-cell; padding: 8px; border-right: 1px solid #000; font-size: 11px; }
+      table { width: 100%; border-collapse: collapse; }
+      th, td { border: 1px solid #000; padding: 5px 6px; font-size: 10px; vertical-align: top; }
+      th { background: #f0f0f0; text-transform: uppercase; }
+    `;
+
+    const html = `
+      <div class="header">
+        <div class="title">LAPORAN RIWAYAT PENAMBAHAN STOK BARANG KOPERASI — ${schoolName}</div>
+        <div>${schoolAddress}</div>
+        <div style="margin-top:4px;font-weight:bold;">Periode: ${periodLabel}</div>
+      </div>
+      <div class="summary">
+        <div class="summary-cell">
+          <div><strong>Total Transaksi Masuk</strong></div>
+          <div>${restockHistoryStats.totalRecords} Kali Penambahan Stok</div>
+        </div>
+        <div class="summary-cell">
+          <div><strong>Total Unit Barang Masuk</strong></div>
+          <div>+${restockHistoryStats.totalAddedUnits.toLocaleString('id-ID')} Unit</div>
+        </div>
+        <div class="summary-cell">
+          <div><strong>Total Nilai Modal (HPP) Masuk</strong></div>
+          <div>Rp ${restockHistoryStats.totalCostAmount.toLocaleString('id-ID')}</div>
+        </div>
+        <div class="summary-cell" style="border-right:none;">
+          <div><strong>Tercatat Pengeluaran BKU</strong></div>
+          <div>${restockHistoryStats.recordedBkuCount} Transaksi (Rp ${restockHistoryStats.recordedBkuAmount.toLocaleString('id-ID')})</div>
+        </div>
+      </div>
+      <table>
+        <thead>
+          <tr>
+            <th style="width:26px;">No</th>
+            <th>Tanggal</th>
+            <th>No. Referensi</th>
+            <th>Jenis</th>
+            <th>Nama Barang / Atribut</th>
+            <th>Stok Awal</th>
+            <th>Stok Masuk (+)</th>
+            <th>Stok Akhir</th>
+            <th>Harga Dasar</th>
+            <th>Total Modal</th>
+            <th>Supplier &amp; Keterangan</th>
+            <th>Status BKU</th>
+          </tr>
+        </thead>
+        <tbody>${rowsHtml}</tbody>
+      </table>
+    `;
+    instantPrintHtmlDocument(html, css, `Riwayat_Penambahan_Stok_Koperasi_${todayIso}`);
+  };
+
+  const handlePrintSingleRestockSlip = (r: KoperasiRestockRecord) => {
+    const css = `
+      @page { size: A5 landscape; margin: 10mm; }
+      body { font-family: Arial, sans-serif; color: #111; font-size: 11px; }
+      .header { text-align: center; border-bottom: 2px solid #000; padding-bottom: 6px; margin-bottom: 10px; }
+      .title { font-size: 14px; font-weight: bold; }
+      table { width: 100%; border-collapse: collapse; margin-top: 8px; }
+      th, td { border: 1px solid #000; padding: 6px 8px; font-size: 11px; }
+      th { background: #f1f5f9; text-align: left; }
+    `;
+    const html = `
+      <div class="header">
+        <div class="title">BUKTI PENAMBAHAN STOK / BARANG MASUK KOPERASI SEKOLAH</div>
+        <div><strong>${schoolName}</strong> • ${schoolAddress}</div>
+      </div>
+      <div style="display:flex;justify-content:space-between;margin-bottom:8px;">
+        <div><strong>No. Bukti:</strong> ${r.referenceNumber}</div>
+        <div><strong>Tanggal Masuk:</strong> ${r.date}</div>
+        <div><strong>Jenis:</strong> ${getRestockTypeLabel(r.type)}</div>
+      </div>
+      <table>
+        <tr>
+          <th style="width:30%;">Kode &amp; Nama Barang</th>
+          <td><strong>${r.productName}</strong> (Kode: ${r.productCode} • Kategori: ${r.category} • Ukuran: ${r.size})</td>
+        </tr>
+        <tr>
+          <th>Perubahan Jumlah Stok</th>
+          <td>Stok Sebelumnya: <strong>${r.previousStock} ${r.unit}</strong> &rarr; Ditambah: <strong style="color:#047857;">+${r.addedQty} ${r.unit}</strong> &rarr; Stok Akhir: <strong>${r.newStock} ${r.unit}</strong></td>
+        </tr>
+        <tr>
+          <th>Harga Dasar (HPP) &amp; Total Modal</th>
+          <td>HPP @ Rp ${(r.basePrice || 0).toLocaleString('id-ID')} / ${r.unit} &bull; <strong>Total Nilai Modal: Rp ${(r.totalCost || 0).toLocaleString('id-ID')}</strong> (Harga Jual: Rp ${(r.sellingPrice || 0).toLocaleString('id-ID')})</td>
+        </tr>
+        <tr>
+          <th>Supplier &amp; Catatan</th>
+          <td>Supplier: <strong>${r.supplierName || '-'}</strong> ${r.notes ? `• Catatan: ${r.notes}` : ''}</td>
+        </tr>
+        <tr>
+          <th>Status Pembukuan BKU</th>
+          <td>${r.recordAsExpense ? `Tercatat sebagai Pengeluaran BKU Bendahara (${r.paymentMethod === 'bank' ? 'Transfer Bank' : 'Kas Tunai'})` : 'Tidak Dicatat sebagai Pengeluaran BKU'}</td>
+        </tr>
+      </table>
+      <div style="display:flex;justify-content:space-between;margin-top:24px;text-align:center;">
+        <div style="width:40%;">
+          <div>Supplier / Penyerah Barang</div>
+          <div style="height:45px;"></div>
+          <div>( ${r.supplierName || '........................'} )</div>
+        </div>
+        <div style="width:40%;">
+          <div>Petugas Penerima / Pengelola Koperasi</div>
+          <div style="height:45px;"></div>
+          <div>( ${r.createdBy || 'Pengelola Koperasi'} )</div>
+        </div>
+      </div>
+    `;
+    instantPrintHtmlDocument(html, css, `Bukti_Stok_Masuk_${r.referenceNumber}`);
+  };
+
   return (
     <div className="space-y-6">
       {/* Top Banner in Bendahara Panel */}
@@ -2117,7 +2488,7 @@ export const KoperasiAdminPanel: React.FC<KoperasiAdminPanelProps> = ({
             Kasir Koperasi &amp; Penjualan Atribut Sekolah
           </h2>
           <p className="text-xs sm:text-sm text-emerald-100/90 max-w-3xl">
-            Lakukan transaksi penjualan atribut langsung dengan Scan Barcode &amp; Cetak Struk, kelola Harga Dasar (HPP) &amp; Harga Jual, serta pantau laporan penjualan harian &amp; keuangan yang otomatis tercatat di Buku Kas Terpadu.
+            Lakukan transaksi penjualan atribut langsung dengan Scan Barcode &amp; Cetak Struk, kelola Harga Dasar (HPP) &amp; Harga Jual, serta pantau riwayat penambahan stok, laporan penjualan harian &amp; keuangan yang otomatis tercatat di Buku Kas Terpadu.
           </p>
         </div>
 
@@ -2194,6 +2565,19 @@ export const KoperasiAdminPanel: React.FC<KoperasiAdminPanelProps> = ({
 
           <button
             type="button"
+            onClick={() => setSubTab('restock_history')}
+            className={`flex items-center gap-2 px-4 py-2.5 rounded-xl text-xs sm:text-sm font-extrabold transition cursor-pointer ${
+              subTab === 'restock_history'
+                ? 'bg-emerald-700 text-white shadow-sm'
+                : 'text-slate-600 hover:bg-slate-100'
+            }`}
+          >
+            <History className="w-4 h-4" />
+            <span>3. Riwayat Penambahan Stok ({effectiveRestockHistory.length})</span>
+          </button>
+
+          <button
+            type="button"
             onClick={() => setSubTab('daily_report')}
             className={`flex items-center gap-2 px-4 py-2.5 rounded-xl text-xs sm:text-sm font-extrabold transition cursor-pointer ${
               subTab === 'daily_report'
@@ -2202,7 +2586,7 @@ export const KoperasiAdminPanel: React.FC<KoperasiAdminPanelProps> = ({
             }`}
           >
             <Calendar className="w-4 h-4" />
-            <span>3. Laporan Penjualan Harian</span>
+            <span>4. Laporan Penjualan Harian</span>
           </button>
 
           <button
@@ -2215,7 +2599,7 @@ export const KoperasiAdminPanel: React.FC<KoperasiAdminPanelProps> = ({
             }`}
           >
             <Receipt className="w-4 h-4" />
-            <span>4. Laporan Penjualan Per Item</span>
+            <span>5. Laporan Penjualan Per Item</span>
           </button>
 
           <button
@@ -2228,7 +2612,7 @@ export const KoperasiAdminPanel: React.FC<KoperasiAdminPanelProps> = ({
             }`}
           >
             <TrendingUp className="w-4 h-4" />
-            <span>5. Laporan Keuangan &amp; BKU</span>
+            <span>6. Laporan Keuangan &amp; BKU</span>
           </button>
         </div>
 
@@ -3193,6 +3577,19 @@ export const KoperasiAdminPanel: React.FC<KoperasiAdminPanelProps> = ({
 
               <button
                 type="button"
+                onClick={() => {
+                  setRestockHistoryProductId('ALL');
+                  setSubTab('restock_history');
+                }}
+                className="flex items-center gap-1.5 px-3.5 py-2.5 rounded-xl border border-amber-300 bg-amber-50 hover:bg-amber-100 text-amber-900 text-xs font-extrabold shadow-2xs transition cursor-pointer"
+                title="Lihat Riwayat Penambahan Stok & Kulakan Barang Koperasi"
+              >
+                <History className="w-4 h-4 text-amber-700" />
+                <span>Riwayat Penambahan Stok ({effectiveRestockHistory.length})</span>
+              </button>
+
+              <button
+                type="button"
                 onClick={openAddFotocopyNonStockForm}
                 className="flex items-center gap-1.5 px-3.5 py-2.5 rounded-xl border border-indigo-300 bg-indigo-50 hover:bg-indigo-100 text-indigo-900 text-xs font-extrabold shadow-2xs transition cursor-pointer"
                 title="Input Barang/Jasa Tanpa Input Stok untuk Transaksi Foto Copy"
@@ -3313,20 +3710,36 @@ export const KoperasiAdminPanel: React.FC<KoperasiAdminPanelProps> = ({
                               <Barcode className="w-4 h-4" />
                             </button>
                             {!prod.isNonStock && (
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setRestockProduct(prod);
-                                  setRestockQty('20');
-                                  setRestockBasePrice(String(prod.basePrice || 0));
-                                  setRestockSellingPrice(String(prod.sellingPrice || 0));
-                                  setRestockRecordExpense(true);
-                                }}
-                                className="p-1.5 rounded-lg bg-emerald-50 hover:bg-emerald-100 text-emerald-700 cursor-pointer"
-                                title="Tambah Stok / Kulakan Atribut"
-                              >
-                                <PackagePlus className="w-4 h-4" />
-                              </button>
+                              <>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setRestockProduct(prod);
+                                    setRestockQty('20');
+                                    setRestockBasePrice(String(prod.basePrice || 0));
+                                    setRestockSellingPrice(String(prod.sellingPrice || 0));
+                                    setRestockRecordExpense(true);
+                                    setRestockDate(todayIso);
+                                    setRestockNotes('');
+                                  }}
+                                  className="p-1.5 rounded-lg bg-emerald-50 hover:bg-emerald-100 text-emerald-700 cursor-pointer"
+                                  title="Tambah Stok / Kulakan Atribut"
+                                >
+                                  <PackagePlus className="w-4 h-4" />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setRestockHistoryProductId(prod.id);
+                                    setRestockHistoryFilterMode('all');
+                                    setSubTab('restock_history');
+                                  }}
+                                  className="p-1.5 rounded-lg bg-amber-50 hover:bg-amber-100 text-amber-700 cursor-pointer"
+                                  title="Lihat Riwayat Penambahan Stok Barang Ini"
+                                >
+                                  <History className="w-4 h-4" />
+                                </button>
+                              </>
                             )}
                             <button
                               type="button"
@@ -3350,6 +3763,468 @@ export const KoperasiAdminPanel: React.FC<KoperasiAdminPanelProps> = ({
                     );
                   })}
                 </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* =================================================================== */}
+      {/* SUB-TAB 3: RIWAYAT PENAMBAHAN STOK BARANG KOPERASI SEKOLAH          */}
+      {/* =================================================================== */}
+      {subTab === 'restock_history' && (
+        <div className="space-y-5">
+          {/* Summary Metric Cards */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+            <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-xs">
+              <div className="text-xs font-bold text-slate-500 uppercase">
+                Total Transaksi Penambahan Stok
+              </div>
+              <div className="text-2xl font-black text-slate-900 mt-1">
+                {restockHistoryStats.totalRecords.toLocaleString('id-ID')} Kali
+              </div>
+              <div className="text-[11px] text-slate-400 mt-1">
+                Riwayat kulakan, stok awal &amp; penyesuaian stok
+              </div>
+            </div>
+
+            <div className="bg-emerald-50 p-4 rounded-2xl border border-emerald-200 shadow-xs">
+              <div className="text-xs font-bold text-emerald-800 uppercase">
+                Total Unit Barang Masuk (+Stok)
+              </div>
+              <div className="text-2xl font-black text-emerald-800 mt-1">
+                +{restockHistoryStats.totalAddedUnits.toLocaleString('id-ID')} Unit
+              </div>
+              <div className="text-[11px] text-emerald-700 mt-1">
+                Akumulasi jumlah barang masuk pada filter aktif
+              </div>
+            </div>
+
+            <div className="bg-amber-50 p-4 rounded-2xl border border-amber-200 shadow-xs">
+              <div className="text-xs font-bold text-amber-800 uppercase">
+                Total Nilai Modal / Kulakan Masuk
+              </div>
+              <div className="text-2xl font-black text-amber-900 mt-1">
+                Rp {restockHistoryStats.totalCostAmount.toLocaleString('id-ID')}
+              </div>
+              <div className="text-[11px] text-amber-700 mt-1">
+                Jumlah Unit Masuk × Harga Dasar (HPP)
+              </div>
+            </div>
+
+            <div className="bg-indigo-50 p-4 rounded-2xl border border-indigo-200 shadow-xs">
+              <div className="text-xs font-bold text-indigo-800 uppercase">
+                Tercatat Pengeluaran di BKU Bendahara
+              </div>
+              <div className="text-2xl font-black text-indigo-900 mt-1">
+                Rp {restockHistoryStats.recordedBkuAmount.toLocaleString('id-ID')}
+              </div>
+              <div className="text-[11px] text-indigo-700 mt-1">
+                {restockHistoryStats.recordedBkuCount} Transaksi kulakan masuk Buku Kas Umum
+              </div>
+            </div>
+          </div>
+
+          {/* Quick Add Stock Bar */}
+          <div className="bg-gradient-to-r from-emerald-900 via-emerald-800 to-teal-900 text-white p-4 rounded-2xl shadow-sm flex flex-col lg:flex-row items-stretch lg:items-center justify-between gap-3">
+            <div>
+              <div className="text-sm font-black flex items-center gap-2">
+                <PackagePlus className="w-4 h-4 text-amber-300" />
+                <span>Tambah Stok / Kulakan Barang Koperasi Baru</span>
+              </div>
+              <p className="text-xs text-emerald-100 mt-0.5">
+                Pilih barang untuk menambah stok baru. Setiap penambahan stok otomatis tercatat ke riwayat dan dapat dicetak bukti barang masuknya.
+              </p>
+            </div>
+            <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+              <select
+                value={quickRestockProductId}
+                onChange={e => setQuickRestockProductId(e.target.value)}
+                className="px-3.5 py-2.5 rounded-xl bg-white text-slate-900 text-xs sm:text-sm font-bold min-w-[260px] outline-none"
+              >
+                <option value="">-- Pilih Barang / Atribut Untuk Tambah Stok --</option>
+                {products
+                  .filter(p => !p.isNonStock)
+                  .map(p => (
+                    <option key={p.id} value={p.id}>
+                      {p.code} — {p.name} (Uk: {p.size}) • Stok Saat Ini: {p.stock} {p.unit}
+                    </option>
+                  ))}
+              </select>
+              <button
+                type="button"
+                onClick={() => {
+                  const target =
+                    products.find(p => p.id === quickRestockProductId) ||
+                    products.find(p => !p.isNonStock);
+                  if (!target) {
+                    showMessage('error', 'Belum ada data barang dengan stok.');
+                    return;
+                  }
+                  setRestockProduct(target);
+                  setRestockQty('20');
+                  setRestockBasePrice(String(target.basePrice || 0));
+                  setRestockSellingPrice(String(target.sellingPrice || 0));
+                  setRestockRecordExpense(true);
+                  setRestockDate(todayIso);
+                  setRestockNotes('');
+                }}
+                className="flex items-center justify-center gap-1.5 px-4 py-2.5 rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 text-xs sm:text-sm font-black shadow-sm transition cursor-pointer shrink-0"
+              >
+                <PackagePlus className="w-4 h-4" />
+                <span>+ Input Penambahan Stok</span>
+              </button>
+            </div>
+          </div>
+
+          {/* Filter & Action Toolbar */}
+          <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-xs space-y-3.5 print:hidden">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex flex-wrap items-center gap-2.5">
+                <div className="flex rounded-xl bg-slate-100 p-1 text-xs font-bold">
+                  <button
+                    type="button"
+                    onClick={() => setRestockHistoryFilterMode('all')}
+                    className={`px-3 py-1.5 rounded-lg transition cursor-pointer ${
+                      restockHistoryFilterMode === 'all'
+                        ? 'bg-white text-emerald-800 shadow-xs'
+                        : 'text-slate-600'
+                    }`}
+                  >
+                    Semua Riwayat
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setRestockHistoryFilterMode('single_day')}
+                    className={`px-3 py-1.5 rounded-lg transition cursor-pointer ${
+                      restockHistoryFilterMode === 'single_day'
+                        ? 'bg-white text-emerald-800 shadow-xs'
+                        : 'text-slate-600'
+                    }`}
+                  >
+                    Per Tanggal
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setRestockHistoryFilterMode('date_range')}
+                    className={`px-3 py-1.5 rounded-lg transition cursor-pointer ${
+                      restockHistoryFilterMode === 'date_range'
+                        ? 'bg-white text-emerald-800 shadow-xs'
+                        : 'text-slate-600'
+                    }`}
+                  >
+                    Rentang Tanggal
+                  </button>
+                </div>
+
+                {restockHistoryFilterMode === 'single_day' && (
+                  <div className="flex items-center gap-2">
+                    <Calendar className="w-4 h-4 text-emerald-700" />
+                    <input
+                      type="date"
+                      value={restockHistorySingleDate}
+                      onChange={e => setRestockHistorySingleDate(e.target.value)}
+                      className="px-3 py-1.5 rounded-xl border border-slate-300 text-xs font-bold"
+                    />
+                  </div>
+                )}
+
+                {restockHistoryFilterMode === 'date_range' && (
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <input
+                      type="date"
+                      value={restockHistoryStartDate}
+                      onChange={e => setRestockHistoryStartDate(e.target.value)}
+                      className="px-3 py-1.5 rounded-xl border border-slate-300 text-xs font-bold"
+                    />
+                    <span className="text-xs font-bold text-slate-400">s/d</span>
+                    <input
+                      type="date"
+                      value={restockHistoryEndDate}
+                      onChange={e => setRestockHistoryEndDate(e.target.value)}
+                      className="px-3 py-1.5 rounded-xl border border-slate-300 text-xs font-bold"
+                    />
+                  </div>
+                )}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={handlePrintRestockHistoryPdf}
+                  className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold cursor-pointer"
+                >
+                  <Printer className="w-3.5 h-3.5" />
+                  <span>Cetak Laporan PDF</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={handleExportRestockHistoryExcel}
+                  className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold cursor-pointer"
+                >
+                  <FileSpreadsheet className="w-3.5 h-3.5" />
+                  <span>Export Excel</span>
+                </button>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5 pt-2 border-t border-slate-100">
+              <div className="relative">
+                <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                <input
+                  type="text"
+                  value={restockHistorySearch}
+                  onChange={e => setRestockHistorySearch(e.target.value)}
+                  placeholder="Cari nama barang, kode, no bukti, supplier..."
+                  className="w-full pl-9 pr-3 py-2 rounded-xl border border-slate-300 text-xs outline-none focus:border-emerald-600"
+                />
+              </div>
+
+              <select
+                value={restockHistoryProductId}
+                onChange={e => setRestockHistoryProductId(e.target.value)}
+                className="px-3 py-2 rounded-xl border border-slate-300 text-xs font-bold bg-white"
+              >
+                <option value="ALL">Semua Barang / Atribut</option>
+                {products
+                  .filter(p => !p.isNonStock)
+                  .map(p => (
+                    <option key={p.id} value={p.id}>
+                      {p.code} — {p.name} (Uk: {p.size})
+                    </option>
+                  ))}
+              </select>
+
+              <select
+                value={restockHistoryCategory}
+                onChange={e => setRestockHistoryCategory(e.target.value)}
+                className="px-3 py-2 rounded-xl border border-slate-300 text-xs font-bold bg-white"
+              >
+                <option value="Semua">Semua Kategori</option>
+                {availableCategories.map(c => (
+                  <option key={c} value={c}>
+                    {c}
+                  </option>
+                ))}
+              </select>
+
+              <select
+                value={restockHistoryTypeFilter}
+                onChange={e =>
+                  setRestockHistoryTypeFilter(
+                    e.target.value as 'all' | 'restock' | 'initial_stock' | 'manual_adjustment'
+                  )
+                }
+                className="px-3 py-2 rounded-xl border border-slate-300 text-xs font-bold bg-white"
+              >
+                <option value="all">Semua Jenis Penambahan</option>
+                <option value="restock">Kulakan / Tambah Stok</option>
+                <option value="initial_stock">Stok Awal Barang Baru</option>
+                <option value="manual_adjustment">Penyesuaian Stok Manual</option>
+              </select>
+            </div>
+          </div>
+
+          {/* Restock History Table */}
+          <div className="bg-white rounded-2xl border border-slate-200 shadow-xs overflow-hidden">
+            <div className="px-5 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="font-black text-slate-900 text-sm sm:text-base flex items-center gap-2">
+                  <History className="w-4 h-4 text-emerald-700" />
+                  <span>Daftar Riwayat Penambahan Stok Barang Koperasi</span>
+                </h3>
+                <p className="text-xs text-slate-500">
+                  Menampilkan {filteredRestockHistory.length} catatan penambahan stok barang
+                </p>
+              </div>
+              {restockHistoryProductId !== 'ALL' && (
+                <button
+                  type="button"
+                  onClick={() => setRestockHistoryProductId('ALL')}
+                  className="px-3 py-1.5 rounded-lg bg-amber-100 hover:bg-amber-200 text-amber-900 text-xs font-bold cursor-pointer"
+                >
+                  Reset Filter Barang (Tampilkan Semua)
+                </button>
+              )}
+            </div>
+
+            <div className="overflow-x-auto">
+              <table className="w-full text-left border-collapse text-xs sm:text-sm">
+                <thead>
+                  <tr className="bg-slate-100 text-slate-700 font-extrabold uppercase text-[11px] border-b border-slate-200">
+                    <th className="p-3.5 text-center w-12">No</th>
+                    <th className="p-3.5">Tanggal &amp; No. Bukti</th>
+                    <th className="p-3.5">Kode &amp; Nama Barang</th>
+                    <th className="p-3.5 text-center">Jenis</th>
+                    <th className="p-3.5 text-center">Stok Awal</th>
+                    <th className="p-3.5 text-center bg-emerald-50/70">+Stok Masuk</th>
+                    <th className="p-3.5 text-center">Stok Akhir</th>
+                    <th className="p-3.5 text-right">HPP &amp; Harga Jual</th>
+                    <th className="p-3.5 text-right bg-amber-50/60">Total Nilai Modal</th>
+                    <th className="p-3.5">Supplier, Petugas &amp; Ket.</th>
+                    <th className="p-3.5 text-center">Aksi</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-200">
+                  {filteredRestockHistory.length === 0 ? (
+                    <tr>
+                      <td colSpan={11} className="p-10 text-center text-slate-400">
+                        <History className="w-10 h-10 mx-auto mb-2 text-slate-300" />
+                        <div className="font-bold text-slate-600 text-sm">
+                          Belum Ada Riwayat Penambahan Stok Barang
+                        </div>
+                        <div className="text-xs text-slate-400 mt-1">
+                          Klik tombol &ldquo;+ Input Penambahan Stok&rdquo; di atas atau tombol tambah stok pada tabel Data Atribut &amp; Stok untuk mencatat stok masuk.
+                        </div>
+                      </td>
+                    </tr>
+                  ) : (
+                    filteredRestockHistory.map((rec, idx) => (
+                      <tr key={rec.id} className="hover:bg-slate-50/80">
+                        <td className="p-3.5 text-center font-bold text-slate-500">{idx + 1}</td>
+                        <td className="p-3.5 whitespace-nowrap">
+                          <div className="font-black text-slate-900">
+                            {rec.date
+                              ? new Date(`${rec.date}T00:00:00`).toLocaleDateString('id-ID', {
+                                  day: '2-digit',
+                                  month: 'short',
+                                  year: 'numeric',
+                                })
+                              : '-'}
+                          </div>
+                          <div className="text-[11px] font-mono font-bold text-emerald-700">
+                            {rec.referenceNumber}
+                          </div>
+                          {rec.createdAt && (
+                            <div className="text-[10px] text-slate-400">
+                              Jam:{' '}
+                              {new Date(rec.createdAt).toLocaleTimeString('id-ID', {
+                                hour: '2-digit',
+                                minute: '2-digit',
+                              })}
+                            </div>
+                          )}
+                        </td>
+                        <td className="p-3.5">
+                          <div className="font-bold text-slate-900">{rec.productName}</div>
+                          <div className="flex flex-wrap items-center gap-1.5 mt-1">
+                            <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 font-mono text-[10px] font-bold">
+                              {rec.productCode}
+                            </span>
+                            <span className="px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 text-[10px] font-bold">
+                              {rec.category}
+                            </span>
+                            <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 text-[10px] font-bold">
+                              Uk: {rec.size}
+                            </span>
+                          </div>
+                        </td>
+                        <td className="p-3.5 text-center">
+                          <span
+                            className={`inline-block px-2 py-0.5 rounded-md text-[11px] font-bold ${
+                              rec.type === 'restock'
+                                ? 'bg-emerald-100 text-emerald-800'
+                                : rec.type === 'initial_stock'
+                                ? 'bg-blue-100 text-blue-800'
+                                : 'bg-amber-100 text-amber-800'
+                            }`}
+                          >
+                            {getRestockTypeLabel(rec.type)}
+                          </span>
+                        </td>
+                        <td className="p-3.5 text-center font-bold text-slate-600">
+                          {rec.previousStock.toLocaleString('id-ID')} {rec.unit}
+                        </td>
+                        <td className="p-3.5 text-center bg-emerald-50/40">
+                          <span className="inline-block px-2.5 py-1 rounded-lg bg-emerald-600 text-white font-black text-xs">
+                            +{rec.addedQty.toLocaleString('id-ID')} {rec.unit}
+                          </span>
+                        </td>
+                        <td className="p-3.5 text-center font-black text-slate-900">
+                          {rec.newStock.toLocaleString('id-ID')} {rec.unit}
+                        </td>
+                        <td className="p-3.5 text-right whitespace-nowrap">
+                          <div className="font-bold text-slate-700 text-xs">
+                            HPP: Rp {(rec.basePrice || 0).toLocaleString('id-ID')}
+                          </div>
+                          <div className="font-bold text-emerald-700 text-[11px]">
+                            Jual: Rp {(rec.sellingPrice || 0).toLocaleString('id-ID')}
+                          </div>
+                        </td>
+                        <td className="p-3.5 text-right font-black text-amber-900 bg-amber-50/30 whitespace-nowrap">
+                          Rp {(rec.totalCost || 0).toLocaleString('id-ID')}
+                          <div className="mt-0.5">
+                            {rec.recordAsExpense ? (
+                              <span className="inline-block px-1.5 py-0.5 rounded bg-indigo-100 text-indigo-800 text-[10px] font-bold">
+                                BKU ({rec.paymentMethod === 'bank' ? 'Bank' : 'Kas'})
+                              </span>
+                            ) : (
+                              <span className="inline-block px-1.5 py-0.5 rounded bg-slate-100 text-slate-500 text-[10px] font-semibold">
+                                Non-BKU
+                              </span>
+                            )}
+                          </div>
+                        </td>
+                        <td className="p-3.5">
+                          <div className="text-xs font-bold text-slate-800">
+                            {rec.supplierName ? `Supplier: ${rec.supplierName}` : 'Supplier: -'}
+                          </div>
+                          {rec.notes && (
+                            <div className="text-[11px] text-slate-600 mt-0.5 italic">
+                              &ldquo;{rec.notes}&rdquo;
+                            </div>
+                          )}
+                          <div className="text-[10px] text-slate-400 mt-0.5">
+                            Oleh: {rec.createdBy || 'Petugas Koperasi'}
+                          </div>
+                        </td>
+                        <td className="p-3.5 text-center">
+                          <div className="flex items-center justify-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => handlePrintSingleRestockSlip(rec)}
+                              className="p-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 cursor-pointer"
+                              title="Cetak Bukti Barang Masuk / Penambahan Stok"
+                            >
+                              <Printer className="w-4 h-4" />
+                            </button>
+                            {!rec.id.startsWith('legacy-bku-') && (
+                              <button
+                                type="button"
+                                onClick={() => handleDeleteRestockRecord(rec, true)}
+                                className="p-1.5 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-700 cursor-pointer"
+                                title="Hapus Riwayat & Kembalikan (Kurangi) Stok Barang"
+                              >
+                                <Trash2 className="w-4 h-4" />
+                              </button>
+                            )}
+                          </div>
+                        </td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+                {filteredRestockHistory.length > 0 && (
+                  <tfoot>
+                    <tr className="bg-slate-900 text-white font-black text-xs sm:text-sm">
+                      <td colSpan={5} className="p-3.5 text-right uppercase">
+                        TOTAL PENAMBAHAN STOK ({restockHistoryStats.totalRecords} TRANSAKSI)
+                      </td>
+                      <td className="p-3.5 text-center text-emerald-300">
+                        +{restockHistoryStats.totalAddedUnits.toLocaleString('id-ID')} Unit
+                      </td>
+                      <td colSpan={2} className="p-3.5 text-right text-slate-300">
+                        Total Nilai Modal Masuk:
+                      </td>
+                      <td className="p-3.5 text-right text-amber-300">
+                        Rp {restockHistoryStats.totalCostAmount.toLocaleString('id-ID')}
+                      </td>
+                      <td colSpan={2} className="p-3.5 text-left text-[11px] text-emerald-200">
+                        BKU: Rp {restockHistoryStats.recordedBkuAmount.toLocaleString('id-ID')}
+                      </td>
+                    </tr>
+                  </tfoot>
+                )}
               </table>
             </div>
           </div>
@@ -5428,18 +6303,55 @@ export const KoperasiAdminPanel: React.FC<KoperasiAdminPanelProps> = ({
             </div>
 
             <form onSubmit={handleSubmitRestock} className="p-5 space-y-4">
-              <div>
-                <label className="block text-xs font-extrabold uppercase text-slate-600 mb-1">
-                  Jumlah Stok Masuk ({restockProduct.unit})
-                </label>
-                <input
-                  type="number"
-                  min={1}
-                  required
-                  value={restockQty}
-                  onChange={e => setRestockQty(e.target.value)}
-                  className="w-full px-3.5 py-2 rounded-xl border border-slate-300 font-black text-base"
-                />
+              {/* Ringkasan Kalkulasi Stok Sebelum -> Masuk -> Akhir */}
+              <div className="grid grid-cols-3 gap-2 p-3 rounded-xl bg-slate-50 border border-slate-200 text-center">
+                <div>
+                  <div className="text-[10px] font-bold uppercase text-slate-500">Stok Saat Ini</div>
+                  <div className="text-sm font-black text-slate-800 mt-0.5">
+                    {restockProduct.stock} {restockProduct.unit}
+                  </div>
+                </div>
+                <div className="border-x border-slate-200">
+                  <div className="text-[10px] font-bold uppercase text-emerald-700">+Stok Masuk</div>
+                  <div className="text-sm font-black text-emerald-700 mt-0.5">
+                    +{Math.max(0, Number(restockQty) || 0)} {restockProduct.unit}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-[10px] font-bold uppercase text-indigo-700">Stok Akhir</div>
+                  <div className="text-sm font-black text-indigo-900 mt-0.5">
+                    {(restockProduct.stock || 0) + Math.max(0, Number(restockQty) || 0)}{' '}
+                    {restockProduct.unit}
+                  </div>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-extrabold uppercase text-slate-600 mb-1">
+                    Jumlah Stok Masuk ({restockProduct.unit})
+                  </label>
+                  <input
+                    type="number"
+                    min={1}
+                    required
+                    value={restockQty}
+                    onChange={e => setRestockQty(e.target.value)}
+                    className="w-full px-3.5 py-2 rounded-xl border border-slate-300 font-black text-base"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-extrabold uppercase text-slate-600 mb-1">
+                    Tanggal Barang Masuk
+                  </label>
+                  <input
+                    type="date"
+                    required
+                    value={restockDate}
+                    onChange={e => setRestockDate(e.target.value)}
+                    className="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs font-bold"
+                  />
+                </div>
               </div>
 
               <div className="grid grid-cols-2 gap-3">
@@ -5475,6 +6387,33 @@ export const KoperasiAdminPanel: React.FC<KoperasiAdminPanelProps> = ({
                 </div>
               </div>
 
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-bold text-slate-600 mb-1">
+                    Nama Konveksi / Supplier (Opsional)
+                  </label>
+                  <input
+                    type="text"
+                    value={restockSupplier}
+                    onChange={e => setRestockSupplier(e.target.value)}
+                    placeholder="Contoh: Konveksi Barokah..."
+                    className="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-bold text-slate-600 mb-1">
+                    Catatan / No. Nota Supplier
+                  </label>
+                  <input
+                    type="text"
+                    value={restockNotes}
+                    onChange={e => setRestockNotes(e.target.value)}
+                    placeholder="Ket. pengiriman / no nota..."
+                    className="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs"
+                  />
+                </div>
+              </div>
+
               <div className="p-3.5 rounded-xl bg-amber-50 border border-amber-200 space-y-2.5">
                 <label className="flex items-start gap-2 cursor-pointer">
                   <input
@@ -5490,30 +6429,24 @@ export const KoperasiAdminPanel: React.FC<KoperasiAdminPanelProps> = ({
 
                 {restockRecordExpense && (
                   <div className="space-y-2 pt-1">
-                    <div className="text-xs text-amber-900 font-semibold">
-                      Total Biaya Kulakan: Rp{' '}
-                      {(
-                        (Number(restockQty) || 0) *
-                        (Number(String(restockBasePrice).replace(/[^0-9]/g, '')) || 0)
-                      ).toLocaleString('id-ID')}
+                    <div className="flex items-center justify-between text-xs text-amber-900 font-semibold">
+                      <span>Total Biaya Kulakan:</span>
+                      <span className="font-black text-sm">
+                        Rp{' '}
+                        {(
+                          (Number(restockQty) || 0) *
+                          (Number(String(restockBasePrice).replace(/[^0-9]/g, '')) || 0)
+                        ).toLocaleString('id-ID')}
+                      </span>
                     </div>
-                    <div className="grid grid-cols-2 gap-2">
-                      <select
-                        value={restockPaymentMethod}
-                        onChange={e => setRestockPaymentMethod(e.target.value as 'kas' | 'bank')}
-                        className="px-2.5 py-1.5 rounded-lg border border-amber-300 bg-white text-xs font-bold"
-                      >
-                        <option value="kas">Ambil dari Kas Tunai</option>
-                        <option value="bank">Transfer dari Bank</option>
-                      </select>
-                      <input
-                        type="text"
-                        value={restockSupplier}
-                        onChange={e => setRestockSupplier(e.target.value)}
-                        placeholder="Nama Konveksi/Supplier..."
-                        className="px-2.5 py-1.5 rounded-lg border border-amber-300 bg-white text-xs"
-                      />
-                    </div>
+                    <select
+                      value={restockPaymentMethod}
+                      onChange={e => setRestockPaymentMethod(e.target.value as 'kas' | 'bank')}
+                      className="w-full px-2.5 py-1.5 rounded-lg border border-amber-300 bg-white text-xs font-bold"
+                    >
+                      <option value="kas">Ambil dari Kas Tunai Bendahara</option>
+                      <option value="bank">Transfer dari Rekening Bank</option>
+                    </select>
                   </div>
                 )}
               </div>

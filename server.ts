@@ -12,7 +12,7 @@ import compression from "compression";
 import { GoogleGenAI, Type } from "@google/genai";
 import Tesseract from "tesseract.js";
 import { parseIndonesianOfficialLetterText } from "./src/utils/letterScannerHelper";
-import { Student, SppBill, SavingsTransaction, RealtimeNotification, MidtransConfig, MidtransTransactionRecord, AttendanceLog, HomeroomTeacher, SubjectTeacher, TeacherAssignment, TeachingJournal, TreasurerTransaction, StudentDevelopmentLog, StudentInfractionLog, StudentCounselingLog, ClassAnnouncement, ClassMeetingLog, MerdekaAssessment, TeacherSalary, SalaryConfig, MiscBill, ClassSchedule, SpmbConfig, SpmbCandidate, SpmbSession, SpmbUniformItem, VoidedPaymentRecord, CurriculumSubject, CurriculumTpDescription, SharedLearningObjective, CorrespondenceRecord, KoperasiProduct, KoperasiSaleItem, KoperasiSaleTransaction } from "./src/types";
+import { Student, SppBill, SavingsTransaction, RealtimeNotification, MidtransConfig, MidtransTransactionRecord, AttendanceLog, HomeroomTeacher, SubjectTeacher, TeacherAssignment, TeachingJournal, TreasurerTransaction, StudentDevelopmentLog, StudentInfractionLog, StudentCounselingLog, ClassAnnouncement, ClassMeetingLog, MerdekaAssessment, TeacherSalary, SalaryConfig, MiscBill, ClassSchedule, SpmbConfig, SpmbCandidate, SpmbSession, SpmbUniformItem, VoidedPaymentRecord, CurriculumSubject, CurriculumTpDescription, SharedLearningObjective, CorrespondenceRecord, KoperasiProduct, KoperasiSaleItem, KoperasiSaleTransaction, KoperasiRestockRecord } from "./src/types";
 import { generateSeedSharedTps } from "./src/server/seedSharedTps";
 import { isSameSubject, isSameSemester, isSameAcademicYear, toMasterSubjectName } from "./src/utils/subjectMatcher";
 import { AUTHORITATIVE_SAVINGS_MAP } from "./src/savings_map";
@@ -15225,6 +15225,7 @@ Petunjuk Ekstraksi:
 
   let koperasiProducts: KoperasiProduct[] = [...defaultKoperasiProducts];
   let koperasiSales: KoperasiSaleTransaction[] = [];
+  let koperasiRestockHistory: KoperasiRestockRecord[] = [];
   let isKoperasiHydrated = false;
 
   // Load initial local fallback file if available
@@ -15236,6 +15237,9 @@ Petunjuk Ekstraksi:
       }
       if (Array.isArray(raw.sales)) {
         koperasiSales = raw.sales;
+      }
+      if (Array.isArray(raw.restockHistory)) {
+        koperasiRestockHistory = raw.restockHistory;
       }
     }
   } catch (e) {
@@ -15253,6 +15257,10 @@ Petunjuk Ekstraksi:
       if (Array.isArray(mysqlSales)) {
         koperasiSales = mysqlSales;
       }
+      const mysqlRestockHistory = await getConfigFromMysql("koperasiRestockHistory");
+      if (Array.isArray(mysqlRestockHistory)) {
+        koperasiRestockHistory = mysqlRestockHistory;
+      }
       isKoperasiHydrated = true;
     } catch (_) {}
   }
@@ -15261,12 +15269,21 @@ Petunjuk Ekstraksi:
     try {
       fs.writeFileSync(
         koperasiDataFilePath,
-        JSON.stringify({ products: koperasiProducts, sales: koperasiSales }, null, 2),
+        JSON.stringify(
+          {
+            products: koperasiProducts,
+            sales: koperasiSales,
+            restockHistory: koperasiRestockHistory
+          },
+          null,
+          2
+        ),
         "utf-8"
       );
     } catch (_) {}
     await saveConfigToMysql("koperasiProducts", koperasiProducts).catch(() => {});
     await saveConfigToMysql("koperasiSales", koperasiSales).catch(() => {});
+    await saveConfigToMysql("koperasiRestockHistory", koperasiRestockHistory).catch(() => {});
   }
 
   // Helper to ensure every Koperasi sale is reflected in treasurerTransactions (Buku Kas Bendahara)
@@ -15320,6 +15337,12 @@ Petunjuk Ekstraksi:
     res.json(koperasiProducts);
   });
 
+  // GET all Koperasi stock addition / restock history
+  app.get("/api/koperasi/restock-history", async (_req, res) => {
+    await ensureKoperasiHydrated();
+    res.json(koperasiRestockHistory);
+  });
+
   // POST create new Koperasi product (with basePrice, sellingPrice & optional isNonStock)
   app.post("/api/koperasi/products", async (req, res) => {
     await ensureKoperasiHydrated();
@@ -15331,6 +15354,8 @@ Petunjuk Ekstraksi:
     const parsedSelling = Math.max(0, Number(String(sellingPrice ?? 0).replace(/[^0-9]/g, "")) || 0);
     const nonStockFlag = Boolean(isNonStock);
     const parsedStock = nonStockFlag ? 0 : Math.max(0, Number(stock) || 0);
+    const nowIso = new Date().toISOString();
+    const todayDate = nowIso.split("T")[0];
 
     const newProduct: KoperasiProduct = {
       id: `kop-prd-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
@@ -15345,12 +15370,40 @@ Petunjuk Ekstraksi:
       unit: String(unit || "Pcs").trim(),
       description: description ? String(description).trim() : "",
       isActive: isActive !== undefined ? Boolean(isActive) : true,
-      updatedAt: new Date().toISOString()
+      updatedAt: nowIso
     };
 
     koperasiProducts.unshift(newProduct);
+
+    if (!nonStockFlag && parsedStock > 0) {
+      const initialRecord: KoperasiRestockRecord = {
+        id: `kop-rst-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
+        referenceNumber: `AWAL-${todayDate.replace(/-/g, "")}-${Math.floor(100 + Math.random() * 900)}`,
+        date: todayDate,
+        createdAt: nowIso,
+        productId: newProduct.id,
+        productCode: newProduct.code,
+        productName: newProduct.name,
+        category: newProduct.category,
+        size: newProduct.size,
+        unit: newProduct.unit,
+        type: "initial_stock",
+        previousStock: 0,
+        addedQty: parsedStock,
+        newStock: parsedStock,
+        basePrice: parsedBase,
+        sellingPrice: parsedSelling,
+        totalCost: parsedStock * parsedBase,
+        supplierName: "Stok Awal Barang Baru",
+        notes: description ? `Stok awal input barang baru (${String(description).trim()})` : "Stok awal input barang baru",
+        recordAsExpense: false,
+        createdBy: "Pengelola Koperasi"
+      };
+      koperasiRestockHistory.unshift(initialRecord);
+    }
+
     await persistKoperasiData();
-    res.json({ success: true, product: newProduct });
+    res.json({ success: true, product: newProduct, restockHistory: koperasiRestockHistory });
   });
 
   // PUT update existing Koperasi product (basePrice, sellingPrice, stock, isNonStock, etc.)
@@ -15364,6 +15417,7 @@ Petunjuk Ekstraksi:
 
     const { code, name, category, size, basePrice, sellingPrice, stock, isNonStock, unit, description, isActive } = req.body || {};
     const existing = koperasiProducts[idx];
+    const previousStock = Number(existing.stock) || 0;
 
     const parsedBase = basePrice !== undefined
       ? Math.max(0, Number(String(basePrice).replace(/[^0-9]/g, "")) || 0)
@@ -15378,6 +15432,9 @@ Petunjuk Ekstraksi:
       ? Math.max(0, Number(stock) || 0)
       : existing.stock;
 
+    const nowIso = new Date().toISOString();
+    const todayDate = nowIso.split("T")[0];
+
     const updated: KoperasiProduct = {
       ...existing,
       code: code !== undefined ? String(code).trim().toUpperCase() : existing.code,
@@ -15391,12 +15448,42 @@ Petunjuk Ekstraksi:
       unit: unit !== undefined ? String(unit).trim() : existing.unit,
       description: description !== undefined ? String(description).trim() : existing.description,
       isActive: isActive !== undefined ? Boolean(isActive) : existing.isActive,
-      updatedAt: new Date().toISOString()
+      updatedAt: nowIso
     };
 
     koperasiProducts[idx] = updated;
+
+    // Jika stok bertambah melalui form edit barang, catat otomatis ke riwayat penambahan stok
+    if (!nonStockFlag && parsedStock > previousStock) {
+      const addedQty = parsedStock - previousStock;
+      const adjustRecord: KoperasiRestockRecord = {
+        id: `kop-rst-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
+        referenceNumber: `ADJ-${todayDate.replace(/-/g, "")}-${Math.floor(100 + Math.random() * 900)}`,
+        date: todayDate,
+        createdAt: nowIso,
+        productId: updated.id,
+        productCode: updated.code,
+        productName: updated.name,
+        category: updated.category,
+        size: updated.size,
+        unit: updated.unit,
+        type: "manual_adjustment",
+        previousStock,
+        addedQty,
+        newStock: parsedStock,
+        basePrice: parsedBase,
+        sellingPrice: parsedSelling,
+        totalCost: addedQty * parsedBase,
+        supplierName: "Penyesuaian Stok Manual",
+        notes: `Penambahan stok melalui Edit Data Barang (+${addedQty} ${updated.unit})`,
+        recordAsExpense: false,
+        createdBy: "Pengelola Koperasi"
+      };
+      koperasiRestockHistory.unshift(adjustRecord);
+    }
+
     await persistKoperasiData();
-    res.json({ success: true, product: updated });
+    res.json({ success: true, product: updated, restockHistory: koperasiRestockHistory });
   });
 
   // POST restock product (Tambah Stok / Kulakan Atribut & Opsional Catat Pengeluaran di Buku Kas Bendahara)
@@ -15408,13 +15495,15 @@ Petunjuk Ekstraksi:
       return res.status(404).json({ error: "Produk atribut tidak ditemukan." });
     }
 
-    const { addStock, newBasePrice, newSellingPrice, recordAsExpense, paymentMethod, supplierName, date } = req.body || {};
+    const { addStock, newBasePrice, newSellingPrice, recordAsExpense, paymentMethod, supplierName, notes, date, createdBy } = req.body || {};
     const addedQty = Math.max(0, Number(addStock) || 0);
     if (addedQty <= 0) {
       return res.status(400).json({ error: "Jumlah penambahan stok harus lebih dari 0." });
     }
 
     const product = koperasiProducts[idx];
+    const previousStock = Number(product.stock) || 0;
+
     if (newBasePrice !== undefined && Number(newBasePrice) >= 0) {
       product.basePrice = Math.max(0, Number(String(newBasePrice).replace(/[^0-9]/g, "")) || 0);
     }
@@ -15422,41 +15511,112 @@ Petunjuk Ekstraksi:
       product.sellingPrice = Math.max(0, Number(String(newSellingPrice).replace(/[^0-9]/g, "")) || 0);
     }
     product.isNonStock = false;
-    product.stock = (Number(product.stock) || 0) + addedQty;
-    product.updatedAt = new Date().toISOString();
+    const newStock = previousStock + addedQty;
+    product.stock = newStock;
+    const nowIso = new Date().toISOString();
+    product.updatedAt = nowIso;
+
+    const txDate = (date ? String(date).substring(0, 10) : "") || nowIso.split("T")[0];
+    const noBukti = `KULAK-${txDate.replace(/-/g, "")}-${Math.floor(100 + Math.random() * 900)}`;
+    const totalCost = addedQty * (product.basePrice || 0);
 
     let createdExpenseTx: TreasurerTransaction | null = null;
-    if (recordAsExpense) {
-      const totalCost = addedQty * (product.basePrice || 0);
-      if (totalCost > 0) {
-        const txDate = date || new Date().toISOString().split("T")[0];
-        const noBukti = `KULAK-${txDate.replace(/-/g, "")}-${Math.floor(100 + Math.random() * 900)}`;
-        createdExpenseTx = {
-          id: `tx-kop-exp-${Date.now()}`,
-          type: "outgoing",
-          category: "Koperasi Sekolah",
-          amount: totalCost,
-          description: `[Kulakan Stok Koperasi] Belanja Stok ${product.name} (${product.size}) sebanyak ${addedQty} ${product.unit} @ Rp ${product.basePrice.toLocaleString("id-ID")}${supplierName ? ` - Supplier: ${supplierName}` : ""}`,
-          date: txDate,
-          source: "custom",
-          createdBy: "bendahara",
-          recipientName: supplierName || "Supplier Atribut Koperasi",
-          fundingSource: "Kas Koperasi Sekolah",
-          paymentMethod: paymentMethod === "bank" ? "bank" : "kas",
-          kodeRekening: "5.1.02.05",
-          noBukti
-        };
-        treasurerTransactions.push(createdExpenseTx);
-        saveState();
-        persistEntity("treasurerTransactions", createdExpenseTx).catch(() => {});
-      }
+    if (recordAsExpense && totalCost > 0) {
+      createdExpenseTx = {
+        id: `tx-kop-exp-${Date.now()}`,
+        type: "outgoing",
+        category: "Koperasi Sekolah",
+        amount: totalCost,
+        description: `[Kulakan Stok Koperasi] Belanja Stok ${product.name} (${product.size}) sebanyak ${addedQty} ${product.unit} @ Rp ${product.basePrice.toLocaleString("id-ID")}${supplierName ? ` - Supplier: ${supplierName}` : ""}${notes ? ` (${notes})` : ""}`,
+        date: txDate,
+        source: "custom",
+        createdBy: createdBy || "bendahara",
+        recipientName: supplierName || "Supplier Atribut Koperasi",
+        fundingSource: "Kas Koperasi Sekolah",
+        paymentMethod: paymentMethod === "bank" ? "bank" : "kas",
+        kodeRekening: "5.1.02.05",
+        noBukti
+      };
+      treasurerTransactions.push(createdExpenseTx);
+      saveState();
+      persistEntity("treasurerTransactions", createdExpenseTx).catch(() => {});
     }
+
+    const restockRecord: KoperasiRestockRecord = {
+      id: `kop-rst-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
+      referenceNumber: noBukti,
+      date: txDate,
+      createdAt: nowIso,
+      productId: product.id,
+      productCode: product.code,
+      productName: product.name,
+      category: product.category,
+      size: product.size,
+      unit: product.unit,
+      type: "restock",
+      previousStock,
+      addedQty,
+      newStock,
+      basePrice: product.basePrice || 0,
+      sellingPrice: product.sellingPrice || 0,
+      totalCost,
+      supplierName: supplierName ? String(supplierName).trim() : "",
+      notes: notes ? String(notes).trim() : "",
+      recordAsExpense: Boolean(recordAsExpense && totalCost > 0),
+      paymentMethod: paymentMethod === "bank" ? "bank" : "kas",
+      treasurerTxId: createdExpenseTx?.id,
+      createdBy: createdBy ? String(createdBy).trim() : "Bendahara / Pengelola Koperasi"
+    };
+
+    koperasiRestockHistory.unshift(restockRecord);
 
     await persistKoperasiData();
     res.json({
       success: true,
       product,
+      restockRecord,
+      restockHistory: koperasiRestockHistory,
       treasurerTransaction: createdExpenseTx
+    });
+  });
+
+  // DELETE Koperasi restock history entry (with optional stock rollback & BKU removal)
+  app.delete("/api/koperasi/restock-history/:id", async (req, res) => {
+    await ensureKoperasiHydrated();
+    const { id } = req.params;
+    const rollbackStock = req.query.rollbackStock !== "false";
+    const idx = koperasiRestockHistory.findIndex(r => r.id === id);
+    if (idx === -1) {
+      return res.status(404).json({ error: "Riwayat penambahan stok tidak ditemukan." });
+    }
+
+    const record = koperasiRestockHistory[idx];
+    if (rollbackStock && record.productId) {
+      const prod = koperasiProducts.find(p => p.id === record.productId);
+      if (prod && !prod.isNonStock) {
+        prod.stock = Math.max(0, (Number(prod.stock) || 0) - (Number(record.addedQty) || 0));
+        prod.updatedAt = new Date().toISOString();
+      }
+    }
+
+    if (record.treasurerTxId) {
+      const txIdx = treasurerTransactions.findIndex(t => t.id === record.treasurerTxId);
+      if (txIdx !== -1) {
+        treasurerTransactions.splice(txIdx, 1);
+        saveState();
+        directDeleteEntityFromMysql("treasurerTransactions", record.treasurerTxId).catch(() => {});
+      }
+    }
+
+    koperasiRestockHistory.splice(idx, 1);
+    await persistKoperasiData();
+    res.json({
+      success: true,
+      message: rollbackStock
+        ? "Riwayat penambahan stok dihapus dan jumlah stok barang telah dikembalikan."
+        : "Catatan riwayat penambahan stok berhasil dihapus.",
+      restockHistory: koperasiRestockHistory,
+      products: koperasiProducts
     });
   });
 

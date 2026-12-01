@@ -1338,3 +1338,30 @@ export interface KoperasiSaleTransaction {
   treasurerTxId?: string; // ID Transaksi Otomatis di Buku Kas Bendahara
 }
 
+export interface KoperasiRestockRecord {
+  id: string;
+  referenceNumber: string;
+  date: string; // YYYY-MM-DD
+  createdAt: string; // ISO timestamp
+  productId: string;
+  productCode: string;
+  productName: string;
+  category: string;
+  size: string;
+  unit: string;
+  type: 'restock' | 'initial_stock' | 'manual_adjustment';
+  previousStock: number;
+  addedQty: number;
+  newStock: number;
+  basePrice: number;
+  sellingPrice: number;
+  totalCost: number;
+  supplierName?: string;
+  notes?: string;
+  recordAsExpense: boolean;
+  paymentMethod?: 'kas' | 'bank';
+  treasurerTxId?: string;
+  createdBy?: string;
+}
+
+

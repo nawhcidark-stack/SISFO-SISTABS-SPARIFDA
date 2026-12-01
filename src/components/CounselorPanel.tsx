@@ -46,6 +46,7 @@ import * as XLSX from "xlsx";
 import JSZip from "jszip";
 import { motion, AnimatePresence } from "motion/react";
 import { StudentCounselingLog, SchoolIdentity, AttendanceLog, StudentInfractionLog, Student, ClassSchedule, SubjectTeacher, HomeroomTeacher } from "../types";
+import { getIndonesianCalendarHoliday, CalendarHolidayInfo } from "../utils/indonesianHolidays";
 import BukuIndukManagement from "./BukuIndukManagement";
 import ScheduleView from "./ScheduleView";
 import { Pagination } from "./Pagination";
@@ -75,6 +76,7 @@ export default function CounselorPanel({
 }: CounselorPanelProps) {
   const [logs, setLogs] = useState<StudentCounselingLog[]>([]);
   const [attendance, setAttendance] = useState<AttendanceLog[]>(() => (attendanceLogs && attendanceLogs.length > 0) ? attendanceLogs : []);
+  const [allHomerooms, setAllHomerooms] = useState<HomeroomTeacher[]>(() => (homerooms && homerooms.length > 0) ? homerooms : []);
   const [infractions, setInfractions] = useState<StudentInfractionLog[]>([]);
   const [loading, setLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -107,7 +109,36 @@ export default function CounselorPanel({
   const [infractionEndDate, setInfractionEndDate] = useState("");
 
   // Secondary sub-tab states for custom list or aggregates
-  const [attendanceSubTab, setAttendanceSubTab] = useState<'diary' | 'aggregate'>('aggregate');
+  const [attendanceSubTab, setAttendanceSubTab] = useState<'diary' | 'aggregate' | 'unfilled_monitoring'>('aggregate');
+
+  // Monitoring Hari/Tanggal Absensi yang Belum Diisi oleh Wali Kelas
+  const getTodayWibDateStr = () => {
+    try {
+      const parts = new Intl.DateTimeFormat('en-CA', {
+        timeZone: 'Asia/Jakarta',
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit'
+      }).formatToParts(new Date());
+      const y = parts.find(p => p.type === 'year')?.value;
+      const m = parts.find(p => p.type === 'month')?.value;
+      const d = parts.find(p => p.type === 'day')?.value;
+      if (y && m && d) return `${y}-${m}-${d}`;
+    } catch {}
+    return new Date().toISOString().split('T')[0];
+  };
+  const [unfilledStartDate, setUnfilledStartDate] = useState<string>(() => {
+    const today = getTodayWibDateStr();
+    return `${today.substring(0, 7)}-01`;
+  });
+  const [unfilledEndDate, setUnfilledEndDate] = useState<string>(() => getTodayWibDateStr());
+  const [unfilledViewMode, setUnfilledViewMode] = useState<'by_class' | 'by_date'>('by_class');
+  const [unfilledStatusFilter, setUnfilledStatusFilter] = useState<'all' | 'has_unfilled' | 'complete'>('all');
+  const [unfilledMonthFilter, setUnfilledMonthFilter] = useState<string>('ALL');
+  const [unfilledHideHolidays, setUnfilledHideHolidays] = useState<boolean>(true);
+  const [unfilledSearchQuery, setUnfilledSearchQuery] = useState<string>("");
+  const [unfilledClassFilter, setUnfilledClassFilter] = useState<string>("all");
+  const [expandedUnfilledClasses, setExpandedUnfilledClasses] = useState<Record<string, boolean>>({});
   const [infractionSubTab, setInfractionSubTab] = useState<
     'student_points_table' | 'list' | 'points' | 'add' | 'adjustment' | 'reduction' | 'rubric'
   >('student_points_table');
@@ -237,6 +268,12 @@ export default function CounselorPanel({
   }, [students]);
 
   useEffect(() => {
+    if (homerooms && homerooms.length > 0 && allHomerooms.length === 0) {
+      setAllHomerooms(homerooms);
+    }
+  }, [homerooms]);
+
+  useEffect(() => {
     if (attendanceLogs && attendanceLogs.length > 0 && attendance.length === 0) {
       setAttendance(attendanceLogs);
     }
@@ -288,6 +325,12 @@ export default function CounselorPanel({
           .then(data => { if (Array.isArray(data) && data.length > 0) setAllStudents(data); })
           .catch(() => {});
       }
+
+      // Always fetch homerooms in background so Wali Kelas names are up to date
+      fetch("/api/homerooms")
+        .then(res => res.ok ? res.json() : [])
+        .then(data => { if (Array.isArray(data) && data.length > 0) setAllHomerooms(data); })
+        .catch(() => {});
     } catch (err) {
       console.error(err);
       setErrorMsg("Gagal melakukan sinkronisasi dengan database rekam sekolah.");
@@ -2517,6 +2560,665 @@ export default function CounselorPanel({
     return Array.from(map.values()).sort((a, b) => a.name.localeCompare(b.name));
   }, [teachingJournals]);
 
+  // ============================================================================
+  // MONITORING HARI/TANGGAL ABSENSI YANG BELUM DIISI OLEH WALI KELAS
+  // ============================================================================
+  const unfilledAttendanceMonitoring = useMemo(() => {
+    const normalizeClassKey = (c?: string) =>
+      String(c || "")
+        .trim()
+        .toUpperCase()
+        .replace(/^KELAS\s+/i, "")
+        .replace(/[\s\-_]+/g, "");
+
+    const isHomeroomAttendanceRecorded = (log?: AttendanceLog) => {
+      if (!log) return false;
+      if (log.homeroomRecorded === false) return false;
+      if (
+        Array.isArray(log.subjectNotes) &&
+        log.subjectNotes.length > 0 &&
+        log.subjectNotes.every((sn: any) => sn && sn.homeroomRecorded === false)
+      ) {
+        return false;
+      }
+      return true;
+    };
+
+    const effectiveHomerooms = allHomerooms.length > 0 ? allHomerooms : homerooms;
+    const masterStudents = allStudents.length > 0 ? allStudents : students;
+
+    // 1. Kumpulkan seluruh kelas aktif beserta daftar siswa & nama Wali Kelas
+    const classMetaMap = new Map<
+      string,
+      {
+        classKey: string;
+        className: string;
+        homeroomTeacherName: string;
+        studentIds: Set<string>;
+        studentCount: number;
+        activeDayNames: Set<string>;
+      }
+    >();
+
+    const ensureClassEntry = (rawClassName: string) => {
+      const clean = String(rawClassName || "").trim();
+      if (!clean || clean === "-") return null;
+      const lower = clean.toLowerCase();
+      if (lower === "mutasi" || lower === "mutasi keluar" || lower === "lulus" || lower === "lulusan") {
+        return null;
+      }
+      const key = normalizeClassKey(clean);
+      if (!key) return null;
+      if (!classMetaMap.has(key)) {
+        classMetaMap.set(key, {
+          classKey: key,
+          className: clean,
+          homeroomTeacherName: "",
+          studentIds: new Set<string>(),
+          studentCount: 0,
+          activeDayNames: new Set<string>(),
+        });
+      }
+      return classMetaMap.get(key)!;
+    };
+
+    // Dari daftar siswa aktif
+    masterStudents.forEach((s) => {
+      if (!s) return;
+      const isMut =
+        !!s.mutationDate ||
+        (s.class && (s.class.toLowerCase() === "mutasi" || s.class.toLowerCase() === "mutasi keluar"));
+      const isLulus = s.class && (s.class.toLowerCase() === "lulus" || s.class.toLowerCase() === "lulusan");
+      if (isMut || isLulus || !s.class) return;
+      const entry = ensureClassEntry(s.class);
+      if (entry) {
+        if (s.id) entry.studentIds.add(String(s.id).trim());
+        if (s.nis) entry.studentIds.add(String(s.nis).trim());
+        entry.studentCount += 1;
+      }
+    });
+
+    // Dari master Wali Kelas (HomeroomTeacher)
+    effectiveHomerooms.forEach((hr) => {
+      if (!hr) return;
+      if (hr.className) {
+        const entry = ensureClassEntry(hr.className);
+        if (entry && hr.name && !entry.homeroomTeacherName) {
+          entry.homeroomTeacherName = hr.name.trim();
+        }
+      }
+      if (Array.isArray(hr.assignments)) {
+        hr.assignments.forEach((asg) => {
+          if (asg.role === "homeroom" && asg.className) {
+            const entry = ensureClassEntry(asg.className);
+            if (entry && hr.name && !entry.homeroomTeacherName) {
+              entry.homeroomTeacherName = hr.name.trim();
+            }
+          }
+        });
+      }
+    });
+
+    // Fallback nama wali kelas dari Jurnal Wali Kelas jika ada kelas yang belum terpetakan
+    teachingJournals.forEach((j) => {
+      if (j?.className) {
+        const entry = ensureClassEntry(j.className);
+        if (entry && j.teacherType === "homeroom" && j.teacherName && !entry.homeroomTeacherName) {
+          entry.homeroomTeacherName = String(j.teacherName).trim();
+        }
+      }
+    });
+
+    // Pastikan semua uniqueClasses terdaftar
+    uniqueClasses.forEach((cls) => {
+      ensureClassEntry(cls);
+    });
+
+    // Hari jadwal aktif per kelas (dari classSchedules, fallback Senin-Sabtu)
+    classSchedules.forEach((sc) => {
+      if (sc?.className && sc?.day) {
+        const key = normalizeClassKey(sc.className);
+        const entry = classMetaMap.get(key);
+        if (entry) {
+          const d = sc.day.trim() === "Jum'at" ? "Jumat" : sc.day.trim();
+          entry.activeDayNames.add(d);
+        }
+      }
+    });
+
+    const defaultActiveDays = ["Senin", "Selasa", "Rabu", "Kamis", "Jumat", "Sabtu"];
+    classMetaMap.forEach((entry) => {
+      if (entry.activeDayNames.size === 0) {
+        defaultActiveDays.forEach((d) => entry.activeDayNames.add(d));
+      }
+      if (!entry.homeroomTeacherName) {
+        entry.homeroomTeacherName = `Wali Kelas ${entry.className}`;
+      }
+    });
+
+    // Map studentId -> classKey untuk mempercepat pencarian O(1)
+    const studentIdToClassKey = new Map<string, string>();
+    classMetaMap.forEach((entry) => {
+      entry.studentIds.forEach((sid) => {
+        studentIdToClassKey.set(sid, entry.classKey);
+        studentIdToClassKey.set(sid.toLowerCase(), entry.classKey);
+      });
+    });
+
+    // 2. Kumpulkan tanggal absensi yang SUDAH diisi oleh Wali Kelas per classKey
+    // serta jumlah guru mapel yang mengabsen pada tanggal tersebut
+    const homeroomRecordedByClass = new Map<string, Set<string>>();
+    const homeroomStudentCountByClassDate = new Map<string, number>();
+    const subjectRecordedByClassDate = new Map<string, Set<string>>();
+
+    classMetaMap.forEach((entry) => {
+      homeroomRecordedByClass.set(entry.classKey, new Set<string>());
+    });
+
+    attendance.forEach((log) => {
+      if (!log || !log.date) return;
+      const dStr = String(log.date).trim().substring(0, 10);
+      if (!dStr) return;
+
+      let cKey = normalizeClassKey(log.className);
+      if (!cKey || !classMetaMap.has(cKey)) {
+        const sid = String(log.studentId || "").trim();
+        cKey =
+          studentIdToClassKey.get(sid) ||
+          studentIdToClassKey.get(sid.toLowerCase()) ||
+          normalizeClassKey(getStudentInfo(log.studentId, log.studentName).className);
+      }
+      if (!cKey || !classMetaMap.has(cKey)) return;
+
+      if (isHomeroomAttendanceRecorded(log)) {
+        homeroomRecordedByClass.get(cKey)?.add(dStr);
+        const cdKey = `${cKey}_${dStr}`;
+        homeroomStudentCountByClassDate.set(cdKey, (homeroomStudentCountByClassDate.get(cdKey) || 0) + 1);
+      }
+
+      if (Array.isArray(log.subjectNotes) && log.subjectNotes.length > 0) {
+        const cdKey = `${cKey}_${dStr}`;
+        if (!subjectRecordedByClassDate.has(cdKey)) {
+          subjectRecordedByClassDate.set(cdKey, new Set<string>());
+        }
+        const subSet = subjectRecordedByClassDate.get(cdKey)!;
+        log.subjectNotes.forEach((sn) => {
+          if (sn && sn.subject) subSet.add(sn.subject.trim().toLowerCase());
+        });
+      }
+    });
+
+    // Cek juga dari teachingJournals: jika Wali Kelas mengisi jurnal wali kelas beserta presensi
+    teachingJournals.forEach((j) => {
+      if (!j || !j.date || !j.className) return;
+      const dStr = String(j.date).trim().substring(0, 10);
+      const cKey = normalizeClassKey(j.className);
+      if (!dStr || !cKey || !classMetaMap.has(cKey)) return;
+
+      if (j.teacherType === "homeroom" && Array.isArray(j.attendance) && j.attendance.length > 0) {
+        homeroomRecordedByClass.get(cKey)?.add(dStr);
+      } else if (j.subject && !String(j.id || "").startsWith("tj-absent-")) {
+        const cdKey = `${cKey}_${dStr}`;
+        if (!subjectRecordedByClassDate.has(cdKey)) {
+          subjectRecordedByClassDate.set(cdKey, new Set<string>());
+        }
+        subjectRecordedByClassDate.get(cdKey)!.add(String(j.subject).trim().toLowerCase());
+      }
+    });
+
+    // 3. Bangun daftar tanggal aktif pada rentang [unfilledStartDate, unfilledEndDate]
+    const todayStr = getTodayWibDateStr();
+    const rawStart = (unfilledStartDate || `${todayStr.substring(0, 7)}-01`).substring(0, 10);
+    const rawEnd = (unfilledEndDate || todayStr).substring(0, 10);
+    const startStr = rawStart <= rawEnd ? rawStart : rawEnd;
+    const endStr = rawStart <= rawEnd ? rawEnd : rawStart;
+
+    const dayNamesId = ["Minggu", "Senin", "Selasa", "Rabu", "Kamis", "Jumat", "Sabtu"];
+    const monthNamesId = [
+      "Januari",
+      "Februari",
+      "Maret",
+      "April",
+      "Mei",
+      "Juni",
+      "Juli",
+      "Agustus",
+      "September",
+      "Oktober",
+      "November",
+      "Desember",
+    ];
+    const shortMonthNamesId = ["Jan", "Feb", "Mar", "Apr", "Mei", "Jun", "Jul", "Agu", "Sep", "Okt", "Nov", "Des"];
+
+    const [startY, startM, startD] = startStr.split("-").map(Number);
+    const [endY, endM, endD] = endStr.split("-").map(Number);
+    const [todayY, todayM, todayD] = todayStr.split("-").map(Number);
+
+    const startUtc = startY ? Date.UTC(startY, startM - 1, startD, 12, 0, 0) : Date.now();
+    const endUtc = endY ? Date.UTC(endY, endM - 1, endD, 12, 0, 0) : Date.now();
+    const todayUtc = todayY ? Date.UTC(todayY, todayM - 1, todayD, 12, 0, 0) : Date.now();
+    const oneDayMs = 24 * 60 * 60 * 1000;
+
+    interface MonitoredDateInfo {
+      date: string;
+      dayName: string;
+      formattedDate: string;
+      shortFormattedDate: string;
+      monthKey: string;
+      monthLabel: string;
+      daysAgo: number;
+      isToday: boolean;
+      holidayInfo: CalendarHolidayInfo | null;
+    }
+
+    const activeDatesList: MonitoredDateInfo[] = [];
+    let skippedHolidaysCount = 0;
+
+    // Iterasi dari endUtc mundur ke startUtc (terbaru ke terlama), maksimal 400 hari
+    let guard = 0;
+    for (let curUtc = endUtc; curUtc >= startUtc && guard < 400; curUtc -= oneDayMs, guard++) {
+      const dt = new Date(curUtc);
+      const dayIdx = dt.getUTCDay();
+      if (dayIdx === 0) continue; // Lewati Hari Minggu
+
+      const yyyy = dt.getUTCFullYear();
+      const mm = String(dt.getUTCMonth() + 1).padStart(2, "0");
+      const dd = String(dt.getUTCDate()).padStart(2, "0");
+      const dStr = `${yyyy}-${mm}-${dd}`;
+      const dayName = dayNamesId[dayIdx];
+      const monthIdx = dt.getUTCMonth();
+      const holidayInfo = getIndonesianCalendarHoliday(dStr, { includeSunday: true });
+
+      if (holidayInfo && unfilledHideHolidays) {
+        skippedHolidaysCount += 1;
+        continue;
+      }
+
+      const daysAgo = Math.round((todayUtc - curUtc) / oneDayMs);
+      activeDatesList.push({
+        date: dStr,
+        dayName,
+        formattedDate: `${dayName}, ${dt.getUTCDate()} ${monthNamesId[monthIdx]} ${yyyy}`,
+        shortFormattedDate: `${dayName}, ${dt.getUTCDate()} ${shortMonthNamesId[monthIdx]} ${yyyy}`,
+        monthKey: `${yyyy}-${mm}`,
+        monthLabel: `${monthNamesId[monthIdx]} ${yyyy}`,
+        daysAgo,
+        isToday: dStr === todayStr,
+        holidayInfo,
+      });
+    }
+
+    const sortedClasses = Array.from(classMetaMap.values()).sort((a, b) =>
+      a.className.localeCompare(b.className, "id", { numeric: true, sensitivity: "base" })
+    );
+
+    // 4. Susun laporan per Kelas & Wali Kelas
+    const classReports = sortedClasses.map((cls) => {
+      const recordedSet = homeroomRecordedByClass.get(cls.classKey) || new Set<string>();
+      const filledToday = recordedSet.has(todayStr);
+
+      const unfilledDates: Array<
+        MonitoredDateInfo & {
+          subjectTeachersRecordedCount: number;
+        }
+      > = [];
+      const filledDates: Array<
+        MonitoredDateInfo & {
+          recordedStudentCount: number;
+        }
+      > = [];
+
+      activeDatesList.forEach((dInfo) => {
+        if (!cls.activeDayNames.has(dInfo.dayName)) return;
+        const cdKey = `${cls.classKey}_${dInfo.date}`;
+        if (recordedSet.has(dInfo.date)) {
+          filledDates.push({
+            ...dInfo,
+            recordedStudentCount: homeroomStudentCountByClassDate.get(cdKey) || 0,
+          });
+        } else {
+          unfilledDates.push({
+            ...dInfo,
+            subjectTeachersRecordedCount: subjectRecordedByClassDate.get(cdKey)?.size || 0,
+          });
+        }
+      });
+
+      const filteredUnfilledDates =
+        unfilledMonthFilter === "ALL"
+          ? unfilledDates
+          : unfilledDates.filter((d) => d.monthKey === unfilledMonthFilter);
+
+      const filteredFilledDates =
+        unfilledMonthFilter === "ALL"
+          ? filledDates
+          : filledDates.filter((d) => d.monthKey === unfilledMonthFilter);
+
+      const totalEffectiveDays = filteredUnfilledDates.length + filteredFilledDates.length;
+      const completionRate =
+        totalEffectiveDays > 0 ? Math.round((filteredFilledDates.length / totalEffectiveDays) * 100) : 100;
+
+      return {
+        classKey: cls.classKey,
+        className: cls.className,
+        homeroomTeacherName: cls.homeroomTeacherName,
+        studentCount: cls.studentCount,
+        filledToday,
+        totalEffectiveDays,
+        filledCount: filteredFilledDates.length,
+        unfilledCount: filteredUnfilledDates.length,
+        completionRate,
+        unfilledDates: filteredUnfilledDates,
+        filledDates: filteredFilledDates,
+        allUnfilledDatesCount: unfilledDates.length,
+      };
+    });
+
+    // 5. Susun laporan per Hari/Tanggal
+    const dateReports = activeDatesList
+      .filter((dInfo) => unfilledMonthFilter === "ALL" || dInfo.monthKey === unfilledMonthFilter)
+      .map((dInfo) => {
+        const unfilledClasses: Array<{
+          className: string;
+          homeroomTeacherName: string;
+          studentCount: number;
+          subjectTeachersRecordedCount: number;
+        }> = [];
+        const filledClasses: Array<{
+          className: string;
+          homeroomTeacherName: string;
+          studentCount: number;
+        }> = [];
+
+        sortedClasses.forEach((cls) => {
+          if (!cls.activeDayNames.has(dInfo.dayName)) return;
+          if (unfilledClassFilter !== "all" && cls.className !== unfilledClassFilter) return;
+          if (unfilledSearchQuery.trim()) {
+            const q = unfilledSearchQuery.trim().toLowerCase();
+            const matchCls = cls.className.toLowerCase().includes(q);
+            const matchHr = cls.homeroomTeacherName.toLowerCase().includes(q);
+            if (!matchCls && !matchHr) return;
+          }
+
+          const recordedSet = homeroomRecordedByClass.get(cls.classKey) || new Set<string>();
+          const cdKey = `${cls.classKey}_${dInfo.date}`;
+          if (recordedSet.has(dInfo.date)) {
+            filledClasses.push({
+              className: cls.className,
+              homeroomTeacherName: cls.homeroomTeacherName,
+              studentCount: cls.studentCount,
+            });
+          } else {
+            unfilledClasses.push({
+              className: cls.className,
+              homeroomTeacherName: cls.homeroomTeacherName,
+              studentCount: cls.studentCount,
+              subjectTeachersRecordedCount: subjectRecordedByClassDate.get(cdKey)?.size || 0,
+            });
+          }
+        });
+
+        return {
+          ...dInfo,
+          unfilledClasses,
+          filledClasses,
+          totalScheduledClasses: unfilledClasses.length + filledClasses.length,
+        };
+      })
+      .filter((dr) => {
+        if (unfilledStatusFilter === "has_unfilled") return dr.unfilledClasses.length > 0;
+        if (unfilledStatusFilter === "complete") return dr.unfilledClasses.length === 0;
+        return true;
+      });
+
+    // 6. Daftar bulan yang tersedia pada rentang tanggal untuk filter cepat
+    const monthsMap = new Map<string, { key: string; label: string; unfilledTotal: number }>();
+    classReports.forEach((cr) => {
+      cr.unfilledDates.forEach((ud) => {
+        const ex = monthsMap.get(ud.monthKey);
+        if (ex) {
+          ex.unfilledTotal += 1;
+        }
+      });
+    });
+    activeDatesList.forEach((dInfo) => {
+      if (!monthsMap.has(dInfo.monthKey)) {
+        let count = 0;
+        sortedClasses.forEach((cls) => {
+          const rec = homeroomRecordedByClass.get(cls.classKey);
+          if (cls.activeDayNames.has(dInfo.dayName) && (!rec || !rec.has(dInfo.date))) {
+            count += 1;
+          }
+        });
+        monthsMap.set(dInfo.monthKey, {
+          key: dInfo.monthKey,
+          label: dInfo.monthLabel,
+          unfilledTotal: count,
+        });
+      }
+    });
+
+    // Filter classReports berdasarkan filter kelas, pencarian, dan status
+    const filteredClassReports = classReports.filter((cr) => {
+      if (unfilledClassFilter !== "all" && cr.className !== unfilledClassFilter) return false;
+      if (unfilledSearchQuery.trim()) {
+        const q = unfilledSearchQuery.trim().toLowerCase();
+        const matchCls = cr.className.toLowerCase().includes(q);
+        const matchHr = cr.homeroomTeacherName.toLowerCase().includes(q);
+        const matchDate = cr.unfilledDates.some(
+          (d) => d.date.includes(q) || d.formattedDate.toLowerCase().includes(q)
+        );
+        if (!matchCls && !matchHr && !matchDate) return false;
+      }
+      if (unfilledStatusFilter === "has_unfilled" && cr.unfilledCount === 0) return false;
+      if (unfilledStatusFilter === "complete" && cr.unfilledCount > 0) return false;
+      return true;
+    });
+
+    const unfilledTodayClasses = classReports.filter((cr) => !cr.filledToday);
+    const filledTodayClasses = classReports.filter((cr) => cr.filledToday);
+    const totalUnfilledClassDays = classReports.reduce((acc, cr) => acc + cr.unfilledCount, 0);
+    const classesWithUnfilledCount = classReports.filter((cr) => cr.unfilledCount > 0).length;
+    const classesCompleteCount = classReports.filter((cr) => cr.unfilledCount === 0).length;
+
+    return {
+      todayStr,
+      startStr,
+      endStr,
+      skippedHolidaysCount,
+      classReports,
+      filteredClassReports,
+      dateReports,
+      monthsList: Array.from(monthsMap.values()),
+      summary: {
+        totalClasses: classReports.length,
+        filledTodayCount: filledTodayClasses.length,
+        unfilledTodayCount: unfilledTodayClasses.length,
+        unfilledTodayClasses,
+        filledTodayClasses,
+        totalUnfilledClassDays,
+        classesWithUnfilledCount,
+        classesCompleteCount,
+        totalEffectiveDaysInPeriod: activeDatesList.length,
+      },
+    };
+  }, [
+    allHomerooms,
+    homerooms,
+    allStudents,
+    students,
+    uniqueClasses,
+    classSchedules,
+    attendance,
+    teachingJournals,
+    unfilledStartDate,
+    unfilledEndDate,
+    unfilledMonthFilter,
+    unfilledHideHolidays,
+    unfilledClassFilter,
+    unfilledSearchQuery,
+    unfilledStatusFilter,
+  ]);
+
+  // Export Excel Monitoring Absensi Belum Diisi Wali Kelas
+  const handleExportUnfilledAttendanceExcel = () => {
+    const schoolName = schoolIdentity?.name || "SMP MA'ARIF NU PANDAAN";
+    const rowsHtml = unfilledAttendanceMonitoring.filteredClassReports
+      .map((cr, idx) => {
+        const datesText =
+          cr.unfilledDates.length > 0
+            ? cr.unfilledDates.map((d) => `${d.shortFormattedDate} (${d.date})`).join("; ")
+            : "LENGKAP (Semua Hari Terisi)";
+        return `
+          <tr>
+            <td style="text-align:center;">${idx + 1}</td>
+            <td style="text-align:center;font-weight:bold;">Kelas ${cr.className}</td>
+            <td>${cr.homeroomTeacherName}</td>
+            <td style="text-align:center;">${cr.studentCount} Siswa</td>
+            <td style="text-align:center;">${cr.filledToday ? "SUDAH ISI" : "BELUM ISI"}</td>
+            <td style="text-align:center;">${cr.totalEffectiveDays} Hari</td>
+            <td style="text-align:center;color:#15803d;font-weight:bold;">${cr.filledCount} Hari</td>
+            <td style="text-align:center;color:${cr.unfilledCount > 0 ? "#be123c" : "#15803d"};font-weight:bold;">${cr.unfilledCount} Hari</td>
+            <td style="text-align:center;font-weight:bold;">${cr.completionRate}%</td>
+            <td>${datesText}</td>
+          </tr>
+        `;
+      })
+      .join("");
+
+    const html = `
+      <html xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:x="urn:schemas-microsoft-com:office:excel" xmlns="http://www.w3.org/TR/REC-html40">
+      <head><meta charset="UTF-8"></head>
+      <body>
+        <h3>MONITORING HARI/TANGGAL ABSENSI YANG BELUM DIISI OLEH WALI KELAS - ${schoolName.toUpperCase()}</h3>
+        <p>Periode Monitoring: ${unfilledAttendanceMonitoring.startStr} s.d ${unfilledAttendanceMonitoring.endStr}</p>
+        <table border="1">
+          <thead>
+            <tr style="background-color:#ffe4e6;font-weight:bold;">
+              <th>No</th>
+              <th>Kelas</th>
+              <th>Nama Wali Kelas</th>
+              <th>Jumlah Siswa</th>
+              <th>Status Hari Ini (${unfilledAttendanceMonitoring.todayStr})</th>
+              <th>Total Hari Efektif</th>
+              <th>Sudah Diisi</th>
+              <th>Belum Diisi</th>
+              <th>Kepatuhan (%)</th>
+              <th>Daftar Hari &amp; Tanggal Absensi yang Belum Diisi Wali Kelas</th>
+            </tr>
+          </thead>
+          <tbody>${rowsHtml}</tbody>
+        </table>
+      </body>
+      </html>
+    `;
+
+    const blob = new Blob([html], { type: "application/vnd.ms-excel" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `Monitoring_Absensi_Belum_Diisi_Wali_Kelas_${unfilledAttendanceMonitoring.startStr}_sd_${unfilledAttendanceMonitoring.endStr}.xls`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  // Cetak PDF Monitoring Absensi Belum Diisi Wali Kelas
+  const handlePrintUnfilledAttendancePdf = () => {
+    const printWin = window.open("", "_blank");
+    if (!printWin) return;
+    const schoolName = schoolIdentity?.name || "SMP MA'ARIF NU PANDAAN";
+    const rowsHtml = unfilledAttendanceMonitoring.filteredClassReports
+      .map((cr, idx) => {
+        const badges =
+          cr.unfilledDates.length > 0
+            ? cr.unfilledDates
+                .map(
+                  (d) =>
+                    `<span style="display:inline-block;margin:2px 3px 2px 0;padding:2px 6px;border-radius:4px;background:#fff1f2;border:1px solid #fecdd3;color:#9f1239;font-size:9.5px;font-weight:700;">${d.shortFormattedDate}</span>`
+                )
+                .join("")
+            : `<span style="color:#15803d;font-weight:bold;font-size:10px;">✓ Lengkap 100% (Tidak Ada Tunggakan Absensi)</span>`;
+        return `
+          <tr>
+            <td style="text-align:center;">${idx + 1}</td>
+            <td style="text-align:center;font-weight:bold;">Kelas ${cr.className}</td>
+            <td style="font-weight:bold;">${cr.homeroomTeacherName}</td>
+            <td style="text-align:center;">${cr.studentCount}</td>
+            <td style="text-align:center;">${cr.totalEffectiveDays}</td>
+            <td style="text-align:center;color:#15803d;font-weight:bold;">${cr.filledCount}</td>
+            <td style="text-align:center;color:${cr.unfilledCount > 0 ? "#be123c" : "#15803d"};font-weight:bold;">${cr.unfilledCount} Hari</td>
+            <td style="text-align:center;font-weight:bold;">${cr.completionRate}%</td>
+            <td>${badges}</td>
+          </tr>
+        `;
+      })
+      .join("");
+
+    printWin.document.write(`
+      <html>
+        <head>
+          <title>Laporan Monitoring Absensi Belum Diisi Wali Kelas - ${schoolName}</title>
+          <style>
+            body { font-family: Arial, sans-serif; padding: 24px; color: #0f172a; font-size: 11px; }
+            .header { text-align: center; border-bottom: 3px double #0f172a; padding-bottom: 12px; margin-bottom: 16px; }
+            .title { font-size: 14px; font-weight: 900; text-transform: uppercase; margin: 0 0 4px 0; }
+            .subtitle { font-size: 11px; color: #475569; margin: 0; font-weight: bold; }
+            table { width: 100%; border-collapse: collapse; margin-top: 12px; }
+            th, td { border: 1px solid #cbd5e1; padding: 7px 8px; vertical-align: top; }
+            th { background: #f1f5f9; font-size: 10px; text-transform: uppercase; text-align: center; }
+            .sig-box { margin-top: 32px; display: flex; justify-content: space-between; }
+            .sig-col { width: 40%; text-align: center; }
+          </style>
+        </head>
+        <body>
+          ${
+            schoolIdentity?.letterhead
+              ? `<div style="margin-bottom:14px;border-bottom:2px solid #0f172a;padding-bottom:6px;"><img src="${schoolIdentity.letterhead}" style="width:100%;height:auto;display:block;" /></div>`
+              : `<div class="header"><div class="title">${schoolName}</div><div class="subtitle">LAPORAN MONITORING PENGISIAN ABSENSI HARIAN WALI KELAS (BK)</div></div>`
+          }
+          <div style="text-align:center;margin-bottom:14px;">
+            <div style="font-size:13px;font-weight:900;text-transform:uppercase;">LAPORAN MONITORING HARI &amp; TANGGAL ABSENSI BELUM DIISI WALI KELAS</div>
+            <div style="font-size:10.5px;color:#475569;font-weight:bold;margin-top:3px;">
+              Periode: ${unfilledAttendanceMonitoring.startStr} s.d ${unfilledAttendanceMonitoring.endStr} &bull; Total Kelas: ${unfilledAttendanceMonitoring.summary.totalClasses} Kelas &bull; Total Tunggakan: ${unfilledAttendanceMonitoring.summary.totalUnfilledClassDays} Hari-Kelas
+            </div>
+          </div>
+          <table>
+            <thead>
+              <tr>
+                <th style="width:28px;">No</th>
+                <th style="width:65px;">Kelas</th>
+                <th style="width:150px;">Nama Wali Kelas</th>
+                <th style="width:45px;">Siswa</th>
+                <th style="width:55px;">Hari Efektif</th>
+                <th style="width:55px;">Sudah Diisi</th>
+                <th style="width:65px;">Belum Diisi</th>
+                <th style="width:55px;">%</th>
+                <th>Rincian Hari &amp; Tanggal Absensi yang Belum Diisi Wali Kelas</th>
+              </tr>
+            </thead>
+            <tbody>${rowsHtml}</tbody>
+          </table>
+          <div class="sig-box">
+            <div class="sig-col">
+              <div>Mengetahui,</div>
+              <div style="font-weight:bold;">Kepala Sekolah</div>
+              <div style="height:55px;"></div>
+              <div style="font-weight:bold;text-decoration:underline;">${schoolIdentity?.principal || "Kepala Sekolah"}</div>
+            </div>
+            <div class="sig-col">
+              <div>Pandaan, ${new Date().toLocaleDateString("id-ID", { day: "numeric", month: "long", year: "numeric" })}</div>
+              <div style="font-weight:bold;">Koordinator Bimbingan Konseling (BK)</div>
+              <div style="height:55px;"></div>
+              <div style="font-weight:bold;text-decoration:underline;">Guru Bimbingan Konseling</div>
+            </div>
+          </div>
+          <script>window.onload = function() { window.print(); }</script>
+        </body>
+      </html>
+    `);
+    printWin.document.close();
+  };
+
   // Filtered Teaching Journals for BK Monitoring
   const filteredTeachingJournals = useMemo(() => {
     return teachingJournals.filter(j => {
@@ -3623,13 +4325,27 @@ export default function CounselorPanel({
           <span>Jadwal Pelajaran</span>
         </button>
         <button
-          onClick={() => { setActiveTab('attendance'); setShowPasswordTab(false); }}
+          onClick={() => { setActiveTab('attendance'); if (attendanceSubTab === 'unfilled_monitoring') setAttendanceSubTab('aggregate'); setShowPasswordTab(false); }}
           className={`py-2 px-3.5 rounded-xl text-xs font-black transition-all flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap ${
-            activeTab === 'attendance' && !showPasswordTab ? "bg-white text-indigo-700 shadow-3xs" : "text-slate-500 hover:text-slate-800"
+            activeTab === 'attendance' && attendanceSubTab !== 'unfilled_monitoring' && !showPasswordTab ? "bg-white text-indigo-700 shadow-3xs" : "text-slate-500 hover:text-slate-800"
           }`}
         >
           <Calendar size={14} />
           <span>Rekap Absensi</span>
+        </button>
+        <button
+          onClick={() => { setActiveTab('attendance'); setAttendanceSubTab('unfilled_monitoring'); setShowPasswordTab(false); }}
+          className={`py-2 px-3.5 rounded-xl text-xs font-black transition-all flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap ${
+            activeTab === 'attendance' && attendanceSubTab === 'unfilled_monitoring' && !showPasswordTab ? "bg-white text-rose-700 shadow-3xs" : "text-slate-500 hover:text-slate-800"
+          }`}
+        >
+          <Clock size={14} />
+          <span>Monitoring Absensi Wali Kelas</span>
+          {unfilledAttendanceMonitoring.summary.classesWithUnfilledCount > 0 && (
+            <span className="px-1.5 py-0.5 rounded-full bg-rose-600 text-white text-[9.5px] font-black leading-none">
+              {unfilledAttendanceMonitoring.summary.classesWithUnfilledCount}
+            </span>
+          )}
         </button>
         <button
           onClick={() => { setActiveTab('infractions'); setInfractionSubTab('student_points_table'); setShowPasswordTab(false); }}
@@ -3811,6 +4527,89 @@ export default function CounselorPanel({
                     Sistem kini menghubungkan otomatis rekam absensi mampet (Wali Kelas) dan poin pelanggaran moralitas di gawai siswa langsung ke portal ini. Sila monitor analisis peringatan di bawah ini untuk intervensi tanggap darurat bimbingan siswa.
                   </p>
                 </div>
+              </div>
+
+              {/* RINGKASAN MONITORING HARI/TANGGAL ABSENSI YANG BELUM DIISI OLEH WALI KELAS */}
+              <div className="bg-white border border-rose-200 rounded-3xl p-6 shadow-xs text-left">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 border-b border-rose-100 mb-4">
+                  <div>
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <h3 className="font-extrabold text-sm text-slate-900 flex items-center gap-1.5">
+                        <Clock size={16} className="text-rose-600" />
+                        <span>Monitoring Hari/Tanggal Absensi yang Belum Diisi oleh Wali Kelas</span>
+                      </h3>
+                      <span className="px-2.5 py-0.5 rounded-full bg-rose-600 text-white text-[10px] font-black">
+                        {unfilledAttendanceMonitoring.summary.classesWithUnfilledCount} Kelas Belum Lengkap ({unfilledAttendanceMonitoring.summary.totalUnfilledClassDays} Hari-Kelas)
+                      </span>
+                    </div>
+                    <p className="text-slate-500 text-[11px] mt-0.5">
+                      Pantau kepatuhan pengisian absensi harian per Wali Kelas pada periode <strong>{unfilledAttendanceMonitoring.startStr}</strong> s.d <strong>{unfilledAttendanceMonitoring.endStr}</strong>. Status Hari Ini ({unfilledAttendanceMonitoring.todayStr}): <strong className="text-emerald-700">{unfilledAttendanceMonitoring.summary.filledTodayCount} Kelas Sudah Isi</strong> &bull; <strong className="text-rose-600">{unfilledAttendanceMonitoring.summary.unfilledTodayCount} Kelas Belum Isi</strong>.
+                    </p>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setActiveTab('attendance');
+                      setAttendanceSubTab('unfilled_monitoring');
+                    }}
+                    className="px-4 py-2.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-extrabold flex items-center gap-1.5 shadow-xs transition-all cursor-pointer shrink-0 self-start sm:self-center"
+                  >
+                    <Calendar size={14} />
+                    <span>Buka Monitoring Lengkap &rarr;</span>
+                  </button>
+                </div>
+
+                {unfilledAttendanceMonitoring.classReports.filter(cr => cr.unfilledCount > 0).length === 0 ? (
+                  <div className="py-5 px-4 bg-emerald-50/70 border border-emerald-200 rounded-2xl text-center text-emerald-800 font-extrabold text-xs flex items-center justify-center gap-2">
+                    <CheckCircle2 size={16} className="text-emerald-600" />
+                    <span>Seluruh Wali Kelas telah mengisi absensi harian dengan lengkap pada periode ini!</span>
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
+                    {unfilledAttendanceMonitoring.classReports
+                      .filter(cr => cr.unfilledCount > 0)
+                      .slice(0, 6)
+                      .map((cr) => (
+                        <div
+                          key={cr.classKey}
+                          onClick={() => {
+                            setUnfilledClassFilter(cr.className);
+                            setActiveTab('attendance');
+                            setAttendanceSubTab('unfilled_monitoring');
+                          }}
+                          className="p-3.5 rounded-2xl bg-rose-50/40 hover:bg-rose-50 border border-rose-200/80 transition-all cursor-pointer flex flex-col justify-between gap-2"
+                        >
+                          <div className="flex items-start justify-between gap-2">
+                            <div>
+                              <span className="font-black text-xs text-slate-900">Kelas {cr.className}</span>
+                              <span className="block text-[10.5px] font-bold text-slate-600 truncate">
+                                Walas: {cr.homeroomTeacherName}
+                              </span>
+                            </div>
+                            <span className="px-2 py-0.5 rounded-lg bg-rose-600 text-white text-[10px] font-black shrink-0">
+                              {cr.unfilledCount} Hari Belum Diisi
+                            </span>
+                          </div>
+                          <div className="flex flex-wrap gap-1 mt-1">
+                            {cr.unfilledDates.slice(0, 3).map((d) => (
+                              <span
+                                key={d.date}
+                                className="px-2 py-0.5 rounded-md bg-white border border-rose-200 text-rose-800 text-[9.5px] font-bold"
+                              >
+                                {d.shortFormattedDate}
+                              </span>
+                            ))}
+                            {cr.unfilledDates.length > 3 && (
+                              <span className="px-2 py-0.5 rounded-md bg-rose-100 text-rose-800 text-[9.5px] font-black">
+                                +{cr.unfilledDates.length - 3} tanggal lainnya
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                      ))}
+                  </div>
+                )}
               </div>
 
               {/* INTEGRATIVE INTERVENTION SCREENING (Menghubungkan absolut absensi + pelanggaran) */}
@@ -4439,11 +5238,11 @@ export default function CounselorPanel({
                 </div>
               </div>
 
-              {/* DUAL SELECTOR SUBTABS DIRECT ON SCREEN */}
-              <div className="flex gap-2 border-b border-slate-100 pb-3">
+              {/* SELECTOR SUBTABS DIRECT ON SCREEN */}
+              <div className="flex flex-wrap gap-2 border-b border-slate-100 pb-3">
                 <button
                   onClick={() => setAttendanceSubTab('aggregate')}
-                  className={`px-4 py-2 rounded-lg text-xs font-black transition-all ${
+                  className={`px-4 py-2 rounded-lg text-xs font-black transition-all cursor-pointer ${
                     attendanceSubTab === 'aggregate' ? 'bg-indigo-50 text-indigo-700' : 'text-slate-400 bg-transparent hover:text-slate-700'
                   }`}
                 >
@@ -4451,15 +5250,33 @@ export default function CounselorPanel({
                 </button>
                 <button
                   onClick={() => setAttendanceSubTab('diary')}
-                  className={`px-4 py-2 rounded-lg text-xs font-black transition-all ${
+                  className={`px-4 py-2 rounded-lg text-xs font-black transition-all cursor-pointer ${
                     attendanceSubTab === 'diary' ? 'bg-indigo-50 text-indigo-700' : 'text-slate-400 bg-transparent hover:text-slate-700'
                   }`}
                 >
                   Riwayat Harian Jurnal Presensi 📔
                 </button>
+                <button
+                  onClick={() => setAttendanceSubTab('unfilled_monitoring')}
+                  className={`px-4 py-2 rounded-lg text-xs font-black transition-all flex items-center gap-1.5 cursor-pointer ${
+                    attendanceSubTab === 'unfilled_monitoring'
+                      ? 'bg-rose-600 text-white shadow-xs'
+                      : 'text-rose-700 bg-rose-50 hover:bg-rose-100 border border-rose-200'
+                  }`}
+                >
+                  <span>Monitoring Hari/Tanggal Absensi Belum Diisi Wali Kelas ⚠️</span>
+                  {unfilledAttendanceMonitoring.summary.classesWithUnfilledCount > 0 && (
+                    <span className={`px-1.5 py-0.5 rounded-full text-[9.5px] font-black leading-none ${
+                      attendanceSubTab === 'unfilled_monitoring' ? 'bg-white text-rose-700' : 'bg-rose-600 text-white'
+                    }`}>
+                      {unfilledAttendanceMonitoring.summary.classesWithUnfilledCount} Kelas ({unfilledAttendanceMonitoring.summary.totalUnfilledClassDays} Hari)
+                    </span>
+                  )}
+                </button>
               </div>
 
-              {/* FILTERS PANEL */}
+              {/* FILTERS PANEL (Only for student aggregate & diary sub-tabs) */}
+              {attendanceSubTab !== 'unfilled_monitoring' && (
               <div className="flex flex-col gap-3 pb-2">
                 <div className="flex flex-col sm:flex-row justify-between items-stretch sm:items-center gap-3">
                   <div className="relative flex-1">
@@ -4728,11 +5545,581 @@ export default function CounselorPanel({
                   </div>
                 </div>
               </div>
+              )}
 
               {/* RENDER ACTIVE ATTENDANCE DISPLAY */}
               {loading ? (
                 <div className="py-20 text-center flex flex-col justify-center animate-pulse gap-2 text-xs font-black text-slate-400 uppercase tracking-widest">
                   Mengalkulasi rekap presensi seluruh angkatan...
+                </div>
+              ) : attendanceSubTab === 'unfilled_monitoring' ? (
+                <div className="flex flex-col gap-5">
+                  {/* 1. BANNER & SUMMARY CARDS */}
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
+                    <div className="p-4 rounded-2xl bg-slate-50 border border-slate-200 flex flex-col justify-between gap-1">
+                      <span className="text-[10px] font-black uppercase tracking-wider text-slate-500">
+                        Status Absensi Hari Ini ({unfilledAttendanceMonitoring.todayStr})
+                      </span>
+                      <div className="flex items-baseline gap-2 mt-1">
+                        <span className="text-xl font-black text-rose-600">
+                          {unfilledAttendanceMonitoring.summary.unfilledTodayCount} Kelas
+                        </span>
+                        <span className="text-xs font-extrabold text-rose-700">Belum Isi Hari Ini</span>
+                      </div>
+                      <span className="text-[10.5px] font-bold text-emerald-700 mt-0.5">
+                        ✓ {unfilledAttendanceMonitoring.summary.filledTodayCount} dari {unfilledAttendanceMonitoring.summary.totalClasses} Kelas Sudah Mengisi
+                      </span>
+                    </div>
+
+                    <div className="p-4 rounded-2xl bg-rose-50/70 border border-rose-200 flex flex-col justify-between gap-1">
+                      <span className="text-[10px] font-black uppercase tracking-wider text-rose-700">
+                        Total Akumulasi Hari Belum Diisi
+                      </span>
+                      <div className="flex items-baseline gap-2 mt-1">
+                        <span className="text-xl font-black text-rose-700">
+                          {unfilledAttendanceMonitoring.summary.totalUnfilledClassDays} Hari-Kelas
+                        </span>
+                      </div>
+                      <span className="text-[10.5px] font-bold text-rose-800 mt-0.5">
+                        Dari {unfilledAttendanceMonitoring.summary.totalEffectiveDaysInPeriod} hari efektif pada periode terpilih
+                      </span>
+                    </div>
+
+                    <div className="p-4 rounded-2xl bg-amber-50/70 border border-amber-200 flex flex-col justify-between gap-1">
+                      <span className="text-[10px] font-black uppercase tracking-wider text-amber-800">
+                        Wali Kelas Belum Lengkap
+                      </span>
+                      <div className="flex items-baseline gap-2 mt-1">
+                        <span className="text-xl font-black text-amber-800">
+                          {unfilledAttendanceMonitoring.summary.classesWithUnfilledCount} Kelas
+                        </span>
+                        <span className="text-xs font-bold text-amber-700">
+                          dari {unfilledAttendanceMonitoring.summary.totalClasses} Kelas
+                        </span>
+                      </div>
+                      <span className="text-[10.5px] font-bold text-amber-700 mt-0.5">
+                        Memiliki &ge; 1 hari/tanggal absensi belum diisi
+                      </span>
+                    </div>
+
+                    <div className="p-4 rounded-2xl bg-emerald-50/70 border border-emerald-200 flex flex-col justify-between gap-1">
+                      <span className="text-[10px] font-black uppercase tracking-wider text-emerald-800">
+                        Wali Kelas Tertib 100% Lengkap
+                      </span>
+                      <div className="flex items-baseline gap-2 mt-1">
+                        <span className="text-xl font-black text-emerald-700">
+                          {unfilledAttendanceMonitoring.summary.classesCompleteCount} Kelas
+                        </span>
+                      </div>
+                      <span className="text-[10.5px] font-bold text-emerald-700 mt-0.5">
+                        Seluruh hari efektif sudah diabsen penuh
+                      </span>
+                    </div>
+                  </div>
+
+                  {/* 2. FILTER & KONTROL PERIODE MONITORING */}
+                  <div className="p-4 rounded-2xl bg-slate-50 border border-slate-200 flex flex-col gap-3.5">
+                    <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 pb-3 border-b border-slate-200/80">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="text-[11px] font-black text-slate-700 uppercase tracking-wider flex items-center gap-1">
+                          <Calendar size={13} className="text-rose-600" />
+                          <span>Periode Monitoring:</span>
+                        </span>
+                        <input
+                          type="date"
+                          value={unfilledStartDate}
+                          onChange={(e) => {
+                            setUnfilledStartDate(e.target.value);
+                            setUnfilledMonthFilter("ALL");
+                          }}
+                          className="bg-white border border-slate-300 rounded-xl px-2.5 py-1.5 text-xs font-bold text-slate-800 focus:outline-none focus:ring-1 focus:ring-rose-500"
+                        />
+                        <span className="text-xs font-bold text-slate-400">s/d</span>
+                        <input
+                          type="date"
+                          value={unfilledEndDate}
+                          onChange={(e) => {
+                            setUnfilledEndDate(e.target.value);
+                            setUnfilledMonthFilter("ALL");
+                          }}
+                          className="bg-white border border-slate-300 rounded-xl px-2.5 py-1.5 text-xs font-bold text-slate-800 focus:outline-none focus:ring-1 focus:ring-rose-500"
+                        />
+
+                        {/* Quick Date Presets */}
+                        <div className="flex flex-wrap items-center gap-1 ml-1">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const t = getTodayWibDateStr();
+                              setUnfilledStartDate(t);
+                              setUnfilledEndDate(t);
+                              setUnfilledMonthFilter("ALL");
+                            }}
+                            className="px-2.5 py-1 rounded-lg bg-white hover:bg-slate-100 border border-slate-250 text-[10.5px] font-extrabold text-slate-700 cursor-pointer"
+                          >
+                            Hari Ini
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const t = getTodayWibDateStr();
+                              const [y, m, d] = t.split("-").map(Number);
+                              const dt = new Date(Date.UTC(y, m - 1, d) - 6 * 24 * 60 * 60 * 1000);
+                              const start7 = `${dt.getUTCFullYear()}-${String(dt.getUTCMonth() + 1).padStart(2, "0")}-${String(dt.getUTCDate()).padStart(2, "0")}`;
+                              setUnfilledStartDate(start7);
+                              setUnfilledEndDate(t);
+                              setUnfilledMonthFilter("ALL");
+                            }}
+                            className="px-2.5 py-1 rounded-lg bg-white hover:bg-slate-100 border border-slate-250 text-[10.5px] font-extrabold text-slate-700 cursor-pointer"
+                          >
+                            7 Hari Terakhir
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const t = getTodayWibDateStr();
+                              setUnfilledStartDate(`${t.substring(0, 7)}-01`);
+                              setUnfilledEndDate(t);
+                              setUnfilledMonthFilter("ALL");
+                            }}
+                            className="px-2.5 py-1 rounded-lg bg-white hover:bg-slate-100 border border-slate-250 text-[10.5px] font-extrabold text-slate-700 cursor-pointer"
+                          >
+                            Bulan Ini
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const t = getTodayWibDateStr();
+                              const [y, m] = t.split("-").map(Number);
+                              const semStart = m >= 7 ? `${y}-07-20` : `${y}-01-02`;
+                              setUnfilledStartDate(semStart);
+                              setUnfilledEndDate(t);
+                              setUnfilledMonthFilter("ALL");
+                            }}
+                            className="px-2.5 py-1 rounded-lg bg-white hover:bg-slate-100 border border-slate-250 text-[10.5px] font-extrabold text-slate-700 cursor-pointer"
+                          >
+                            Semester Ini
+                          </button>
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={handlePrintUnfilledAttendancePdf}
+                          className="px-3.5 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-extrabold flex items-center gap-1.5 shadow-2xs cursor-pointer transition-all"
+                        >
+                          <Printer size={13} />
+                          <span>Cetak PDF Monitoring Walas</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={handleExportUnfilledAttendanceExcel}
+                          className="px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-extrabold flex items-center gap-1.5 shadow-2xs cursor-pointer transition-all"
+                        >
+                          <FileSpreadsheet size={13} />
+                          <span>Export Excel (.xls)</span>
+                        </button>
+                      </div>
+                    </div>
+
+                    {/* Filter Bulan jika rentang mencakup beberapa bulan */}
+                    {unfilledAttendanceMonitoring.monthsList.length > 1 && (
+                      <div className="flex items-center gap-1.5 flex-wrap pb-2.5 border-b border-slate-200/80">
+                        <span className="text-[10.5px] font-extrabold text-slate-500 uppercase tracking-wider mr-1">
+                          Filter Bulan:
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => setUnfilledMonthFilter("ALL")}
+                          className={`px-3 py-1 rounded-lg text-[11px] font-extrabold transition-all cursor-pointer ${
+                            unfilledMonthFilter === "ALL"
+                              ? "bg-slate-900 text-white"
+                              : "bg-white border border-slate-200 text-slate-600 hover:bg-slate-100"
+                          }`}
+                        >
+                          Semua Bulan
+                        </button>
+                        {unfilledAttendanceMonitoring.monthsList.map((m) => (
+                          <button
+                            key={m.key}
+                            type="button"
+                            onClick={() => setUnfilledMonthFilter(m.key)}
+                            className={`px-3 py-1 rounded-lg text-[11px] font-extrabold transition-all cursor-pointer flex items-center gap-1.5 ${
+                              unfilledMonthFilter === m.key
+                                ? "bg-rose-600 text-white"
+                                : "bg-white border border-rose-200 text-rose-700 hover:bg-rose-50"
+                            }`}
+                          >
+                            <span>{m.label}</span>
+                            <span
+                              className={`px-1.5 py-0.2 rounded text-[9.5px] font-black ${
+                                unfilledMonthFilter === m.key ? "bg-white text-rose-700" : "bg-rose-100 text-rose-800"
+                              }`}
+                            >
+                              {m.unfilledTotal}
+                            </span>
+                          </button>
+                        ))}
+                      </div>
+                    )}
+
+                    {/* Filter Kelas, Pencarian Wali Kelas, Filter Status, dan Toggle Mode Tampilan */}
+                    <div className="flex flex-col md:flex-row items-stretch md:items-center justify-between gap-3">
+                      <div className="flex flex-wrap items-center gap-2 flex-1">
+                        <div className="relative flex-1 min-w-[200px]">
+                          <Search size={13} className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
+                          <input
+                            type="text"
+                            placeholder="Cari nama Wali Kelas, kelas (mis. 7A), atau tanggal..."
+                            value={unfilledSearchQuery}
+                            onChange={(e) => setUnfilledSearchQuery(e.target.value)}
+                            className="w-full bg-white border border-slate-250 rounded-xl pl-8 pr-3 py-1.5 text-xs font-semibold text-slate-800 focus:outline-none focus:ring-1 focus:ring-rose-500"
+                          />
+                        </div>
+
+                        <select
+                          value={unfilledClassFilter}
+                          onChange={(e) => setUnfilledClassFilter(e.target.value)}
+                          className="bg-white border border-slate-250 rounded-xl px-3 py-1.5 text-xs font-bold text-slate-700 focus:outline-none"
+                        >
+                          <option value="all">Semua Kelas ({unfilledAttendanceMonitoring.summary.totalClasses})</option>
+                          {unfilledAttendanceMonitoring.classReports.map((cr) => (
+                            <option key={cr.classKey} value={cr.className}>
+                              Kelas {cr.className} — {cr.homeroomTeacherName} ({cr.unfilledCount} Belum Diisi)
+                            </option>
+                          ))}
+                        </select>
+
+                        <select
+                          value={unfilledStatusFilter}
+                          onChange={(e) => setUnfilledStatusFilter(e.target.value as any)}
+                          className="bg-white border border-slate-250 rounded-xl px-3 py-1.5 text-xs font-bold text-slate-700 focus:outline-none"
+                        >
+                          <option value="all">Semua Status Pengisian</option>
+                          <option value="has_unfilled">⚠️ Hanya yang Belum Mengisi / Belum Lengkap</option>
+                          <option value="complete">✓ Hanya yang Sudah Lengkap 100%</option>
+                        </select>
+
+                        <label className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-white border border-slate-250 text-[11px] font-bold text-slate-700 cursor-pointer select-none">
+                          <input
+                            type="checkbox"
+                            checked={unfilledHideHolidays}
+                            onChange={(e) => setUnfilledHideHolidays(e.target.checked)}
+                            className="rounded text-rose-600 focus:ring-rose-500"
+                          />
+                          <span>Kecualikan Libur Nasional ({unfilledAttendanceMonitoring.skippedHolidaysCount})</span>
+                        </label>
+                      </div>
+
+                      {/* Mode Tampilan: Per Kelas vs Per Hari/Tanggal */}
+                      <div className="flex items-center bg-slate-200/80 p-1 rounded-xl shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => setUnfilledViewMode("by_class")}
+                          className={`px-3 py-1.5 rounded-lg text-[11px] font-extrabold transition-all cursor-pointer ${
+                            unfilledViewMode === "by_class"
+                              ? "bg-white text-slate-900 shadow-2xs"
+                              : "text-slate-600 hover:text-slate-900"
+                          }`}
+                        >
+                          📋 Rekap per Kelas &amp; Wali Kelas
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setUnfilledViewMode("by_date")}
+                          className={`px-3 py-1.5 rounded-lg text-[11px] font-extrabold transition-all cursor-pointer ${
+                            unfilledViewMode === "by_date"
+                              ? "bg-white text-slate-900 shadow-2xs"
+                              : "text-slate-600 hover:text-slate-900"
+                          }`}
+                        >
+                          🗓️ Rekap per Hari / Tanggal
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* 3. TAMPILAN 1: REKAP PER KELAS & WALI KELAS (DAFTAR HARI/TANGGAL YANG BELUM DIISI) */}
+                  {unfilledViewMode === "by_class" ? (
+                    <div className="border border-slate-200 rounded-2xl overflow-x-auto">
+                      <table className="w-full text-left text-xs border-collapse">
+                        <thead>
+                          <tr className="bg-slate-100/90 border-b border-slate-200 text-slate-800">
+                            <th className="py-3 px-3 font-black text-center w-10">No</th>
+                            <th className="py-3 px-3.5 font-black w-28">Kelas</th>
+                            <th className="py-3 px-3.5 font-black w-52">Nama Wali Kelas</th>
+                            <th className="py-3 px-3 font-black text-center w-36">Status Hari Ini</th>
+                            <th className="py-3 px-3 font-black text-center w-36">Kepatuhan Periode</th>
+                            <th className="py-3 px-3 font-black text-center w-32">Jml Belum Diisi</th>
+                            <th className="py-3 px-4 font-black">
+                              Daftar Hari &amp; Tanggal Absensi yang Belum Diisi oleh Wali Kelas
+                            </th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-150 font-semibold text-slate-700">
+                          {unfilledAttendanceMonitoring.filteredClassReports.map((cr, idx) => {
+                            const isExpanded = !!expandedUnfilledClasses[cr.classKey];
+                            const visibleDates = isExpanded ? cr.unfilledDates : cr.unfilledDates.slice(0, 8);
+                            const remainingCount = cr.unfilledDates.length - visibleDates.length;
+
+                            return (
+                              <tr
+                                key={cr.classKey}
+                                className={`hover:bg-slate-50/80 transition-colors ${
+                                  cr.unfilledCount > 0 ? "bg-white" : "bg-emerald-50/20"
+                                }`}
+                              >
+                                <td className="py-3.5 px-3 text-center font-bold text-slate-400 align-top">
+                                  {idx + 1}
+                                </td>
+                                <td className="py-3.5 px-3.5 align-top">
+                                  <span className="font-black text-slate-900 text-xs block">
+                                    Kelas {cr.className}
+                                  </span>
+                                  <span className="text-[10px] font-bold text-slate-500">
+                                    {cr.studentCount} Siswa Aktif
+                                  </span>
+                                </td>
+                                <td className="py-3.5 px-3.5 align-top">
+                                  <div className="flex items-center gap-2">
+                                    <div className="w-7 h-7 rounded-lg bg-indigo-50 text-indigo-700 border border-indigo-100 flex items-center justify-center font-black text-[11px] shrink-0">
+                                      {cr.homeroomTeacherName.charAt(0).toUpperCase()}
+                                    </div>
+                                    <div>
+                                      <span className="font-extrabold text-slate-900 block leading-snug">
+                                        {cr.homeroomTeacherName}
+                                      </span>
+                                      <span className="text-[10px] text-slate-400 font-bold">
+                                        Wali Kelas {cr.className}
+                                      </span>
+                                    </div>
+                                  </div>
+                                </td>
+                                <td className="py-3.5 px-3 text-center align-top">
+                                  {cr.filledToday ? (
+                                    <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-100 text-emerald-800 border border-emerald-200 text-[10px] font-black">
+                                      <CheckCircle2 size={12} />
+                                      <span>Sudah Diisi</span>
+                                    </span>
+                                  ) : (
+                                    <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-rose-100 text-rose-800 border border-rose-200 text-[10px] font-black">
+                                      <AlertCircle size={12} />
+                                      <span>Belum Diisi</span>
+                                    </span>
+                                  )}
+                                </td>
+                                <td className="py-3.5 px-3 text-center align-top">
+                                  <div className="flex flex-col items-center gap-1">
+                                    <span className="text-[11px] font-black text-slate-800">
+                                      {cr.filledCount} / {cr.totalEffectiveDays} Hari ({cr.completionRate}%)
+                                    </span>
+                                    <div className="w-24 h-2 bg-slate-200 rounded-full overflow-hidden">
+                                      <div
+                                        className={`h-full rounded-full ${
+                                          cr.completionRate === 100
+                                            ? "bg-emerald-500"
+                                            : cr.completionRate >= 70
+                                              ? "bg-amber-500"
+                                              : "bg-rose-600"
+                                        }`}
+                                        style={{ width: `${cr.completionRate}%` }}
+                                      />
+                                    </div>
+                                  </div>
+                                </td>
+                                <td className="py-3.5 px-3 text-center align-top">
+                                  {cr.unfilledCount > 0 ? (
+                                    <span className="inline-block px-2.5 py-1 rounded-xl bg-rose-600 text-white text-[11px] font-black shadow-2xs">
+                                      {cr.unfilledCount} Hari
+                                    </span>
+                                  ) : (
+                                    <span className="inline-block px-2.5 py-1 rounded-xl bg-emerald-100 text-emerald-800 text-[10.5px] font-black">
+                                      0 Hari (Lengkap)
+                                    </span>
+                                  )}
+                                </td>
+                                <td className="py-3.5 px-4 align-top">
+                                  {cr.unfilledDates.length === 0 ? (
+                                    <div className="flex items-center gap-1.5 text-emerald-700 font-extrabold text-xs">
+                                      <CheckCircle2 size={14} />
+                                      <span>
+                                        Lengkap! Seluruh absensi harian pada periode ini sudah diisi oleh Wali Kelas.
+                                      </span>
+                                    </div>
+                                  ) : (
+                                    <div className="flex flex-col gap-2">
+                                      <div className="flex flex-wrap gap-1.5">
+                                        {visibleDates.map((d) => (
+                                          <div
+                                            key={d.date}
+                                            className={`px-2.5 py-1 rounded-lg border text-[10.5px] font-bold flex items-center gap-1.5 ${
+                                              d.isToday
+                                                ? "bg-rose-600 text-white border-rose-700 shadow-2xs"
+                                                : d.holidayInfo
+                                                  ? "bg-amber-50 text-amber-800 border-amber-300"
+                                                  : "bg-rose-50 text-rose-800 border-rose-200"
+                                            }`}
+                                            title={`Tanggal: ${d.formattedDate} (${d.date})${
+                                              d.subjectTeachersRecordedCount > 0
+                                                ? ` • ${d.subjectTeachersRecordedCount} Guru Mapel sudah mengabsen di kelas ini`
+                                                : ""
+                                            }`}
+                                          >
+                                            <Calendar size={11} className="shrink-0" />
+                                            <span className="font-extrabold">{d.shortFormattedDate}</span>
+                                            {d.isToday && (
+                                              <span className="px-1.5 py-0.2 rounded bg-white text-rose-700 text-[9px] font-black uppercase">
+                                                Hari Ini
+                                              </span>
+                                            )}
+                                            {!d.isToday && d.subjectTeachersRecordedCount > 0 && (
+                                              <span className="px-1.5 py-0.2 rounded bg-emerald-100 text-emerald-800 border border-emerald-300 text-[9px] font-black">
+                                                {d.subjectTeachersRecordedCount} Mapel Isi
+                                              </span>
+                                            )}
+                                          </div>
+                                        ))}
+                                      </div>
+
+                                      {cr.unfilledDates.length > 8 && (
+                                        <div>
+                                          <button
+                                            type="button"
+                                            onClick={() =>
+                                              setExpandedUnfilledClasses((prev) => ({
+                                                ...prev,
+                                                [cr.classKey]: !prev[cr.classKey],
+                                              }))
+                                            }
+                                            className="text-[10.5px] font-extrabold text-indigo-700 hover:text-indigo-900 hover:underline cursor-pointer"
+                                          >
+                                            {isExpanded
+                                              ? "▲ Sembunyikan sebagian tanggal"
+                                              : `▼ Lihat semua ${cr.unfilledDates.length} hari/tanggal yang belum diisi (+${remainingCount} tanggal lainnya)`}
+                                          </button>
+                                        </div>
+                                      )}
+                                    </div>
+                                  )}
+                                </td>
+                              </tr>
+                            );
+                          })}
+
+                          {unfilledAttendanceMonitoring.filteredClassReports.length === 0 && (
+                            <tr>
+                              <td colSpan={7} className="py-10 text-center text-slate-400 font-bold italic">
+                                Tidak ada data kelas/wali kelas yang sesuai dengan filter monitoring saat ini.
+                              </td>
+                            </tr>
+                          )}
+                        </tbody>
+                      </table>
+                    </div>
+                  ) : (
+                    /* 4. TAMPILAN 2: REKAP PER HARI & TANGGAL (DAFTAR WALI KELAS YANG BELUM MENGISI PADA TANGGAL TERSEBUT) */
+                    <div className="flex flex-col gap-3">
+                      {unfilledAttendanceMonitoring.dateReports.map((dr) => (
+                        <div
+                          key={dr.date}
+                          className={`p-4 rounded-2xl border transition-all flex flex-col gap-3 ${
+                            dr.unfilledClasses.length > 0
+                              ? "bg-white border-rose-200 shadow-2xs"
+                              : "bg-emerald-50/40 border-emerald-200"
+                          }`}
+                        >
+                          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-2.5 border-b border-slate-100">
+                            <div className="flex items-center gap-2.5 flex-wrap">
+                              <span
+                                className={`px-3 py-1 rounded-xl text-xs font-black ${
+                                  dr.isToday
+                                    ? "bg-rose-600 text-white"
+                                    : dr.unfilledClasses.length > 0
+                                      ? "bg-rose-100 text-rose-800"
+                                      : "bg-emerald-100 text-emerald-800"
+                                }`}
+                              >
+                                {dr.formattedDate}
+                              </span>
+                              <span className="font-mono text-[11px] font-bold text-slate-500 bg-slate-100 px-2 py-0.5 rounded">
+                                {dr.date}
+                              </span>
+                              {dr.isToday && (
+                                <span className="px-2 py-0.5 rounded-full bg-amber-100 text-amber-800 border border-amber-300 text-[10px] font-black uppercase">
+                                  Hari Ini
+                                </span>
+                              )}
+                              {dr.holidayInfo && (
+                                <span className="px-2 py-0.5 rounded-full bg-red-100 text-red-800 border border-red-300 text-[10px] font-black">
+                                  Libur: {dr.holidayInfo.name}
+                                </span>
+                              )}
+                            </div>
+
+                            <div className="flex items-center gap-2">
+                              <span className="px-2.5 py-1 rounded-lg bg-rose-50 text-rose-700 border border-rose-200 text-[10.5px] font-black">
+                                ⚠️ {dr.unfilledClasses.length} Kelas Belum Diisi
+                              </span>
+                              <span className="px-2.5 py-1 rounded-lg bg-emerald-50 text-emerald-700 border border-emerald-200 text-[10.5px] font-black">
+                                ✓ {dr.filledClasses.length} Kelas Sudah Diisi
+                              </span>
+                            </div>
+                          </div>
+
+                          {dr.unfilledClasses.length === 0 ? (
+                            <div className="text-xs font-extrabold text-emerald-700 flex items-center gap-1.5">
+                              <CheckCircle2 size={14} />
+                              <span>
+                                Seluruh Wali Kelas ({dr.filledClasses.length} Kelas) sudah mengisi absensi pada hari {dr.formattedDate}.
+                              </span>
+                            </div>
+                          ) : (
+                            <div className="flex flex-col gap-2">
+                              <span className="text-[10.5px] font-black text-rose-700 uppercase tracking-wider">
+                                Daftar Kelas &amp; Wali Kelas yang BELUM Mengisi Absensi pada {dr.formattedDate}:
+                              </span>
+                              <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-2">
+                                {dr.unfilledClasses.map((uc) => (
+                                  <div
+                                    key={uc.className}
+                                    className="p-2.5 rounded-xl bg-rose-50/70 border border-rose-200 flex items-center justify-between gap-2"
+                                  >
+                                    <div className="min-w-0">
+                                      <span className="font-black text-xs text-slate-900 block">
+                                        Kelas {uc.className}
+                                      </span>
+                                      <span className="text-[10.5px] font-bold text-rose-800 block truncate">
+                                        {uc.homeroomTeacherName}
+                                      </span>
+                                    </div>
+                                    {uc.subjectTeachersRecordedCount > 0 ? (
+                                      <span
+                                        className="px-2 py-0.5 rounded bg-emerald-100 text-emerald-800 border border-emerald-300 text-[9px] font-black shrink-0"
+                                        title={`${uc.subjectTeachersRecordedCount} Guru Mapel sudah mengisi presensi kelas ini`}
+                                      >
+                                        {uc.subjectTeachersRecordedCount} Mapel Isi
+                                      </span>
+                                    ) : (
+                                      <span className="px-2 py-0.5 rounded bg-rose-600 text-white text-[9px] font-black shrink-0">
+                                        Belum Diisi
+                                      </span>
+                                    )}
+                                  </div>
+                                ))}
+                              </div>
+                            </div>
+                          )}
+                        </div>
+                      ))}
+
+                      {unfilledAttendanceMonitoring.dateReports.length === 0 && (
+                        <div className="py-10 text-center text-slate-400 font-bold italic border border-slate-200 rounded-2xl">
+                          Tidak ada hari/tanggal yang sesuai dengan filter monitoring saat ini.
+                        </div>
+                      )}
+                    </div>
+                  )}
                 </div>
               ) : attendanceSubTab === 'aggregate' ? (
                 <div className="border border-slate-150 rounded-2xl overflow-x-auto">

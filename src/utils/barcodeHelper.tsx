@@ -376,15 +376,159 @@ export function printKoperasiReceiptInstant(
 export function printKoperasiBarcodeLabelsInstant(
   labels: KoperasiProduct[],
   options: {
-    columnsMode: '3col' | '4col' | 'thermal';
+    columnsMode: 'sheet_195x136_3x4' | '3col' | '4col' | 'thermal';
     showPrice: boolean;
     showSize: boolean;
     showSchoolHeader: boolean;
     schoolName: string;
   }
 ) {
+  const isSheet195x136 = options.columnsMode === 'sheet_195x136_3x4';
   const isThermal = options.columnsMode === 'thermal';
-  const colCount = options.columnsMode === '4col' ? 4 : options.columnsMode === '3col' ? 3 : 1;
+  const colCount =
+    options.columnsMode === 'sheet_195x136_3x4'
+      ? 3
+      : options.columnsMode === '4col'
+      ? 4
+      : options.columnsMode === '3col'
+      ? 3
+      : 1;
+
+  if (isSheet195x136) {
+    // Paginate into exact sheets of 12 labels (3 columns horizontal x 4 rows vertical)
+    // Paper size: 19.5 cm x 13.6 cm landscape
+    const LABELS_PER_SHEET = 12;
+    const sheets: KoperasiProduct[][] = [];
+    for (let i = 0; i < labels.length; i += LABELS_PER_SHEET) {
+      sheets.push(labels.slice(i, i + LABELS_PER_SHEET));
+    }
+
+    const sheetsHtml = sheets
+      .map(sheetItems => {
+        const cells: string[] = [];
+        for (let slot = 0; slot < LABELS_PER_SHEET; slot++) {
+          const item = sheetItems[slot];
+          if (!item) {
+            cells.push(`<div class="label-card empty-slot"></div>`);
+            continue;
+          }
+          const headerHtml = options.showSchoolHeader
+            ? `<div class="kop">${escapeHtml(options.schoolName)}</div>`
+            : '';
+          const sizeHtml =
+            options.showSize && item.size && item.size !== '-'
+              ? `<span class="size-badge">Uk: ${escapeHtml(item.size)}</span>`
+              : '';
+          const priceHtml = options.showPrice
+            ? `<span class="price">Rp ${(item.sellingPrice || 0).toLocaleString('id-ID')}</span>`
+            : '';
+          const svg = generateCode128SvgString(item.code, 28, true);
+          cells.push(`
+            <div class="label-card">
+              ${headerHtml}
+              <div class="prod-name">${escapeHtml(item.name)}</div>
+              <div class="meta-line">${sizeHtml} ${priceHtml}</div>
+              <div class="svg-wrap">${svg}</div>
+            </div>
+          `);
+        }
+        return `<div class="sheet-page"><div class="grid-3x4">${cells.join('')}</div></div>`;
+      })
+      .join('');
+
+    const sheetCss = `
+      @page {
+        size: 19.5cm 13.6cm;
+        margin: 0;
+      }
+      html, body {
+        width: 19.5cm;
+        margin: 0;
+        padding: 0;
+        font-family: Arial, Helvetica, sans-serif;
+        background: #fff;
+        color: #000;
+      }
+      .sheet-page {
+        width: 19.5cm;
+        height: 13.6cm;
+        padding: 0.35cm 0.45cm;
+        page-break-after: always;
+        break-after: page;
+        box-sizing: border-box;
+      }
+      .sheet-page:last-child {
+        page-break-after: auto;
+        break-after: auto;
+      }
+      .grid-3x4 {
+        display: grid;
+        grid-template-columns: repeat(3, 1fr);
+        grid-template-rows: repeat(4, 1fr);
+        column-gap: 0.35cm;
+        row-gap: 0.28cm;
+        width: 100%;
+        height: 100%;
+      }
+      .label-card {
+        border: 1px dashed #666;
+        border-radius: 4px;
+        padding: 3px 5px;
+        text-align: center;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        overflow: hidden;
+        background: #fff;
+      }
+      .label-card.empty-slot {
+        border-color: transparent;
+      }
+      .kop {
+        font-size: 7.5px;
+        font-weight: bold;
+        text-transform: uppercase;
+        color: #222;
+        width: 100%;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      .prod-name {
+        font-size: 9.5px;
+        font-weight: bold;
+        color: #000;
+        margin: 1px 0;
+        width: 100%;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      .meta-line {
+        font-size: 8.5px;
+        margin-bottom: 1px;
+      }
+      .size-badge {
+        border: 1px solid #777;
+        padding: 0 3px;
+        border-radius: 2px;
+        font-weight: bold;
+        margin-right: 4px;
+      }
+      .price {
+        font-weight: bold;
+      }
+      .svg-wrap {
+        width: 100%;
+        max-width: 165px;
+        margin: 0 auto;
+      }
+    `;
+
+    instantPrintHtmlDocument(sheetsHtml, sheetCss, 'Cetak_Label_Barcode_19.5x13.6cm_3x4');
+    return;
+  }
 
   const cardsHtml = labels
     .map(item => {
@@ -545,14 +689,14 @@ export const BarcodeLabelPrintModal: React.FC<BarcodeLabelPrintModalProps> = ({
     if (initialSelectedProductId) {
       initial[initialSelectedProductId] = 12;
     } else {
-      products.slice(0, 6).forEach(p => {
+      products.slice(0, 3).forEach(p => {
         initial[p.id] = 4;
       });
     }
     return initial;
   });
 
-  const [columnsMode, setColumnsMode] = useState<'3col' | '4col' | 'thermal'>('4col');
+  const [columnsMode, setColumnsMode] = useState<'sheet_195x136_3x4' | '3col' | '4col' | 'thermal'>('sheet_195x136_3x4');
   const [showPrice, setShowPrice] = useState<boolean>(true);
   const [showSize, setShowSize] = useState<boolean>(true);
   const [showSchoolHeader, setShowSchoolHeader] = useState<boolean>(true);
@@ -563,7 +707,7 @@ export const BarcodeLabelPrintModal: React.FC<BarcodeLabelPrintModalProps> = ({
       if (copy[productId] && copy[productId] > 0) {
         delete copy[productId];
       } else {
-        copy[productId] = 4;
+        copy[productId] = 12;
       }
       return copy;
     });
@@ -602,6 +746,14 @@ export const BarcodeLabelPrintModal: React.FC<BarcodeLabelPrintModalProps> = ({
     }
   });
 
+  // Group into sheets of 12 when in 19.5 x 13.6 cm (3x4) mode
+  const previewSheets: KoperasiProduct[][] = [];
+  if (columnsMode === 'sheet_195x136_3x4') {
+    for (let i = 0; i < labelsToRender.length; i += 12) {
+      previewSheets.push(labelsToRender.slice(i, i + 12));
+    }
+  }
+
   const handlePrint = () => {
     printKoperasiBarcodeLabelsInstant(labelsToRender, {
       columnsMode,
@@ -626,7 +778,7 @@ export const BarcodeLabelPrintModal: React.FC<BarcodeLabelPrintModalProps> = ({
                 CETAK LABEL BARCODE ATRIBUT KOPERASI SEKOLAH
               </h2>
               <p className="text-xs text-slate-300">
-                Render Cepat (Instant Print) • Standar Code-128 Barcode • Siap dipindai Scanner Laser USB maupun Kamera
+                Kertas Stiker 19,5 cm × 13,6 cm Landscape (3×4 = 12 Label/Lembar) • Standar Code-128 Barcode
               </p>
             </div>
           </div>
@@ -648,40 +800,74 @@ export const BarcodeLabelPrintModal: React.FC<BarcodeLabelPrintModalProps> = ({
               <div className="text-xs font-extrabold uppercase tracking-wider text-slate-600">
                 Ukuran & Tata Letak Kertas Label
               </div>
-              <div className="grid grid-cols-3 gap-2">
+              <div className="space-y-2">
                 <button
                   type="button"
-                  onClick={() => setColumnsMode('4col')}
-                  className={`py-2 px-2.5 rounded-lg border text-xs font-bold transition cursor-pointer ${
-                    columnsMode === '4col'
-                      ? 'bg-emerald-700 text-white border-emerald-700'
-                      : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                  onClick={() => setColumnsMode('sheet_195x136_3x4')}
+                  className={`w-full py-2.5 px-3 rounded-xl border text-left transition cursor-pointer flex items-center justify-between ${
+                    columnsMode === 'sheet_195x136_3x4'
+                      ? 'bg-emerald-700 text-white border-emerald-700 shadow-xs'
+                      : 'bg-white text-slate-800 border-slate-200 hover:bg-slate-50'
                   }`}
                 >
-                  A4 (4 Kolom)
+                  <div>
+                    <div className="text-xs font-black">
+                      Kertas 19,5 × 13,6 cm Landscape (3×4)
+                    </div>
+                    <div
+                      className={`text-[10px] ${
+                        columnsMode === 'sheet_195x136_3x4' ? 'text-emerald-100' : 'text-slate-500'
+                      }`}
+                    >
+                      3 Kolom Horizontal × 4 Baris Vertikal (12 Stiker / Lembar)
+                    </div>
+                  </div>
+                  <span
+                    className={`px-2 py-0.5 rounded text-[10px] font-black uppercase ${
+                      columnsMode === 'sheet_195x136_3x4'
+                        ? 'bg-amber-300 text-slate-950'
+                        : 'bg-emerald-50 text-emerald-700'
+                    }`}
+                  >
+                    Utama
+                  </span>
                 </button>
-                <button
-                  type="button"
-                  onClick={() => setColumnsMode('3col')}
-                  className={`py-2 px-2.5 rounded-lg border text-xs font-bold transition cursor-pointer ${
-                    columnsMode === '3col'
-                      ? 'bg-emerald-700 text-white border-emerald-700'
-                      : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
-                  }`}
-                >
-                  A4 (3 Kolom)
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setColumnsMode('thermal')}
-                  className={`py-2 px-2.5 rounded-lg border text-xs font-bold transition cursor-pointer ${
-                    columnsMode === 'thermal'
-                      ? 'bg-emerald-700 text-white border-emerald-700'
-                      : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
-                  }`}
-                >
-                  Thermal Roll
-                </button>
+
+                <div className="grid grid-cols-3 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setColumnsMode('4col')}
+                    className={`py-2 px-2.5 rounded-lg border text-xs font-bold transition cursor-pointer ${
+                      columnsMode === '4col'
+                        ? 'bg-emerald-700 text-white border-emerald-700'
+                        : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                    }`}
+                  >
+                    A4 (4 Kolom)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setColumnsMode('3col')}
+                    className={`py-2 px-2.5 rounded-lg border text-xs font-bold transition cursor-pointer ${
+                      columnsMode === '3col'
+                        ? 'bg-emerald-700 text-white border-emerald-700'
+                        : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                    }`}
+                  >
+                    A4 (3 Kolom)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setColumnsMode('thermal')}
+                    className={`py-2 px-2.5 rounded-lg border text-xs font-bold transition cursor-pointer ${
+                      columnsMode === 'thermal'
+                        ? 'bg-emerald-700 text-white border-emerald-700'
+                        : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                    }`}
+                  >
+                    Thermal Roll
+                  </button>
+                </div>
               </div>
 
               <div className="flex flex-wrap items-center gap-4 pt-1 text-xs font-semibold text-slate-700">
@@ -724,10 +910,10 @@ export const BarcodeLabelPrintModal: React.FC<BarcodeLabelPrintModalProps> = ({
                 <div className="flex items-center gap-2">
                   <button
                     type="button"
-                    onClick={() => selectAllProducts(4)}
+                    onClick={() => selectAllProducts(12)}
                     className="text-[11px] font-bold text-emerald-700 hover:underline cursor-pointer"
                   >
-                    Pilih Semua (4x)
+                    Pilih Semua (12x)
                   </button>
                   <span className="text-slate-300">|</span>
                   <button
@@ -810,12 +996,21 @@ export const BarcodeLabelPrintModal: React.FC<BarcodeLabelPrintModalProps> = ({
 
           {/* Right Panel: Live Preview & Print Sheet (7/12) */}
           <div className="lg:col-span-7 p-4 sm:p-6 overflow-y-auto bg-slate-100 flex flex-col items-center">
-            <div className="w-full flex items-center justify-between mb-3">
-              <span className="text-xs font-bold text-slate-600">
-                Pratinjau Kertas Label Barcode ({labelsToRender.length} Stiker Siap Cetak)
-              </span>
-              <div className="flex items-center gap-2">
-                {[4, 8, 12, 24].map(preset => (
+            <div className="w-full flex flex-wrap items-center justify-between gap-2 mb-3">
+              <div>
+                <span className="text-xs font-extrabold text-slate-700 block">
+                  {columnsMode === 'sheet_195x136_3x4'
+                    ? `Pratinjau Lembar 19,5 cm × 13,6 cm Landscape (${previewSheets.length} Lembar • ${labelsToRender.length} Stiker)`
+                    : `Pratinjau Kertas Label Barcode (${labelsToRender.length} Stiker Siap Cetak)`}
+                </span>
+                {columnsMode === 'sheet_195x136_3x4' && (
+                  <span className="text-[11px] text-emerald-700 font-semibold">
+                    Pembagian 3 Kolom Horizontal × 4 Baris Vertikal (12 Label per Lembar)
+                  </span>
+                )}
+              </div>
+              <div className="flex items-center gap-1.5 flex-wrap">
+                {[3, 6, 12, 24, 36].map(preset => (
                   <button
                     key={preset}
                     type="button"
@@ -828,7 +1023,7 @@ export const BarcodeLabelPrintModal: React.FC<BarcodeLabelPrintModalProps> = ({
                     }}
                     className="px-2 py-1 rounded bg-white border border-slate-300 text-[11px] font-bold text-slate-700 hover:bg-slate-50 cursor-pointer"
                   >
-                    Set {preset} Label
+                    {preset === 12 ? '1 Lembar (12)' : preset === 24 ? '2 Lembar (24)' : preset === 36 ? '3 Lembar (36)' : `${preset} Label`}
                   </button>
                 ))}
               </div>
@@ -843,6 +1038,69 @@ export const BarcodeLabelPrintModal: React.FC<BarcodeLabelPrintModalProps> = ({
                 <p className="text-xs mt-1">
                   Centang atribut di panel sebelah kiri dan tentukan jumlah stiker yang ingin dicetak.
                 </p>
+              </div>
+            ) : columnsMode === 'sheet_195x136_3x4' ? (
+              <div className="w-full space-y-5">
+                {previewSheets.map((sheetItems, sheetIdx) => (
+                  <div key={sheetIdx} className="space-y-1.5">
+                    <div className="flex items-center justify-between text-[11px] font-bold text-slate-500 px-1">
+                      <span>
+                        LEMBAR {sheetIdx + 1} DARI {previewSheets.length} — UKURAN 19,5 CM × 13,6 CM (LANDSCAPE)
+                      </span>
+                      <span>3 Horizontal × 4 Vertikal ({sheetItems.length}/12 Terisi)</span>
+                    </div>
+                    <div
+                      className="bg-white rounded-xl shadow-md border-2 border-slate-300 p-3 sm:p-4 w-full mx-auto"
+                      style={{ aspectRatio: '19.5 / 13.6' }}
+                    >
+                      <div className="grid grid-cols-3 grid-rows-4 gap-2.5 w-full h-full">
+                        {Array.from({ length: 12 }).map((_, slotIdx) => {
+                          const item = sheetItems[slotIdx];
+                          if (!item) {
+                            return (
+                              <div
+                                key={`empty-${slotIdx}`}
+                                className="border border-dashed border-slate-200 rounded-lg flex items-center justify-center text-[10px] text-slate-300 font-semibold bg-slate-50/40"
+                              >
+                                Slot {slotIdx + 1} Kosong
+                              </div>
+                            );
+                          }
+                          return (
+                            <div
+                              key={`${item.id}-${sheetIdx}-${slotIdx}`}
+                              className="border border-dashed border-slate-400 rounded-lg p-1.5 flex flex-col items-center justify-center text-center bg-white overflow-hidden"
+                            >
+                              {showSchoolHeader && (
+                                <div className="text-[8px] font-extrabold uppercase tracking-wider text-slate-600 truncate w-full">
+                                  {schoolName}
+                                </div>
+                              )}
+                              <div className="text-[10px] font-black text-slate-900 leading-tight truncate w-full mt-0.5">
+                                {item.name}
+                              </div>
+                              <div className="flex items-center justify-center gap-1.5 text-[9px] font-bold text-slate-700 my-0.5">
+                                {showSize && item.size && item.size !== '-' && (
+                                  <span className="px-1 py-0.2 bg-slate-100 rounded border border-slate-300">
+                                    Uk: {item.size}
+                                  </span>
+                                )}
+                                {showPrice && (
+                                  <span className="font-black text-slate-950">
+                                    Rp {(item.sellingPrice || 0).toLocaleString('id-ID')}
+                                  </span>
+                                )}
+                              </div>
+                              <div className="w-full px-1 max-w-[165px] mx-auto">
+                                <Code128BarcodeSvg value={item.code} height={28} showText={true} />
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  </div>
+                ))}
               </div>
             ) : (
               <div

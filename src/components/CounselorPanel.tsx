@@ -2638,11 +2638,12 @@ export default function CounselorPanel({
       }
     });
 
-    // Dari master Wali Kelas (HomeroomTeacher)
+    // Dari master Wali Kelas (HomeroomTeacher) — hanya pasangkan ke kelas yang memiliki siswa aktif (> 0)
     effectiveHomerooms.forEach((hr) => {
       if (!hr) return;
       if (hr.className) {
-        const entry = ensureClassEntry(hr.className);
+        const key = normalizeClassKey(hr.className);
+        const entry = key ? classMetaMap.get(key) : undefined;
         if (entry && hr.name && !entry.homeroomTeacherName) {
           entry.homeroomTeacherName = hr.name.trim();
         }
@@ -2650,7 +2651,8 @@ export default function CounselorPanel({
       if (Array.isArray(hr.assignments)) {
         hr.assignments.forEach((asg) => {
           if (asg.role === "homeroom" && asg.className) {
-            const entry = ensureClassEntry(asg.className);
+            const key = normalizeClassKey(asg.className);
+            const entry = key ? classMetaMap.get(key) : undefined;
             if (entry && hr.name && !entry.homeroomTeacherName) {
               entry.homeroomTeacherName = hr.name.trim();
             }
@@ -2659,20 +2661,23 @@ export default function CounselorPanel({
       }
     });
 
-    // Fallback nama wali kelas dari Jurnal Wali Kelas jika ada kelas yang belum terpetakan
+    // Fallback nama wali kelas dari Jurnal Wali Kelas untuk kelas yang memiliki siswa aktif (> 0)
     teachingJournals.forEach((j) => {
       if (j?.className) {
-        const entry = ensureClassEntry(j.className);
+        const key = normalizeClassKey(j.className);
+        const entry = key ? classMetaMap.get(key) : undefined;
         if (entry && j.teacherType === "homeroom" && j.teacherName && !entry.homeroomTeacherName) {
           entry.homeroomTeacherName = String(j.teacherName).trim();
         }
       }
     });
 
-    // Pastikan semua uniqueClasses terdaftar
-    uniqueClasses.forEach((cls) => {
-      ensureClassEntry(cls);
-    });
+    // Hapus kelas yang tidak memiliki siswa aktif (studentCount === 0, misal Kelas VII-A kosong)
+    for (const [k, v] of classMetaMap.entries()) {
+      if (v.studentCount <= 0) {
+        classMetaMap.delete(k);
+      }
+    }
 
     // Hari jadwal aktif per kelas (dari classSchedules, fallback Senin-Sabtu)
     classSchedules.forEach((sc) => {

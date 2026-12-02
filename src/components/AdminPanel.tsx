@@ -7169,6 +7169,32 @@ export default function AdminPanel({
                                     Rp
                                   </span>
                                 </div>
+                                {txType === "deposit" && (
+                                  <div className="mt-2">
+                                    <span className="block text-[9px] uppercase font-bold text-slate-400 tracking-wider mb-1">
+                                      Nominal Cepat Setoran:
+                                    </span>
+                                    <div className="grid grid-cols-3 gap-1.5">
+                                      {[40000, 50000, 100000].map((nominal) => {
+                                        const isSelected = Number(txAmount) === nominal;
+                                        return (
+                                          <button
+                                            key={nominal}
+                                            type="button"
+                                            onClick={() => setTxAmount(String(nominal))}
+                                            className={`py-1.5 px-2 rounded-lg border text-[10px] font-extrabold transition-all cursor-pointer ${
+                                              isSelected
+                                                ? "bg-indigo-600 border-indigo-600 text-white shadow-xs"
+                                                : "bg-white hover:bg-indigo-50 border-slate-200 hover:border-indigo-300 text-indigo-700"
+                                            }`}
+                                          >
+                                            Rp {nominal.toLocaleString("id-ID")}
+                                          </button>
+                                        );
+                                      })}
+                                    </div>
+                                  </div>
+                                )}
                               </div>
 
                               <div className="flex flex-col gap-1.5">

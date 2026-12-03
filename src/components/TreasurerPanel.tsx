@@ -5,7 +5,8 @@ import {
   LogOut, DollarSign, Calendar, Tag, FileText, Search, Printer, 
   Download, Building2, CheckCircle2, AlertTriangle, ArrowUpRight, 
   ArrowDownRight, Wallet, UserCheck, Percent, HelpCircle, Eye, Key,
-  LayoutGrid, Home, Smartphone, Apple, FileSpreadsheet, Database, X, Store
+  LayoutGrid, Home, Smartphone, Apple, FileSpreadsheet, Database, X, Store,
+  Calculator, Delete
 } from 'lucide-react';
 import { 
   BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, 
@@ -55,6 +56,96 @@ interface TreasurerTransactionFormModalProps {
   onSubmitTransaction: (payload: TransactionFormPayload) => Promise<void>;
 }
 
+// Safe deterministic arithmetic evaluator (no eval / Function) for Treasurer Calculator Modal
+function evaluateSafeMathExpression(rawExpr: string): number | null {
+  const cleaned = rawExpr
+    .replace(/×/g, '*')
+    .replace(/÷/g, '/')
+    .replace(/\s+/g, '');
+
+  if (!cleaned) return null;
+  if (!/^[0-9+\-*/.()]+$/.test(cleaned)) return null;
+
+  const tokens: string[] = [];
+  let i = 0;
+  while (i < cleaned.length) {
+    const ch = cleaned[i];
+    if (/[0-9.]/.test(ch)) {
+      let numStr = '';
+      let dotCount = 0;
+      while (i < cleaned.length && /[0-9.]/.test(cleaned[i])) {
+        if (cleaned[i] === '.') dotCount++;
+        if (dotCount > 1) return null;
+        numStr += cleaned[i];
+        i++;
+      }
+      if (numStr === '.') return null;
+      tokens.push(numStr);
+    } else if ('+-*/()'.includes(ch)) {
+      tokens.push(ch);
+      i++;
+    } else {
+      return null;
+    }
+  }
+
+  let pos = 0;
+  const peek = () => tokens[pos];
+  const consume = () => tokens[pos++];
+
+  const parseExpression = (): number => {
+    let left = parseTerm();
+    while (peek() === '+' || peek() === '-') {
+      const op = consume();
+      const right = parseTerm();
+      left = op === '+' ? left + right : left - right;
+    }
+    return left;
+  };
+
+  const parseTerm = (): number => {
+    let left = parseFactor();
+    while (peek() === '*' || peek() === '/') {
+      const op = consume();
+      const right = parseFactor();
+      if (op === '/') {
+        if (right === 0) return NaN;
+        left = left / right;
+      } else {
+        left = left * right;
+      }
+    }
+    return left;
+  };
+
+  const parseFactor = (): number => {
+    const tok = peek();
+    if (tok === '+') {
+      consume();
+      return parseFactor();
+    }
+    if (tok === '-') {
+      consume();
+      return -parseFactor();
+    }
+    if (tok === '(') {
+      consume();
+      const val = parseExpression();
+      if (consume() !== ')') return NaN;
+      return val;
+    }
+    if (tok !== undefined && /^[0-9.]+$/.test(tok)) {
+      consume();
+      return Number(tok);
+    }
+    return NaN;
+  };
+
+  const result = parseExpression();
+  if (pos !== tokens.length || !Number.isFinite(result)) return null;
+  return Math.round(result * 1000000) / 1000000;
+}
+
 const TreasurerTransactionFormModal = React.memo(function TreasurerTransactionFormModal({
   isOpen,
   editingTransaction,
@@ -76,9 +167,16 @@ const TreasurerTransactionFormModal = React.memo(function TreasurerTransactionFo
   const [formPaymentMethod, setFormPaymentMethod] = useState<'kas' | 'bank'>('kas');
   const [formKodeRekening, setFormKodeRekening] = useState('');
   const [formNoBukti, setFormNoBukti] = useState('');
+  const [isCalcOpen, setIsCalcOpen] = useState(false);
+  const [calcExpression, setCalcExpression] = useState('');
+  const [calcError, setCalcError] = useState<string | null>(null);
+  const [calcJustEvaluated, setCalcJustEvaluated] = useState(false);
 
   useEffect(() => {
-    if (!isOpen) return;
+    if (!isOpen) {
+      setIsCalcOpen(false);
+      return;
+    }
     if (editingTransaction) {
       setFormType(editingTransaction.type);
       setFormCategory(editingTransaction.category || categories[0]?.name || 'Operasional');
@@ -108,6 +206,203 @@ const TreasurerTransactionFormModal = React.memo(function TreasurerTransactionFo
       setFormNoBukti('');
     }
   }, [isOpen, editingTransaction, categories, homerooms, subjectTeachers]);
+
+  const openCalculatorModal = () => {
+    const cleanExisting = formAmount.toString().replace(/[^0-9]/g, '');
+    setCalcExpression(cleanExisting && Number(cleanExisting) > 0 ? cleanExisting : '');
+    setCalcError(null);
+    setCalcJustEvaluated(false);
+    setIsCalcOpen(true);
+  };
+
+  const calcPreviewValue = useMemo(() => {
+    const trimmed = calcExpression.replace(/[+\-*/]+$/, '');
+    if (!trimmed) return null;
+    return evaluateSafeMathExpression(trimmed);
+  }, [calcExpression]);
+
+  const handleCalcInput = (token: string) => {
+    setCalcError(null);
+    const isOperator = ['+', '-', '*', '/'].includes(token);
+
+    if (isOperator) {
+      setCalcJustEvaluated(false);
+      setCalcExpression((prev) => {
+        if (!prev) return token === '-' ? '-' : '';
+        if (/[+\-*/]$/.test(prev)) {
+          return prev.slice(0, -1) + token;
+        }
+        return prev + token;
+      });
+      return;
+    }
+
+    if (token === '.') {
+      setCalcExpression((prev) => {
+        const base = calcJustEvaluated ? '' : prev;
+        const lastSegment = base.split(/[+\-*/]/).pop() || '';
+        if (lastSegment.includes('.')) return base;
+        return base === '' || /[+\-*/]$/.test(base) ? `${base}0.` : `${base}.`;
+      });
+      setCalcJustEvaluated(false);
+      return;
+    }
+
+    if (token === '(' || token === ')') {
+      setCalcExpression((prev) => {
+        const base = calcJustEvaluated && token === '(' ? '' : prev;
+        return base + token;
+      });
+      setCalcJustEvaluated(false);
+      return;
+    }
+
+    // Digit or '00' or '000'
+    setCalcExpression((prev) => {
+      const base = calcJustEvaluated ? '' : prev;
+      if ((token === '00' || token === '000') && (!base || /[+\-*/(]$/.test(base))) {
+        return base;
+      }
+      return base + token;
+    });
+    setCalcJustEvaluated(false);
+  };
+
+  const handleCalcClear = () => {
+    setCalcExpression('');
+    setCalcError(null);
+    setCalcJustEvaluated(false);
+  };
+
+  const handleCalcBackspace = () => {
+    setCalcError(null);
+    setCalcJustEvaluated(false);
+    setCalcExpression((prev) => prev.slice(0, -1));
+  };
+
+  const handleCalcEvaluate = () => {
+    const trimmed = calcExpression.replace(/[+\-*/]+$/, '');
+    if (!trimmed) return;
+    const res = evaluateSafeMathExpression(trimmed);
+    if (res === null) {
+      setCalcError('Perhitungan tidak valid (cek pembagian 0 atau format angka).');
+      return;
+    }
+    setCalcExpression(String(res));
+    setCalcError(null);
+    setCalcJustEvaluated(true);
+  };
+
+  const handleApplyCalculatorResult = () => {
+    const trimmed = calcExpression.replace(/[+\-*/]+$/, '');
+    if (!trimmed) {
+      setCalcError('Masukkan angka terlebih dahulu.');
+      return;
+    }
+    const res = evaluateSafeMathExpression(trimmed);
+    if (res === null) {
+      setCalcError('Perhitungan tidak valid.');
+      return;
+    }
+    const rounded = Math.round(res);
+    if (rounded <= 0) {
+      setCalcError('Hasil nominal harus lebih besar dari Rp 0.');
+      return;
+    }
+    setFormAmount(String(rounded));
+    setIsCalcOpen(false);
+  };
+
+  useEffect(() => {
+    if (!isCalcOpen) return;
+    if (document.activeElement instanceof HTMLElement) {
+      document.activeElement.blur();
+    }
+
+    const numpadCodeMap: Record<string, string> = {
+      Numpad0: '0',
+      Numpad1: '1',
+      Numpad2: '2',
+      Numpad3: '3',
+      Numpad4: '4',
+      Numpad5: '5',
+      Numpad6: '6',
+      Numpad7: '7',
+      Numpad8: '8',
+      Numpad9: '9',
+      NumpadAdd: '+',
+      NumpadSubtract: '-',
+      NumpadMultiply: '*',
+      NumpadDivide: '/',
+      NumpadDecimal: '.',
+      NumpadComma: '.'
+    };
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+
+      // 1. Explicit Numpad / NumLock key codes (works reliably across all keyboards & browsers)
+      if (e.code in numpadCodeMap) {
+        e.preventDefault();
+        e.stopPropagation();
+        handleCalcInput(numpadCodeMap[e.code]);
+        return;
+      }
+
+      if (e.code === 'NumpadEnter' || e.code === 'NumpadEqual' || e.key === 'Enter' || e.key === '=') {
+        e.preventDefault();
+        e.stopPropagation();
+        if (/[+\-*/()]/.test(calcExpression.replace(/^-/, ''))) {
+          handleCalcEvaluate();
+        } else {
+          handleApplyCalculatorResult();
+        }
+        return;
+      }
+
+      // 2. Standard keyboard row digits & math operators
+      if (e.key >= '0' && e.key <= '9') {
+        e.preventDefault();
+        e.stopPropagation();
+        handleCalcInput(e.key);
+      } else if (['+', '-', '*', '/'].includes(e.key)) {
+        e.preventDefault();
+        e.stopPropagation();
+        handleCalcInput(e.key);
+      } else if (e.key === 'x' || e.key === 'X') {
+        e.preventDefault();
+        e.stopPropagation();
+        handleCalcInput('*');
+      } else if (e.key === ':') {
+        e.preventDefault();
+        e.stopPropagation();
+        handleCalcInput('/');
+      } else if (e.key === '.' || e.key === ',') {
+        e.preventDefault();
+        e.stopPropagation();
+        handleCalcInput('.');
+      } else if (e.key === '(' || e.key === ')') {
+        e.preventDefault();
+        e.stopPropagation();
+        handleCalcInput(e.key);
+      } else if (e.key === 'Backspace') {
+        e.preventDefault();
+        e.stopPropagation();
+        handleCalcBackspace();
+      } else if (e.key === 'Delete' || e.key === 'c' || e.key === 'C') {
+        e.preventDefault();
+        e.stopPropagation();
+        handleCalcClear();
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        setIsCalcOpen(false);
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, [isCalcOpen, calcExpression, calcJustEvaluated]);
 
   const handleLocalSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -230,19 +525,30 @@ const TreasurerTransactionFormModal = React.memo(function TreasurerTransactionFo
               {/* 4. Numeric Nominal / Amount */}
               <div>
                 <label className="block text-[10px] font-bold text-slate-400 uppercase mb-1">NOMINAL (RUPIAH)</label>
-                <div className="relative">
-                  <input
-                    type="number"
-                    required
-                    min={100}
-                    placeholder="Masukkan nominal uang (cth: 50000)"
-                    value={formAmount}
-                    onChange={(e) => setFormAmount(e.target.value)}
-                    className="w-full pl-9 pr-3 py-2.5 border border-slate-200 rounded-lg font-mono font-bold text-slate-800"
-                  />
-                  <div className="absolute left-3 top-1/2 -translate-y-1/2 font-bold text-slate-400 bg-slate-50 border-r pr-1.5 py-0.5">
-                    Rp
+                <div className="flex items-center gap-2">
+                  <div className="relative flex-1">
+                    <input
+                      type="number"
+                      required
+                      min={100}
+                      placeholder="Masukkan nominal uang (cth: 50000)"
+                      value={formAmount}
+                      onChange={(e) => setFormAmount(e.target.value)}
+                      className="w-full pl-9 pr-3 py-2.5 border border-slate-200 rounded-lg font-mono font-bold text-slate-800"
+                    />
+                    <div className="absolute left-3 top-1/2 -translate-y-1/2 font-bold text-slate-400 bg-slate-50 border-r pr-1.5 py-0.5">
+                      Rp
+                    </div>
                   </div>
+                  <button
+                    type="button"
+                    onClick={openCalculatorModal}
+                    title="Buka Kalkulator Nominal"
+                    className="px-3 py-2.5 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 rounded-lg font-extrabold text-xs flex items-center gap-1.5 shrink-0 cursor-pointer transition-all shadow-xs"
+                  >
+                    <Calculator size={15} />
+                    <span>Kalkulator</span>
+                  </button>
                 </div>
               </div>
 
@@ -434,6 +740,204 @@ const TreasurerTransactionFormModal = React.memo(function TreasurerTransactionFo
               </div>
             </form>
           </motion.div>
+
+          {/* Nested Calculator Modal for Nominal Input */}
+          <AnimatePresence>
+            {isCalcOpen && (
+              <div
+                className="fixed inset-0 z-[60] flex items-center justify-center p-4 bg-slate-950/60 backdrop-blur-xs"
+                onClick={() => setIsCalcOpen(false)}
+              >
+                <motion.div
+                  initial={{ scale: 0.94, opacity: 0, y: 8 }}
+                  animate={{ scale: 1, opacity: 1, y: 0 }}
+                  exit={{ scale: 0.94, opacity: 0, y: 8 }}
+                  onClick={(e) => e.stopPropagation()}
+                  className="bg-white border border-slate-200 w-full max-w-xs rounded-2xl overflow-hidden shadow-2xl"
+                >
+                  <div className="px-4 py-3.5 bg-slate-950 text-white flex items-center justify-between border-b border-slate-800">
+                    <div className="flex items-center gap-2">
+                      <div className="p-1.5 rounded-lg bg-indigo-950 border border-indigo-800 text-indigo-300">
+                        <Calculator size={15} />
+                      </div>
+                      <div>
+                        <h4 className="font-extrabold text-xs tracking-tight">Kalkulator Nominal</h4>
+                        <p className="text-[10px] text-slate-400 font-medium">Hasil akhir otomatis masuk ke nominal</p>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setIsCalcOpen(false)}
+                      className="p-1 hover:bg-slate-800 rounded-lg text-slate-400 hover:text-white cursor-pointer transition-all"
+                    >
+                      <X size={15} />
+                    </button>
+                  </div>
+
+                  <div className="p-4 flex flex-col gap-3">
+                    {/* Display Screen */}
+                    <div className="bg-slate-900 text-white rounded-xl p-3.5 text-right border border-slate-800 shadow-inner">
+                      <div className="text-xs font-mono text-slate-400 min-h-[18px] break-all">
+                        {calcExpression
+                          ? calcExpression.replace(/\*/g, ' × ').replace(/\//g, ' ÷ ').replace(/\+/g, ' + ').replace(/-/g, ' - ')
+                          : '0'}
+                      </div>
+                      <div className="text-xl font-mono font-extrabold text-emerald-400 mt-1 truncate">
+                        {calcPreviewValue !== null
+                          ? `Rp ${Math.round(calcPreviewValue).toLocaleString('id-ID')}`
+                          : 'Rp 0'}
+                      </div>
+                    </div>
+
+                    {calcError && (
+                      <div className="text-[11px] font-bold text-rose-600 bg-rose-50 border border-rose-200 rounded-lg px-2.5 py-1.5">
+                        {calcError}
+                      </div>
+                    )}
+
+                    {/* Calculator Keypad */}
+                    <div className="grid grid-cols-4 gap-2">
+                      <button
+                        type="button"
+                        onClick={handleCalcClear}
+                        className="py-2.5 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 font-extrabold text-xs cursor-pointer transition-all"
+                      >
+                        C
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleCalcBackspace}
+                        title="Hapus 1 karakter"
+                        className="py-2.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 border border-slate-200 font-extrabold text-xs flex items-center justify-center cursor-pointer transition-all"
+                      >
+                        <Delete size={15} />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleCalcInput('000')}
+                        className="py-2.5 rounded-xl bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-200 font-mono font-extrabold text-xs cursor-pointer transition-all"
+                      >
+                        000
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleCalcInput('/')}
+                        className="py-2.5 rounded-xl bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 font-extrabold text-sm cursor-pointer transition-all"
+                      >
+                        ÷
+                      </button>
+
+                      {['7', '8', '9'].map((digit) => (
+                        <button
+                          key={digit}
+                          type="button"
+                          onClick={() => handleCalcInput(digit)}
+                          className="py-2.5 rounded-xl bg-slate-50 hover:bg-slate-100 text-slate-800 border border-slate-200 font-mono font-extrabold text-sm cursor-pointer transition-all"
+                        >
+                          {digit}
+                        </button>
+                      ))}
+                      <button
+                        type="button"
+                        onClick={() => handleCalcInput('*')}
+                        className="py-2.5 rounded-xl bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 font-extrabold text-sm cursor-pointer transition-all"
+                      >
+                        ×
+                      </button>
+
+                      {['4', '5', '6'].map((digit) => (
+                        <button
+                          key={digit}
+                          type="button"
+                          onClick={() => handleCalcInput(digit)}
+                          className="py-2.5 rounded-xl bg-slate-50 hover:bg-slate-100 text-slate-800 border border-slate-200 font-mono font-extrabold text-sm cursor-pointer transition-all"
+                        >
+                          {digit}
+                        </button>
+                      ))}
+                      <button
+                        type="button"
+                        onClick={() => handleCalcInput('-')}
+                        className="py-2.5 rounded-xl bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 font-extrabold text-sm cursor-pointer transition-all"
+                      >
+                        −
+                      </button>
+
+                      {['1', '2', '3'].map((digit) => (
+                        <button
+                          key={digit}
+                          type="button"
+                          onClick={() => handleCalcInput(digit)}
+                          className="py-2.5 rounded-xl bg-slate-50 hover:bg-slate-100 text-slate-800 border border-slate-200 font-mono font-extrabold text-sm cursor-pointer transition-all"
+                        >
+                          {digit}
+                        </button>
+                      ))}
+                      <button
+                        type="button"
+                        onClick={() => handleCalcInput('+')}
+                        className="py-2.5 rounded-xl bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 font-extrabold text-sm cursor-pointer transition-all"
+                      >
+                        +
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => handleCalcInput('00')}
+                        className="py-2.5 rounded-xl bg-slate-50 hover:bg-slate-100 text-slate-800 border border-slate-200 font-mono font-extrabold text-xs cursor-pointer transition-all"
+                      >
+                        00
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleCalcInput('0')}
+                        className="py-2.5 rounded-xl bg-slate-50 hover:bg-slate-100 text-slate-800 border border-slate-200 font-mono font-extrabold text-sm cursor-pointer transition-all"
+                      >
+                        0
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleCalcInput('.')}
+                        className="py-2.5 rounded-xl bg-slate-50 hover:bg-slate-100 text-slate-800 border border-slate-200 font-mono font-extrabold text-sm cursor-pointer transition-all"
+                      >
+                        .
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleCalcEvaluate}
+                        className="py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-extrabold text-sm cursor-pointer transition-all shadow-sm"
+                      >
+                        =
+                      </button>
+                    </div>
+
+                    {/* Keyboard / Numpad Hint */}
+                    <p className="text-[10px] text-center text-slate-400 font-semibold">
+                      Dapat diketik via Keyboard / Numpad (+ − × ÷ Enter)
+                    </p>
+
+                    {/* Action Buttons */}
+                    <div className="flex gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setIsCalcOpen(false)}
+                        className="flex-1 py-2.5 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-xs rounded-xl cursor-pointer transition-all"
+                      >
+                        Batal
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleApplyCalculatorResult}
+                        className="flex-[1.5] py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white font-extrabold text-xs rounded-xl cursor-pointer shadow-sm transition-all"
+                      >
+                        Gunakan Hasil
+                      </button>
+                    </div>
+                  </div>
+                </motion.div>
+              </div>
+            )}
+          </AnimatePresence>
         </div>
       )}
     </AnimatePresence>

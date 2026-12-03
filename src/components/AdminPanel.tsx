@@ -904,10 +904,54 @@ export default function AdminPanel({
     setPrintId("print-receipt-section");
   };
 
+  const postJsonWithRetry = async (
+    url: string,
+    payload: Record<string, any>,
+    maxRetries: number = 2
+  ): Promise<{ ok: boolean; status: number; data: any }> => {
+    const retryableStatuses = new Set([408, 429, 500, 502, 503, 504]);
+    let lastError: any = null;
+
+    for (let attempt = 0; attempt <= maxRetries; attempt++) {
+      try {
+        const res = await fetch(url, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        });
+        const rawText = await res.text();
+        let data: any = {};
+        if (rawText) {
+          try {
+            data = JSON.parse(rawText);
+          } catch {
+            data = {
+              error: res.ok
+                ? "Respons server tidak valid."
+                : `Server sedang sibuk/memulai ulang (HTTP ${res.status}).`,
+            };
+          }
+        }
+        if (res.ok || !retryableStatuses.has(res.status) || attempt === maxRetries) {
+          return { ok: res.ok, status: res.status, data };
+        }
+        lastError = new Error(data?.error || `HTTP ${res.status}`);
+      } catch (err: any) {
+        lastError = err;
+        if (attempt === maxRetries) {
+          throw lastError;
+        }
+      }
+      await new Promise((resolve) => setTimeout(resolve, 900 * (attempt + 1)));
+    }
+    throw lastError || new Error("Gagal terhubung ke server.");
+  };
+
   const handlePayMiscBulk = async (
     billIdsToPay: string[],
     shouldPrintCollectiveNote: boolean = true
   ) => {
+    if (isSubmittingPayMiscBulk) return;
     if (!billIdsToPay || billIdsToPay.length === 0) {
       alert("Pilih minimal 1 tagihan berstatus belum lunas untuk diproses.");
       return;
@@ -931,16 +975,17 @@ export default function AdminPanel({
     );
     if (!confirmPay) return;
 
+    const clientRequestId = `misc-bulk-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+
     try {
       setIsSubmittingPayMiscBulk(true);
-      const res = await fetch("/api/admin/pay-misc-manual-bulk", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ billIds: targetBills.map(b => b.id) })
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.error || "Gagal memproses pembayaran massal.");
+      const { ok, data } = await postJsonWithRetry(
+        "/api/admin/pay-misc-manual-bulk",
+        { billIds: targetBills.map(b => b.id), clientRequestId },
+        2
+      );
+      if (!ok) {
+        throw new Error(data?.error || "Gagal memproses pembayaran massal.");
       }
       setSelectedMiscBillIds([]);
       setIsPayMiscBulkOpen(false);
@@ -3443,7 +3488,7 @@ export default function AdminPanel({
   };
 
   const handleProcessCartMidtransCheckout = async () => {
-    if (paymentCart.length === 0) return;
+    if (isProcessingCartMidtrans || processingCart || paymentCart.length === 0) return;
     setIsProcessingCartMidtrans(true);
     try {
       const sppBillIds = paymentCart
@@ -3462,22 +3507,21 @@ export default function AdminPanel({
           notes: item.notes || "Setoran Tabungan",
         }));
 
-      const res = await fetch("/api/pay-cart-snap", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
+      const { ok, data } = await postJsonWithRetry(
+        "/api/pay-cart-snap",
+        {
           sppBillIds,
           miscBillIds,
           savingsDeposits,
           billIds: [...sppBillIds, ...miscBillIds],
           studentId: selectedStudent?.id || paymentCart[0]?.student?.id,
           origin: window.location.origin,
-        }),
-      });
+        },
+        2
+      );
 
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.error || "Gagal menginisiasi pembayaran Midtrans untuk keranjang.");
+      if (!ok) {
+        throw new Error(data?.error || "Gagal menginisiasi pembayaran Midtrans untuk keranjang.");
       }
 
       setCartSnapToken(data.token);
@@ -3570,8 +3614,12 @@ export default function AdminPanel({
   };
 
   const handleProcessCartCheckout = async () => {
-    if (paymentCart.length === 0) return;
+    if (processingCart || isProcessingCartMidtrans || paymentCart.length === 0) return;
+    setProcessingCart(true);
+
     const cartSnapshot = [...paymentCart];
+    const previousSelectedStudent = selectedStudent;
+    const clientRequestId = `cart-bulk-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 
     const sppBillIds = cartSnapshot
       .filter((item) => item.type === "spp" && item.billId)
@@ -3671,35 +3719,50 @@ export default function AdminPanel({
       }),
     );
 
-    // 3. Persist on backend in background
+    // 3. Persist on backend with automatic idempotent retry on transient network/hosting errors
     try {
-      const res = await fetch("/api/admin/pay-cart-bulk", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ sppBillIds, miscBillIds, savingsDeposits }),
-      });
+      const { ok, data } = await postJsonWithRetry(
+        "/api/admin/pay-cart-bulk",
+        { sppBillIds, miscBillIds, savingsDeposits, clientRequestId },
+        2
+      );
 
-      const data = await res.json();
-      if (res.ok && data.orderId) {
-        setReceiptToPrint((prev) =>
-          prev && prev.type === "consolidated" && prev.detail?.id === tempOrderId
-            ? {
-                ...prev,
-                detail: {
-                  ...prev.detail,
-                  id: data.orderId,
-                },
-              }
-            : prev
-        );
-      } else if (!res.ok) {
+      if (ok) {
+        if (data?.orderId) {
+          setReceiptToPrint((prev) =>
+            prev && prev.type === "consolidated" && prev.detail?.id === tempOrderId
+              ? {
+                  ...prev,
+                  detail: {
+                    ...prev.detail,
+                    id: data.orderId,
+                  },
+                }
+              : prev
+          );
+        }
+        notifyFinancialUpdateLocally();
+      } else {
+        // Restore cart & resync authoritative state if backend rejected the payment
         setReceiptToPrint(null);
-        alert(data.error || "Gagal memproses pembayaran keranjang belanja kolektif.");
+        setPaymentCart(cartSnapshot);
+        if (previousSelectedStudent && previousSelectedStudent.id === firstStudent.id && savingsInCart > 0) {
+          setSelectedStudent(previousSelectedStudent);
+        }
+        onRefresh();
+        alert(data?.error || "Gagal memproses pembayaran keranjang belanja kolektif.");
       }
-    } catch (error) {
+    } catch (error: any) {
       console.error("Error processing cart payment:", error);
       setReceiptToPrint(null);
-      alert("Terjadi kesalahan teknis saat memproses pembayaran kolektif.");
+      setPaymentCart(cartSnapshot);
+      if (previousSelectedStudent && previousSelectedStudent.id === firstStudent.id && savingsInCart > 0) {
+        setSelectedStudent(previousSelectedStudent);
+      }
+      onRefresh();
+      alert(error?.message || "Terjadi kesalahan teknis saat memproses pembayaran kolektif.");
+    } finally {
+      setProcessingCart(false);
     }
   };
 

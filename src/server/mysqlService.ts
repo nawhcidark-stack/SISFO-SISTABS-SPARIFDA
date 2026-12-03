@@ -163,9 +163,9 @@ export function getSharedPool(overrideConfig?: Partial<MysqlDatabaseConfig>): my
       connectionLimit: 8,
       maxIdle: 4,
       queueLimit: 0,
-      idleTimeout: 300000, // 5 minutes idle socket reuse
+      idleTimeout: 45000, // 45s idle socket retirement (below shared hosting MySQL wait_timeout to prevent stale ECONNRESET sockets)
       enableKeepAlive: true,
-      keepAliveInitialDelay: 10000,
+      keepAliveInitialDelay: 15000,
       connectTimeout: cfg.connectTimeout || 10000,
       charset: cfg.charset || 'utf8mb4',
       multipleStatements: true,
@@ -182,6 +182,26 @@ export function closeSharedPool(): void {
     sharedPool = null;
     sharedPoolKey = '';
   }
+}
+
+function isTransientMysqlConnectionError(err: any): boolean {
+  if (!err) return false;
+  const code = String(err.code || '').toUpperCase();
+  const msg = String(err.message || err || '').toLowerCase();
+  return (
+    code === 'ECONNRESET' ||
+    code === 'PROTOCOL_CONNECTION_LOST' ||
+    code === 'PROTOCOL_ENQUEUE_AFTER_FATAL_ERROR' ||
+    code === 'ETIMEDOUT' ||
+    code === 'EPIPE' ||
+    code === 'ECONNREFUSED' ||
+    code === 'ER_LOCK_DEADLOCK' ||
+    code === 'ER_LOCK_WAIT_TIMEOUT' ||
+    msg.includes('closed state') ||
+    msg.includes('connection lost') ||
+    msg.includes('read econnreset') ||
+    msg.includes('packets out of order')
+  );
 }
 
 // Backward-compatibility wrapper for pool creation
@@ -3024,12 +3044,23 @@ export async function ensureAllMysqlTablesExist(): Promise<{ success: boolean; m
   }
 }
 
-// Direct single entity save / upsert into MySQL table with proper UTF8 escaping
+// Direct single entity save / upsert into MySQL table with automatic reconnect retry on transient socket drop
 export async function directSaveEntityToMysql(entityType: string, data: any): Promise<{ success: boolean; message: string; error?: string }> {
   if (!data || typeof data !== 'object') {
     return { success: false, message: 'Data entitas tidak valid.' };
   }
+  const firstRes = await directSaveEntityToMysqlOnce(entityType, data);
+  if (!firstRes.success && firstRes.transient) {
+    console.warn(`[MySQL Direct Save Retry - ${entityType}] Koneksi terputus sementara (${firstRes.error}), mereset pool dan mencoba ulang...`);
+    closeSharedPool();
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    const retryRes = await directSaveEntityToMysqlOnce(entityType, data);
+    return { success: retryRes.success, message: retryRes.message, error: retryRes.error };
+  }
+  return { success: firstRes.success, message: firstRes.message, error: firstRes.error };
+}
 
+async function directSaveEntityToMysqlOnce(entityType: string, data: any): Promise<{ success: boolean; message: string; error?: string; transient?: boolean }> {
   const pool = createPool();
   let connection: mysql.PoolConnection | null = null;
 
@@ -3926,19 +3957,31 @@ export async function directSaveEntityToMysql(entityType: string, data: any): Pr
     return {
       success: false,
       message: `Gagal menyimpan entitas "${entityType}" ke MySQL`,
-      error: err.message || String(err)
+      error: err.message || String(err),
+      transient: isTransientMysqlConnectionError(err)
     };
   } finally {
     if (connection) connection.release();
   }
 }
 
-// Batch entity save into MySQL table using a single database connection
+// Batch entity save into MySQL table using a single database connection with automatic reconnect retry
 export async function directSaveEntitiesBatchToMysql(entityType: string, items: any[]): Promise<{ success: boolean; count: number; error?: string }> {
   if (!Array.isArray(items) || items.length === 0) {
     return { success: true, count: 0 };
   }
+  const firstRes = await directSaveEntitiesBatchToMysqlOnce(entityType, items);
+  if (!firstRes.success && firstRes.transient) {
+    console.warn(`[MySQL Batch Save Retry - ${entityType}] Koneksi terputus sementara (${firstRes.error}), mereset pool dan mencoba ulang...`);
+    closeSharedPool();
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    const retryRes = await directSaveEntitiesBatchToMysqlOnce(entityType, items);
+    return { success: retryRes.success, count: retryRes.count, error: retryRes.error };
+  }
+  return { success: firstRes.success, count: firstRes.count, error: firstRes.error };
+}
 
+async function directSaveEntitiesBatchToMysqlOnce(entityType: string, items: any[]): Promise<{ success: boolean; count: number; error?: string; transient?: boolean }> {
   const pool = createPool();
   let connection: mysql.PoolConnection | null = null;
   let savedCount = 0;
@@ -4230,6 +4273,7 @@ export async function directSaveEntitiesBatchToMysql(entityType: string, items: 
           }
           savedCount++;
         } catch (itemErr: any) {
+          if (isTransientMysqlConnectionError(itemErr)) throw itemErr;
           console.error(`[MySQL Batch SPP Error] ${b?.id}:`, itemErr?.message || itemErr);
         }
       } else if (typeKey === 'misc' || typeKey === 'misc_bill' || typeKey === 'miscbills') {
@@ -4283,6 +4327,7 @@ export async function directSaveEntitiesBatchToMysql(entityType: string, items: 
           }
           savedCount++;
         } catch (itemErr: any) {
+          if (isTransientMysqlConnectionError(itemErr)) throw itemErr;
           console.error(`[MySQL Batch Misc Error] ${m?.id}:`, itemErr?.message || itemErr);
         }
       } else if (typeKey === 'savings' || typeKey === 'savings_transaction' || typeKey === 'savingstransactions') {
@@ -4309,6 +4354,7 @@ export async function directSaveEntitiesBatchToMysql(entityType: string, items: 
           ]);
           savedCount++;
         } catch (itemErr: any) {
+          if (isTransientMysqlConnectionError(itemErr)) throw itemErr;
           console.error(`[MySQL Batch Savings Error] ${s?.id}:`, itemErr?.message || itemErr);
         }
       } else if (typeKey === 'voided_payment' || typeKey === 'voided_payments' || typeKey === 'voidedpayment' || typeKey === 'voidedpayments') {
@@ -4401,7 +4447,7 @@ export async function directSaveEntitiesBatchToMysql(entityType: string, items: 
     return { success: true, count: savedCount };
   } catch (err: any) {
     console.error(`[MySQL Batch Save Error - ${entityType}]:`, err.message || err);
-    return { success: false, count: savedCount, error: err.message || String(err) };
+    return { success: false, count: savedCount, error: err.message || String(err), transient: isTransientMysqlConnectionError(err) };
   } finally {
     if (connection) connection.release();
   }

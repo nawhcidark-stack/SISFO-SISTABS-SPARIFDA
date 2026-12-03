@@ -30,7 +30,7 @@
     "mongodb": "^7.2.0",
     "motion": "^12.23.24",
     "multer": "^2.5.0",
-    "mysql2": "^3.24.2",
+    "mysql2": "^3.26.1",
     "postcss": "^8.5.25",
     "protobufjs": "^8.7.1",
     "qrcode": "^1.5.4",
@@ -41,8 +41,8 @@
     "tsx": "^4.21.0",
     "typescript": "~5.8.2",
     "vite": "^8.2.0",
-    "websocket-driver": "^0.7.5",
-    "ws": "^8.21.1",
+    "websocket-driver": "^0.8.3",
+    "ws": "^8.23.1",
     "xlsx": "^0.18.5"
   },
   "devDependencies": {
@@ -61,6 +61,9 @@
     "baseline-browser-mapping": "^2.11.0",
     "body-parser": "^1.20.9",
     "multer": "^2.5.0",
-    "@babel/core": "^7.29.6"
+    "@babel/core": "^7.29.6",
+    "websocket-driver": "^0.8.3",
+    "mysql2": "^3.26.1",
+    "ws": "^8.23.1"
   }
 }

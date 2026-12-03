@@ -1487,7 +1487,7 @@ let lastMysqlSyncTime: string | null = null;
 let dbSyncStatus = "MySQL Primary Online";
 let dbSyncError: string | null = null;
 let lastSyncTime: string | null = new Date().toISOString();
-let isInitialSyncCompleted = true;
+let isInitialSyncCompleted = false;
 
 // Helper to write an entity directly to MySQL table
 async function persistEntity(type: string, data: any) {
@@ -2735,6 +2735,97 @@ async function startServer() {
     console.log("=================================================");
   })();
 
+  let onDemandHydrationPromise: Promise<boolean> | null = null;
+  let lastOnDemandPullAt = 0;
+
+  const ensureMysqlHydratedForRequest = async (
+    maxWaitMs: number = 12000,
+    forceRefreshIfStale: boolean = false
+  ): Promise<boolean> => {
+    if (!hasConfig) return true;
+
+    if (!isInitialSyncCompleted) {
+      try {
+        await Promise.race([
+          mysqlInitPromise,
+          new Promise((resolve) => setTimeout(resolve, maxWaitMs))
+        ]);
+      } catch (_) {}
+    }
+
+    const shouldRefresh = !isMysqlHydrated || (forceRefreshIfStale && Date.now() - lastOnDemandPullAt > 10000);
+    if (shouldRefresh) {
+      if (!onDemandHydrationPromise) {
+        onDemandHydrationPromise = (async () => {
+          try {
+            const mysqlPull = await pullDataFromMysql();
+            if (mysqlPull.success && mysqlPull.data) {
+              applyDataFromMysql(mysqlPull.data);
+              isMysqlHydrated = true;
+              mysqlDatabaseStatus = "ONLINE";
+              mysqlDatabaseError = null;
+              dbSyncStatus = "DATABASE MYSQL ONLINE (PRIMARY ENGINE)";
+              dbSyncError = null;
+              lastMysqlSyncTime = new Date().toISOString();
+              lastOnDemandPullAt = Date.now();
+              applyAuthoritativeSavingsBalances(students);
+              return true;
+            }
+          } catch (err: any) {
+            console.warn("[ON-DEMAND HYDRATION] Gagal refresh data MySQL:", err?.message || err);
+          }
+          return isMysqlHydrated;
+        })().finally(() => {
+          onDemandHydrationPromise = null;
+        });
+      }
+
+      try {
+        await Promise.race([
+          onDemandHydrationPromise,
+          new Promise((resolve) => setTimeout(resolve, maxWaitMs))
+        ]);
+      } catch (_) {}
+    }
+
+    return isMysqlHydrated;
+  };
+
+  // Bounded idempotency cache (5 min TTL) so automatic retries never duplicate payments or fail with 400
+  const recentBulkPaymentCache = new Map<string, { timestamp: number; payload: any }>();
+  const BULK_PAYMENT_CACHE_TTL_MS = 5 * 60 * 1000;
+
+  const getCachedBulkPayment = (routeKey: string, rawKey: unknown) => {
+    if (typeof rawKey !== "string") return null;
+    const cleanKey = rawKey.trim().slice(0, 128);
+    if (!cleanKey) return null;
+    const cacheKey = `${routeKey}:${cleanKey}`;
+    const entry = recentBulkPaymentCache.get(cacheKey);
+    if (!entry) return null;
+    if (Date.now() - entry.timestamp > BULK_PAYMENT_CACHE_TTL_MS) {
+      recentBulkPaymentCache.delete(cacheKey);
+      return null;
+    }
+    return entry.payload;
+  };
+
+  const setCachedBulkPayment = (routeKey: string, rawKey: unknown, payload: any) => {
+    if (typeof rawKey !== "string") return;
+    const cleanKey = rawKey.trim().slice(0, 128);
+    if (!cleanKey) return;
+    const nowMs = Date.now();
+    for (const [k, v] of recentBulkPaymentCache.entries()) {
+      if (nowMs - v.timestamp > BULK_PAYMENT_CACHE_TTL_MS) {
+        recentBulkPaymentCache.delete(k);
+      }
+    }
+    if (recentBulkPaymentCache.size >= 300) {
+      const oldestKey = recentBulkPaymentCache.keys().next().value;
+      if (oldestKey) recentBulkPaymentCache.delete(oldestKey);
+    }
+    recentBulkPaymentCache.set(`${routeKey}:${cleanKey}`, { timestamp: nowMs, payload });
+  };
+
   const app = express();
   app.use(compression({
     filter: (req, res) => {
@@ -2760,18 +2851,15 @@ async function startServer() {
   });
 
   // Prevent browser caching on all API routes (especially for student mobile devices)
-  // Also wait briefly for initial MySQL hydration if an API request arrives during startup
+  // Also wait for initial / on-demand MySQL hydration if an API request arrives right after worker startup
   app.use("/api", async (req, res, next) => {
     res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate");
     res.setHeader("Pragma", "no-cache");
     res.setHeader("Expires", "0");
     res.setHeader("Surrogate-Control", "no-store");
-    if (!isInitialSyncCompleted && !req.path.startsWith("/notifications/stream") && !req.path.startsWith("/health")) {
+    if ((!isInitialSyncCompleted || !isMysqlHydrated) && !req.path.startsWith("/notifications/stream") && !req.path.startsWith("/health")) {
       try {
-        await Promise.race([
-          mysqlInitPromise,
-          new Promise((resolve) => setTimeout(resolve, 5000))
-        ]);
+        await ensureMysqlHydratedForRequest(12000, false);
       } catch (_) {}
     }
     next();
@@ -11178,21 +11266,34 @@ async function startServer() {
   });
 
   // Pay multiple miscellaneous bills manually in bulk (Teller)
-  app.post("/api/admin/pay-misc-manual-bulk", (req, res) => {
-    const { billIds } = req.body;
+  app.post("/api/admin/pay-misc-manual-bulk", async (req, res) => {
+    const { billIds, clientRequestId } = req.body || {};
     if (!Array.isArray(billIds) || billIds.length === 0) {
       return res.status(400).json({ error: "Daftar tagihan yang diproses tidak boleh kosong." });
+    }
+
+    const cached = getCachedBulkPayment("misc-bulk", clientRequestId);
+    if (cached) {
+      return res.json(cached);
+    }
+
+    await ensureMysqlHydratedForRequest(12000, false);
+
+    const normalizedBillIds = billIds.map((id: any) => String(id || "").trim()).filter(Boolean);
+    const hasMissingBill = normalizedBillIds.some((id: string) => !miscBills.some(b => b.id === id));
+    if (hasMissingBill) {
+      await ensureMysqlHydratedForRequest(12000, true);
     }
 
     const updatedBills: any[] = [];
     const nowISO = new Date().toISOString();
     const batchTimestamp = Date.now();
 
-    billIds.forEach((billId: string, idx: number) => {
+    normalizedBillIds.forEach((billId: string, idx: number) => {
       const bill = miscBills.find(b => b.id === billId);
       if (!bill || bill.status === "paid") return;
 
-      const student = students.find(s => s.id === bill.studentId);
+      const student = students.find(s => s.id === bill.studentId || (bill.studentId && String(s.nis || "").trim() === String(bill.studentId).trim()));
       bill.status = "paid";
       bill.paidAt = nowISO;
       bill.paymentMethod = "Manual Teller (Sekolah)";
@@ -11227,12 +11328,27 @@ async function startServer() {
     });
 
     if (updatedBills.length === 0) {
+      // Idempotent guard: if these exact bills were already paid within the last 2 minutes (e.g. network retry), return success
+      const recentlyPaid = normalizedBillIds
+        .map((id: string) => miscBills.find(b => b.id === id))
+        .filter((b): b is MiscBill => !!b && b.status === "paid" && !!b.paidAt && (Date.now() - new Date(b.paidAt).getTime()) < 120000);
+      if (recentlyPaid.length > 0) {
+        const replayPayload = { success: true, count: recentlyPaid.length, bills: recentlyPaid, alreadyProcessed: true };
+        setCachedBulkPayment("misc-bulk", clientRequestId, replayPayload);
+        return res.json(replayPayload);
+      }
       return res.status(400).json({ error: "Tidak ada tagihan valid atau belum lunas yang dapat diproses." });
     }
 
     saveState();
-    persistEntities("miscBills", updatedBills).catch(err => console.error("Error persisting bulk paid miscBills to MySQL:", err));
-    res.json({ success: true, count: updatedBills.length, bills: updatedBills });
+    const persistRes = await persistEntities("miscBills", updatedBills);
+    if (!persistRes.success) {
+      console.error("Error persisting bulk paid miscBills to MySQL:", persistRes.error);
+    }
+
+    const responsePayload = { success: true, count: updatedBills.length, bills: updatedBills };
+    setCachedBulkPayment("misc-bulk", clientRequestId, responsePayload);
+    res.json(responsePayload);
   });
 
   // Cancel/Void a paid miscellaneous bill payment (revert to unpaid)
@@ -11544,10 +11660,23 @@ async function startServer() {
   });
 
   // Admin Bulk Manual SPP Payment (Batch Teller mode for 12 months or multiple bills)
-  app.post("/api/admin/pay-spp-bulk-manual", (req, res) => {
-    const { billIds } = req.body;
+  app.post("/api/admin/pay-spp-bulk-manual", async (req, res) => {
+    const { billIds, clientRequestId } = req.body || {};
     if (!Array.isArray(billIds) || billIds.length === 0) {
       return res.status(400).json({ error: "Daftar ID tagihan SPP tidak valid." });
+    }
+
+    const cached = getCachedBulkPayment("spp-bulk", clientRequestId);
+    if (cached) {
+      return res.json(cached);
+    }
+
+    await ensureMysqlHydratedForRequest(12000, false);
+
+    const normalizedBillIds = billIds.map((id: any) => String(id || "").trim()).filter(Boolean);
+    const hasMissingBill = normalizedBillIds.some((id: string) => !sppBills.some(b => b.id === id));
+    if (hasMissingBill) {
+      await ensureMysqlHydratedForRequest(12000, true);
     }
 
     const MONTH_MAP: Record<string, number> = {
@@ -11555,7 +11684,7 @@ async function startServer() {
       Juli: 6, Agustus: 7, September: 8, Oktober: 9, November: 10, Desember: 11
     };
 
-    const targetBills = sppBills.filter(b => billIds.includes(b.id));
+    const targetBills = sppBills.filter(b => normalizedBillIds.includes(b.id));
     if (targetBills.length === 0) {
       return res.status(404).json({ error: "Tagihan SPP tidak ditemukan." });
     }
@@ -11582,7 +11711,7 @@ async function startServer() {
 
     if (paidBills.length > 0) {
       const firstBill = paidBills[0];
-      const student = students.find(s => s.id === firstBill.studentId);
+      const student = students.find(s => s.id === firstBill.studentId || (firstBill.studentId && String(s.nis || "").trim() === String(firstBill.studentId).trim()));
       const totalAmount = paidBills.reduce((sum, b) => sum + b.amount, 0);
       const monthList = paidBills.map(b => `${b.month} ${b.year}`).join(", ");
 
@@ -11612,16 +11741,51 @@ async function startServer() {
       }
 
       saveState();
-      persistEntities("sppBills", paidBills).catch(err => console.error("Error persisting bulk paid sppBills to MySQL:", err));
+      const persistRes = await persistEntities("sppBills", paidBills);
+      if (!persistRes.success) {
+        console.error("Error persisting bulk paid sppBills to MySQL:", persistRes.error);
+      }
     }
 
-    res.json({ success: true, paidBills, count: paidBills.length });
+    const responsePayload = { success: true, paidBills, count: paidBills.length };
+    setCachedBulkPayment("spp-bulk", clientRequestId, responsePayload);
+    res.json(responsePayload);
   });
 
   // Admin Unified Cart Bulk Payment (Instant batch processing for SPP + Savings + Misc)
-  app.post("/api/admin/pay-cart-bulk", (req, res) => {
-    const { sppBillIds = [], miscBillIds = [], savingsDeposits = [] } = req.body;
-    
+  app.post("/api/admin/pay-cart-bulk", async (req, res) => {
+    const { sppBillIds = [], miscBillIds = [], savingsDeposits = [], clientRequestId } = req.body || {};
+
+    const cached = getCachedBulkPayment("cart-bulk", clientRequestId);
+    if (cached) {
+      return res.json(cached);
+    }
+
+    await ensureMysqlHydratedForRequest(12000, false);
+
+    const normalizedSppIds = Array.isArray(sppBillIds)
+      ? sppBillIds.map((id: any) => String(id || "").trim()).filter(Boolean)
+      : [];
+    const normalizedMiscIds = Array.isArray(miscBillIds)
+      ? miscBillIds.map((id: any) => String(id || "").trim()).filter(Boolean)
+      : [];
+    const normalizedSavings = Array.isArray(savingsDeposits) ? savingsDeposits : [];
+
+    const findStudentFlexible = (idOrNis: unknown) => {
+      const key = String(idOrNis || "").trim();
+      if (!key) return undefined;
+      return students.find(s => s.id === key || String(s.nis || "").trim() === key);
+    };
+
+    // Self-healing sync: if any requested bill or student is missing from RAM (e.g. multi-worker or recent restart), refresh from MySQL once
+    const hasMissingSpp = normalizedSppIds.some((id: string) => !sppBills.some(b => b.id === id));
+    const hasMissingMisc = normalizedMiscIds.some((id: string) => !miscBills.some(b => b.id === id));
+    const hasMissingStudent = normalizedSavings.some((item: any) => !findStudentFlexible(item?.studentId));
+
+    if (hasMissingSpp || hasMissingMisc || hasMissingStudent) {
+      await ensureMysqlHydratedForRequest(12000, true);
+    }
+
     const now = new Date();
     const nowIso = now.toISOString();
     const batchOrderId = `CART-BULK-${Date.now()}`;
@@ -11647,8 +11811,8 @@ async function startServer() {
     };
 
     // 1. Process SPP Bills
-    if (Array.isArray(sppBillIds) && sppBillIds.length > 0) {
-      const targetSppBills = sppBills.filter(b => sppBillIds.includes(b.id));
+    if (normalizedSppIds.length > 0) {
+      const targetSppBills = sppBills.filter(b => normalizedSppIds.includes(b.id));
       targetSppBills.sort((a, b) => {
         const aScore = a.year * 12 + (MONTH_MAP[a.month] || 0);
         const bScore = b.year * 12 + (MONTH_MAP[b.month] || 0);
@@ -11665,7 +11829,7 @@ async function startServer() {
         bill.paymentMethod = "Manual Teller (Kolektif)";
         bill.orderId = batchOrderId;
         paidSppBills.push(bill);
-        const student = students.find(s => s.id === bill.studentId);
+        const student = findStudentFlexible(bill.studentId);
         executedItems.push({
           name: `SPP Bulanan - ${bill.month} ${bill.year}`,
           amount: bill.amount,
@@ -11680,8 +11844,8 @@ async function startServer() {
     }
 
     // 2. Process Misc Bills
-    if (Array.isArray(miscBillIds) && miscBillIds.length > 0) {
-      const targetMiscBills = miscBills.filter(b => miscBillIds.includes(b.id));
+    if (normalizedMiscIds.length > 0) {
+      const targetMiscBills = miscBills.filter(b => normalizedMiscIds.includes(b.id));
       for (const bill of targetMiscBills) {
         if (bill.status === "paid") continue;
         bill.status = "paid";
@@ -11692,7 +11856,7 @@ async function startServer() {
         bill.paymentMethod = "Manual Teller (Kolektif)";
         bill.orderId = batchOrderId;
         paidMiscBills.push(bill);
-        const student = students.find(s => s.id === bill.studentId);
+        const student = findStudentFlexible(bill.studentId);
         executedItems.push({
           name: `Lain-lain: ${bill.title}`,
           amount: bill.amount,
@@ -11705,10 +11869,10 @@ async function startServer() {
     }
 
     // 3. Process Savings Deposits
-    if (Array.isArray(savingsDeposits) && savingsDeposits.length > 0) {
-      for (const item of savingsDeposits) {
-        const { studentId, amount, notes } = item;
-        const student = students.find(s => s.id === studentId);
+    if (normalizedSavings.length > 0) {
+      for (const item of normalizedSavings) {
+        const { studentId, amount, notes } = item || {};
+        const student = findStudentFlexible(studentId);
         const valAmount = Number(amount);
         if (student && !isNaN(valAmount) && valAmount > 0) {
           student.savingsBalance = (Number(student.savingsBalance) || 0) + valAmount;
@@ -11717,7 +11881,7 @@ async function startServer() {
           }
           const transaction: SavingsTransaction = {
             id: `sav-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
-            studentId,
+            studentId: student.id,
             type: "deposit",
             amount: valAmount,
             status: "success",
@@ -11732,7 +11896,7 @@ async function startServer() {
             amount: valAmount,
             desc: `Siswa: ${student.name} • Memo: "${notes || "Setoran"}"`,
             type: "savings_deposit",
-            studentId,
+            studentId: student.id,
             balanceAfter: student.savingsBalance
           });
         }
@@ -11753,7 +11917,7 @@ async function startServer() {
       }
 
       itemsByStudent.forEach((studentItems, sid) => {
-        const st = students.find(s => s.id === sid);
+        const st = findStudentFlexible(sid);
         const stTotal = studentItems.reduce((sum, it) => sum + it.amount, 0);
         const hasSpp = studentItems.some(it => it.type === "spp");
         const hasMisc = studentItems.some(it => it.type === "misc");
@@ -11778,20 +11942,54 @@ async function startServer() {
       });
 
       saveState();
+      // Persist sequentially using a single pooled connection flow to avoid exhausting shared MySQL connections
       if (paidSppBills.length > 0) {
-        persistEntities("sppBills", paidSppBills).catch(err => console.error("Error persisting cart sppBills to MySQL:", err));
+        const r = await persistEntities("sppBills", paidSppBills);
+        if (!r.success) console.error("Error persisting cart sppBills to MySQL:", r.error);
       }
       if (paidMiscBills.length > 0) {
-        persistEntities("miscBills", paidMiscBills).catch(err => console.error("Error persisting cart miscBills to MySQL:", err));
+        const r = await persistEntities("miscBills", paidMiscBills);
+        if (!r.success) console.error("Error persisting cart miscBills to MySQL:", r.error);
       }
       if (newSavingsTxs.length > 0) {
-        persistEntities("savingsTransactions", newSavingsTxs).catch(err => console.error("Error persisting cart savings to MySQL:", err));
+        const r = await persistEntities("savingsTransactions", newSavingsTxs);
+        if (!r.success) console.error("Error persisting cart savings to MySQL:", r.error);
       }
       if (affectedStudents.length > 0) {
-        persistEntities("students", affectedStudents).catch(err => console.error("Error persisting cart students to MySQL:", err));
+        const r = await persistEntities("students", affectedStudents);
+        if (!r.success) console.error("Error persisting cart students to MySQL:", r.error);
       }
 
-      return res.json({ success: true, executedItems, totalAmount, orderId: batchOrderId, affectedStudents });
+      const responsePayload = { success: true, executedItems, totalAmount, orderId: batchOrderId, affectedStudents };
+      setCachedBulkPayment("cart-bulk", clientRequestId, responsePayload);
+      return res.json(responsePayload);
+    }
+
+    // Idempotent guard: if this is a retry right after bills were already marked paid within the last 2 minutes
+    if (normalizedSavings.length === 0) {
+      const recentlyPaidSpp = normalizedSppIds
+        .map((id: string) => sppBills.find(b => b.id === id))
+        .filter((b): b is SppBill => !!b && b.status === "paid" && !!b.paidAt && (Date.now() - new Date(b.paidAt).getTime()) < 120000);
+      const recentlyPaidMisc = normalizedMiscIds
+        .map((id: string) => miscBills.find(b => b.id === id))
+        .filter((b): b is MiscBill => !!b && b.status === "paid" && !!b.paidAt && (Date.now() - new Date(b.paidAt).getTime()) < 120000);
+
+      if (recentlyPaidSpp.length > 0 || recentlyPaidMisc.length > 0) {
+        const replayOrderId = recentlyPaidSpp[0]?.orderId || recentlyPaidMisc[0]?.orderId || batchOrderId;
+        const replayTotal =
+          recentlyPaidSpp.reduce((s, b) => s + Number(b.amount || 0), 0) +
+          recentlyPaidMisc.reduce((s, b) => s + Number(b.amount || 0), 0);
+        const replayPayload = {
+          success: true,
+          executedItems: [],
+          totalAmount: replayTotal,
+          orderId: replayOrderId,
+          affectedStudents: [],
+          alreadyProcessed: true
+        };
+        setCachedBulkPayment("cart-bulk", clientRequestId, replayPayload);
+        return res.json(replayPayload);
+      }
     }
 
     return res.status(400).json({ error: "Tidak ada item transaksi valid yang diproses." });
@@ -16126,12 +16324,12 @@ Petunjuk Ekstraksi:
   // Auto-absent journal generation is only triggered manually when requested by curriculum admin
 
 
-  // Periodic background synchronization of all Admin Panel & role configs from MySQL (keeps Dev and Public instances 100% in sync)
+  // Periodic background synchronization of all Admin Panel & role configs from MySQL (keeps Dev and Public instances in sync without over-polling shared hosting)
   setInterval(() => {
     if (isMysqlHydrated) {
       refreshConfigsFromMysql().catch(() => {});
     }
-  }, 15000);
+  }, 60000);
 
   // Start background auto-backup engine checks
   setInterval(async () => {

@@ -3634,14 +3634,16 @@ Berikan Laporan Hasil Rekonsiliasi dan Validasi yang jelas, tegas, dan terstrukt
     const rawMiscIds: any[] = Array.isArray(miscBillIds) ? miscBillIds : [];
     const rawSavings: any[] = Array.isArray(savingsDeposits) ? savingsDeposits : [];
 
-    // Filter SPP bills
-    const selectedSpp = sppBills.filter(b => 
-      rawSppIds.includes(b.id) || (rawBillIds.includes(b.id) && !b.id.startsWith("misc-") && !b.id.startsWith("sav-"))
+    // Filter unpaid SPP bills
+    const selectedSpp = sppBills.filter(b =>
+      b.status !== "paid" && b.status !== "waived" &&
+      (rawSppIds.includes(b.id) || (rawBillIds.includes(b.id) && !b.id.startsWith("misc-") && !b.id.startsWith("sav-")))
     );
 
-    // Filter Misc bills
-    const selectedMisc = miscBills.filter(m => 
-      rawMiscIds.includes(m.id) || (rawBillIds.includes(m.id) && (m.id.startsWith("misc-") || miscBills.some(x => x.id === m.id)))
+    // Filter unpaid Misc bills
+    const selectedMisc = miscBills.filter(m =>
+      m.status !== "paid" &&
+      (rawMiscIds.includes(m.id) || (rawBillIds.includes(m.id) && (m.id.startsWith("misc-") || miscBills.some(x => x.id === m.id))))
     );
 
     // Extract Savings deposits from savingsDeposits AND from billIds strings (e.g. savings-deposit-timestamp-amount)
@@ -3649,7 +3651,7 @@ Berikan Laporan Hasil Rekonsiliasi dan Validasi yang jelas, tegas, dan terstrukt
 
     if (rawSavings.length > 0) {
       rawSavings.forEach((sav: any) => {
-        const val = typeof sav === "object" ? Number(sav.amount) : Number(sav);
+        const val = Math.round(typeof sav === "object" ? Number(sav.amount) : Number(sav));
         if (!isNaN(val) && val > 0) {
           selectedSavings.push({
             studentId: sav.studentId || reqStudentId,
@@ -3664,7 +3666,7 @@ Berikan Laporan Hasil Rekonsiliasi dan Validasi yang jelas, tegas, dan terstrukt
       if (typeof item === "string" && (item.startsWith("savings-deposit-") || item.startsWith("sav-deposit-") || item.startsWith("cart-savings-"))) {
         const parts = item.split("-");
         const lastPart = parts[parts.length - 1];
-        const val = Number(lastPart);
+        const val = Math.round(Number(lastPart));
         if (!isNaN(val) && val > 0) {
           selectedSavings.push({
             studentId: reqStudentId,
@@ -3688,11 +3690,32 @@ Berikan Laporan Hasil Rekonsiliasi dan Validasi yang jelas, tegas, dan terstrukt
       return res.status(404).json({ error: "Data siswa tidak ditemukan." });
     }
 
-    const totalAmount = selectedSpp.reduce((sum, b) => sum + Number(b.amount || 0), 0) +
-                        selectedMisc.reduce((sum, m) => sum + Number(m.amount || 0), 0) +
-                        selectedSavings.reduce((sum, s) => sum + Number(s.amount || 0), 0);
+    const itemDetails: any[] = [];
+    selectedSpp.forEach(b => {
+      const price = Math.max(0, Math.round(Number(b.amount || 0)));
+      if (price > 0) {
+        itemDetails.push({ id: b.id.slice(0, 45), price, quantity: 1, name: `SPP ${b.month} ${b.year}`.slice(0, 45) });
+      }
+    });
+    selectedMisc.forEach(m => {
+      const price = Math.max(0, Math.round(Number(m.amount || 0)));
+      if (price > 0) {
+        itemDetails.push({ id: m.id.slice(0, 45), price, quantity: 1, name: m.title.slice(0, 45) });
+      }
+    });
+    selectedSavings.forEach((s, idx) => {
+      const price = Math.max(0, Math.round(Number(s.amount || 0)));
+      if (price > 0) {
+        itemDetails.push({ id: `SAV-${Date.now()}-${idx}`.slice(0, 45), price, quantity: 1, name: (s.notes || "Setoran Tabungan").slice(0, 45) });
+      }
+    });
 
-    const itemCount = selectedSpp.length + selectedMisc.length + selectedSavings.length;
+    const totalAmount = itemDetails.reduce((sum, item) => sum + item.price * item.quantity, 0);
+    if (totalAmount <= 0) {
+      return res.status(400).json({ error: "Total nominal transaksi harus lebih dari Rp 0." });
+    }
+
+    const itemCount = itemDetails.length;
 
     const studentNis = (student.nis ? String(student.nis).trim() : student.id.replace(/^std-/, '')).replace(/[^a-zA-Z0-9]/g, '');
     let orderId = `CART-${studentNis}-${Date.now()}`;
@@ -3720,9 +3743,9 @@ Berikan Laporan Hasil Rekonsiliasi dan Validasi yang jelas, tegas, dan terstrukt
 
     saveState();
     if (persistEntities) {
-      if (selectedSpp.length > 0) persistEntities("sppBills", selectedSpp).catch(() => {});
-      if (selectedMisc.length > 0) persistEntities("miscBills", selectedMisc).catch(() => {});
-      if (createdCartSavings.length > 0) persistEntities("savingsTransactions", createdCartSavings).catch(() => {});
+      if (selectedSpp.length > 0) await persistEntities("sppBills", selectedSpp).catch(() => {});
+      if (selectedMisc.length > 0) await persistEntities("miscBills", selectedMisc).catch(() => {});
+      if (createdCartSavings.length > 0) await persistEntities("savingsTransactions", createdCartSavings).catch(() => {});
     }
     if (student && student.id) {
       scheduleStudentAutoReconcileQueue(student.id, orderId);
@@ -3746,17 +3769,6 @@ Berikan Laporan Hasil Rekonsiliasi dan Validasi yang jelas, tegas, dan terstrukt
       const url = midtransConfig.isProduction 
         ? "https://app.midtrans.com/snap/v1/transactions" 
         : "https://app.sandbox.midtrans.com/snap/v1/transactions";
-
-      const itemDetails: any[] = [];
-      selectedSpp.forEach(b => {
-        itemDetails.push({ id: b.id.slice(0, 45), price: b.amount, quantity: 1, name: `SPP ${b.month} ${b.year}`.slice(0, 45) });
-      });
-      selectedMisc.forEach(m => {
-        itemDetails.push({ id: m.id.slice(0, 45), price: m.amount, quantity: 1, name: m.title.slice(0, 45) });
-      });
-      selectedSavings.forEach((s, idx) => {
-        itemDetails.push({ id: `SAV-${Date.now()}-${idx}`.slice(0, 45), price: s.amount, quantity: 1, name: (s.notes || "Setoran Tabungan").slice(0, 45) });
-      });
 
       const payload = {
         transaction_details: { order_id: orderId, gross_amount: totalAmount },

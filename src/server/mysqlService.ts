@@ -159,13 +159,13 @@ export function getSharedPool(overrideConfig?: Partial<MysqlDatabaseConfig>): my
       password: cfg.password || '',
       database: cfg.database,
       waitForConnections: true,
-      // Balanced connection pool for concurrent exam sessions on shared hosting
-      connectionLimit: 8,
-      maxIdle: 4,
+      // Balanced connection pool for shared hosting (reuses 1-2 warm sockets to preserve max_connections_per_hour quota)
+      connectionLimit: 5,
+      maxIdle: 2,
       queueLimit: 0,
-      idleTimeout: 45000, // 45s idle socket retirement (below shared hosting MySQL wait_timeout to prevent stale ECONNRESET sockets)
+      idleTimeout: 180000, // 3 minutes warm socket reuse (prevents constant disconnect/reconnect churn)
       enableKeepAlive: true,
-      keepAliveInitialDelay: 15000,
+      keepAliveInitialDelay: 20000,
       connectTimeout: cfg.connectTimeout || 10000,
       charset: cfg.charset || 'utf8mb4',
       multipleStatements: true,
@@ -184,8 +184,27 @@ export function closeSharedPool(): void {
   }
 }
 
-function isTransientMysqlConnectionError(err: any): boolean {
+let hourlyLimitCooldownUntil = 0;
+
+export function isMysqlHourlyLimitCooldownActive(): boolean {
+  return Date.now() < hourlyLimitCooldownUntil;
+}
+
+function isHourlyLimitError(err: any): boolean {
   if (!err) return false;
+  const code = String(err.code || '').toUpperCase();
+  const msg = String(err.message || err || '').toLowerCase();
+  return code === 'ER_USER_LIMIT_REACHED' || msg.includes('max_connections_per_hour') || msg.includes('max_user_connections');
+}
+
+function noteMysqlError(err: any): void {
+  if (isHourlyLimitError(err)) {
+    hourlyLimitCooldownUntil = Date.now() + 180000; // 3-minute cooldown for non-critical background checks
+  }
+}
+
+function isTransientMysqlConnectionError(err: any): boolean {
+  if (!err || isHourlyLimitError(err)) return false;
   const code = String(err.code || '').toUpperCase();
   const msg = String(err.message || err || '').toLowerCase();
   return (
@@ -204,104 +223,196 @@ function isTransientMysqlConnectionError(err: any): boolean {
   );
 }
 
+function releaseOrDestroyConnection(connection: mysql.PoolConnection | null, shouldDestroy: boolean): void {
+  if (!connection) return;
+  if (shouldDestroy) {
+    try {
+      connection.destroy();
+    } catch {
+      try { connection.release(); } catch {}
+    }
+  } else {
+    try {
+      connection.release();
+    } catch {}
+  }
+}
+
+// Short-TTL read-only cache for app_configs (15s) to prevent redundant MySQL queries on concurrent GETs.
+// Every write still goes 100% directly to MySQL first and immediately updates/invalidates this cache.
+const CONFIG_CACHE_TTL_MS = 15000;
+const configReadCache = new Map<string, { value: any; expiresAt: number }>();
+let allConfigsCache: { value: Record<string, any>; expiresAt: number } | null = null;
+
+function invalidateConfigCache(configId?: string): void {
+  allConfigsCache = null;
+  if (configId) {
+    configReadCache.delete(configId);
+  } else {
+    configReadCache.clear();
+  }
+}
+
 // Backward-compatibility wrapper for pool creation
 function createPool(overrideConfig?: Partial<MysqlDatabaseConfig>) {
   return getSharedPool(overrideConfig);
 }
 
-// Save or update an individual configuration into the app_configs MySQL table
+// Save or update an individual configuration directly into the app_configs MySQL table
 export async function saveConfigToMysql(configId: string, data: any, overrideConfig?: Partial<MysqlDatabaseConfig>): Promise<boolean> {
-  const pool = getSharedPool(overrideConfig);
-  let connection: mysql.PoolConnection | null = null;
   if (data && typeof data === 'object' && !Array.isArray(data)) {
     for (const k of Object.keys(data)) {
       if (/^\d+$/.test(k)) delete data[k];
     }
   }
   const jsonStr = typeof data === 'string' ? data : JSON.stringify(data);
-  try {
-    connection = await pool.getConnection();
+
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const pool = getSharedPool(overrideConfig);
+    let connection: mysql.PoolConnection | null = null;
+    let shouldDestroy = false;
     try {
-      await connection.query(`
-        INSERT INTO \`app_configs\` (\`id\`, \`data\`)
-        VALUES (?, ?)
-        ON DUPLICATE KEY UPDATE \`data\` = VALUES(\`data\`), \`updated_at\` = CURRENT_TIMESTAMP
-      `, [configId, jsonStr]);
-    } catch (innerErr: any) {
-      if (innerErr && innerErr.code === 'ER_NO_SUCH_TABLE') {
-        await connection.query(`
-          CREATE TABLE IF NOT EXISTS \`app_configs\` (
-            \`id\` VARCHAR(64) NOT NULL,
-            \`data\` LONGTEXT NOT NULL,
-            \`updated_at\` TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
-            PRIMARY KEY (\`id\`)
-          ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
-        `);
+      connection = await pool.getConnection();
+      try {
         await connection.query(`
           INSERT INTO \`app_configs\` (\`id\`, \`data\`)
           VALUES (?, ?)
           ON DUPLICATE KEY UPDATE \`data\` = VALUES(\`data\`), \`updated_at\` = CURRENT_TIMESTAMP
         `, [configId, jsonStr]);
-      } else {
-        throw innerErr;
+      } catch (innerErr: any) {
+        if (innerErr && innerErr.code === 'ER_NO_SUCH_TABLE') {
+          await connection.query(`
+            CREATE TABLE IF NOT EXISTS \`app_configs\` (
+              \`id\` VARCHAR(64) NOT NULL,
+              \`data\` LONGTEXT NOT NULL,
+              \`updated_at\` TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+              PRIMARY KEY (\`id\`)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+          `);
+          await connection.query(`
+            INSERT INTO \`app_configs\` (\`id\`, \`data\`)
+            VALUES (?, ?)
+            ON DUPLICATE KEY UPDATE \`data\` = VALUES(\`data\`), \`updated_at\` = CURRENT_TIMESTAMP
+          `, [configId, jsonStr]);
+        } else {
+          throw innerErr;
+        }
       }
+      if (!overrideConfig) {
+        invalidateConfigCache(configId);
+        configReadCache.set(configId, { value: data, expiresAt: Date.now() + CONFIG_CACHE_TTL_MS });
+      }
+      return true;
+    } catch (err: any) {
+      noteMysqlError(err);
+      shouldDestroy = isTransientMysqlConnectionError(err);
+      if (shouldDestroy && attempt === 0) {
+        releaseOrDestroyConnection(connection, true);
+        connection = null;
+        await new Promise((resolve) => setTimeout(resolve, 150));
+        continue;
+      }
+      console.warn(`[MySQL Config Sync] Gagal menyimpan config "${configId}" ke MySQL:`, err.message || err);
+      return false;
+    } finally {
+      releaseOrDestroyConnection(connection, shouldDestroy);
     }
-    return true;
-  } catch (err: any) {
-    console.warn(`[MySQL Config Sync] Gagal menyimpan config "${configId}" ke MySQL:`, err.message || err);
-    return false;
-  } finally {
-    if (connection) connection.release();
-    // Do NOT end pool here - persistent connection pooling reuses the connection!
   }
+  return false;
 }
 
-// Retrieve an individual configuration from the app_configs MySQL table
+// Retrieve an individual configuration from the app_configs MySQL table (with 15s read cache & dead-socket recovery)
 export async function getConfigFromMysql<T = any>(configId: string, overrideConfig?: Partial<MysqlDatabaseConfig>): Promise<T | null> {
-  const pool = getSharedPool(overrideConfig);
-  let connection: mysql.PoolConnection | null = null;
-  try {
-    connection = await pool.getConnection();
-    const [rows]: any = await connection.query("SELECT `data` FROM `app_configs` WHERE `id` = ?", [configId]);
-    if (rows && rows.length > 0 && rows[0].data) {
-      const raw = rows[0].data;
-      return typeof raw === 'string' ? JSON.parse(raw) : raw;
+  if (!overrideConfig) {
+    const cached = configReadCache.get(configId);
+    if (cached && Date.now() < cached.expiresAt) {
+      return cached.value as T;
     }
-    return null;
-  } catch (err: any) {
-    console.warn(`[MySQL Config Fetch] Gagal mengambil config "${configId}" dari MySQL:`, err.message || err);
-    return null;
-  } finally {
-    if (connection) connection.release();
   }
+
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const pool = getSharedPool(overrideConfig);
+    let connection: mysql.PoolConnection | null = null;
+    let shouldDestroy = false;
+    try {
+      connection = await pool.getConnection();
+      const [rows]: any = await connection.query("SELECT `data` FROM `app_configs` WHERE `id` = ?", [configId]);
+      if (rows && rows.length > 0 && rows[0].data) {
+        const raw = rows[0].data;
+        const parsed = typeof raw === 'string' ? JSON.parse(raw) : raw;
+        if (!overrideConfig) {
+          configReadCache.set(configId, { value: parsed, expiresAt: Date.now() + CONFIG_CACHE_TTL_MS });
+        }
+        return parsed;
+      }
+      return null;
+    } catch (err: any) {
+      noteMysqlError(err);
+      shouldDestroy = isTransientMysqlConnectionError(err);
+      if (shouldDestroy && attempt === 0) {
+        releaseOrDestroyConnection(connection, true);
+        connection = null;
+        await new Promise((resolve) => setTimeout(resolve, 150));
+        continue;
+      }
+      console.warn(`[MySQL Config Fetch] Gagal mengambil config "${configId}" dari MySQL:`, err.message || err);
+      return null;
+    } finally {
+      releaseOrDestroyConnection(connection, shouldDestroy);
+    }
+  }
+  return null;
 }
 
 // Retrieve all configurations from the app_configs MySQL table in a single query
 export async function getAllConfigsFromMysql(overrideConfig?: Partial<MysqlDatabaseConfig>): Promise<Record<string, any> | null> {
-  const pool = getSharedPool(overrideConfig);
-  let connection: mysql.PoolConnection | null = null;
-  try {
-    connection = await pool.getConnection();
-    const [rows]: any = await connection.query("SELECT `id`, `data` FROM `app_configs`");
-    const result: Record<string, any> = {};
-    if (Array.isArray(rows)) {
-      for (const r of rows) {
-        if (r && r.id && r.data !== undefined && r.data !== null) {
-          try {
-            result[r.id] = typeof r.data === 'string' ? JSON.parse(r.data) : r.data;
-          } catch (_) {
-            result[r.id] = r.data;
+  if (!overrideConfig && allConfigsCache && Date.now() < allConfigsCache.expiresAt) {
+    return allConfigsCache.value;
+  }
+
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const pool = getSharedPool(overrideConfig);
+    let connection: mysql.PoolConnection | null = null;
+    let shouldDestroy = false;
+    try {
+      connection = await pool.getConnection();
+      const [rows]: any = await connection.query("SELECT `id`, `data` FROM `app_configs`");
+      const result: Record<string, any> = {};
+      const expiresAt = Date.now() + CONFIG_CACHE_TTL_MS;
+      if (Array.isArray(rows)) {
+        for (const r of rows) {
+          if (r && r.id && r.data !== undefined && r.data !== null) {
+            try {
+              result[r.id] = typeof r.data === 'string' ? JSON.parse(r.data) : r.data;
+            } catch (_) {
+              result[r.id] = r.data;
+            }
+            if (!overrideConfig) {
+              configReadCache.set(r.id, { value: result[r.id], expiresAt });
+            }
           }
         }
       }
+      if (!overrideConfig) {
+        allConfigsCache = { value: result, expiresAt };
+      }
+      return result;
+    } catch (err: any) {
+      noteMysqlError(err);
+      shouldDestroy = isTransientMysqlConnectionError(err);
+      if (shouldDestroy && attempt === 0) {
+        releaseOrDestroyConnection(connection, true);
+        connection = null;
+        await new Promise((resolve) => setTimeout(resolve, 150));
+        continue;
+      }
+      console.warn(`[MySQL All Configs Fetch] Gagal mengambil seluruh config dari MySQL:`, err.message || err);
+      return null;
+    } finally {
+      releaseOrDestroyConnection(connection, shouldDestroy);
     }
-    return result;
-  } catch (err: any) {
-    console.warn(`[MySQL All Configs Fetch] Gagal mengambil seluruh config dari MySQL:`, err.message || err);
-    return null;
-  } finally {
-    if (connection) connection.release();
   }
+  return null;
 }
 
 // Save or update multiple configurations into the app_configs MySQL table in a SINGLE query
@@ -309,6 +420,7 @@ export async function saveConfigsBatchToMysql(configs: { id: string; data: any }
   if (!Array.isArray(configs) || configs.length === 0) return true;
   const pool = getSharedPool(overrideConfig);
   let connection: mysql.PoolConnection | null = null;
+  let shouldDestroy = false;
   try {
     connection = await pool.getConnection();
     await connection.query(`
@@ -326,13 +438,17 @@ export async function saveConfigsBatchToMysql(configs: { id: string; data: any }
       VALUES ?
       ON DUPLICATE KEY UPDATE \`data\` = VALUES(\`data\`)
     `, [values]);
+    if (!overrideConfig) {
+      invalidateConfigCache();
+    }
     return true;
   } catch (err: any) {
+    noteMysqlError(err);
+    shouldDestroy = isTransientMysqlConnectionError(err);
     console.warn(`[MySQL Config Batch Sync] Gagal menyimpan batch configs ke MySQL:`, err.message || err);
     return false;
   } finally {
-    if (connection) connection.release();
-    // Do NOT end pool here - reuse connection
+    releaseOrDestroyConnection(connection, shouldDestroy);
   }
 }
 
@@ -388,76 +504,92 @@ export async function testMysqlConnection(customConfig?: Partial<MysqlDatabaseCo
     };
   }
 
-  let connection: mysql.PoolConnection | null = null;
-  const pool = getSharedPool(cfgToUse);
+  for (let attempt = 0; attempt < 2; attempt++) {
+    let connection: mysql.PoolConnection | null = null;
+    let shouldDestroy = false;
+    const pool = getSharedPool(cfgToUse);
 
-  try {
-    connection = await pool.getConnection();
-    const pingMs = Date.now() - startTime;
-
-    // Query version, current database, server time
-    const [verRows]: any = await connection.query('SELECT VERSION() as version, DATABASE() as current_db, NOW() as server_time');
-    const serverVersion = verRows?.[0]?.version || 'MySQL / MariaDB';
-    const databaseName = verRows?.[0]?.current_db || cfgToUse.database;
-    const serverTime = verRows?.[0]?.server_time ? new Date(verRows[0].server_time).toLocaleString('id-ID') : new Date().toLocaleString('id-ID');
-
-    // Query existing tables
-    const [tableRows]: any = await connection.query('SHOW TABLES');
-    const tables: string[] = tableRows.map((r: any) => Object.values(r)[0] as string);
-
-    // Update status
-    currentConfig.status = 'connected';
-    currentConfig.lastConnectedAt = new Date().toISOString();
     try {
-      fs.writeFileSync(CONFIG_FILE, JSON.stringify(currentConfig, null, 2), 'utf-8');
-    } catch {}
+      connection = await pool.getConnection();
+      const pingMs = Date.now() - startTime;
 
-    return {
-      success: true,
-      message: `Koneksi ke MySQL database "${databaseName}" via phpMyAdmin/Server berhasil terhubung!`,
-      pingMs,
-      serverVersion,
-      databaseName,
-      serverTime,
-      tablesCount: tables.length,
-      tables
-    };
-  } catch (err: any) {
-    const pingMs = Date.now() - startTime;
-    currentConfig.status = 'error';
-    try {
-      fs.writeFileSync(CONFIG_FILE, JSON.stringify(currentConfig, null, 2), 'utf-8');
-    } catch {}
+      // Query version, current database, server time
+      const [verRows]: any = await connection.query('SELECT VERSION() as version, DATABASE() as current_db, NOW() as server_time');
+      const serverVersion = verRows?.[0]?.version || 'MySQL / MariaDB';
+      const databaseName = verRows?.[0]?.current_db || cfgToUse.database;
+      const serverTime = verRows?.[0]?.server_time ? new Date(verRows[0].server_time).toLocaleString('id-ID') : new Date().toLocaleString('id-ID');
 
-    let hint = 'Pastikan server database MySQL aktif dan dapat diakses dari host ini.';
-    const code = err.code || '';
-    const errMessage = err.message || 'Gagal tersambung ke database.';
+      // Query existing tables
+      const [tableRows]: any = await connection.query('SHOW TABLES');
+      const tables: string[] = tableRows.map((r: any) => Object.values(r)[0] as string);
 
-    if (code === 'ER_USER_LIMIT_REACHED' || errMessage.includes('max_connections_per_hour')) {
-      hint = `Batas koneksi per jam MySQL pada hosting Hostinger/cPanel telah tercapai (max_connections_per_hour = 500).\n\nSOLUSI CEPAT:\n1. Buat MySQL User baru di Hostinger hPanel (misal: ${cfgToUse.user}_2) dan berikan All Privileges ke database "${cfgToUse.database}", lalu ubah nama User di form ini agar langsung aktif tanpa menunggu!\n2. ATAU tunggu sekitar 30–60 menit hingga server hosting mereset hitungan kuota jamannya.\n\nSistem saat ini telah dioptimalkan dengan Persistent Connection Pooling (Connection Reuse) sehingga ke depannya tidak akan lagi memboroskan koneksi.`;
-    } else if (code === 'ECONNREFUSED') {
-      hint = `Tidak dapat terhubung ke ${cfgToUse.host}:${cfgToUse.port}. Pastikan service MySQL/MariaDB aktif di XAMPP/cPanel/VPS dan port 3306 terbuka.`;
-    } else if (code === 'ER_ACCESS_DENIED_ERROR') {
-      hint = `Akses ditolak untuk user "${cfgToUse.user}". Pastikan kata sandi (password) dan hak akses (Privileges) user di phpMyAdmin sudah benar.`;
-    } else if (code === 'ER_BAD_DB_ERROR') {
-      hint = `Database "${cfgToUse.database}" tidak ditemukan di server MySQL. Silakan buat database terlebih dahulu di menu phpMyAdmin / cPanel MySQL Databases.`;
-    } else if (code === 'ETIMEDOUT' || code === 'EHOSTUNREACH') {
-      hint = `Koneksi timeout. Jika menggunakan hosting remote (cPanel/Hostinger/VPS), pastikan menu "Remote MySQL" di cPanel sudah menambahkan wildcard '%' atau IP server ini.`;
+      // Update status
+      currentConfig.status = 'connected';
+      currentConfig.lastConnectedAt = new Date().toISOString();
+      try {
+        fs.writeFileSync(CONFIG_FILE, JSON.stringify(currentConfig, null, 2), 'utf-8');
+      } catch {}
+
+      return {
+        success: true,
+        message: `Koneksi ke MySQL database "${databaseName}" via phpMyAdmin/Server berhasil terhubung!`,
+        pingMs,
+        serverVersion,
+        databaseName,
+        serverTime,
+        tablesCount: tables.length,
+        tables
+      };
+    } catch (err: any) {
+      noteMysqlError(err);
+      shouldDestroy = isTransientMysqlConnectionError(err);
+      if (shouldDestroy && attempt === 0) {
+        releaseOrDestroyConnection(connection, true);
+        connection = null;
+        await new Promise((resolve) => setTimeout(resolve, 150));
+        continue;
+      }
+
+      const pingMs = Date.now() - startTime;
+      currentConfig.status = 'error';
+      try {
+        fs.writeFileSync(CONFIG_FILE, JSON.stringify(currentConfig, null, 2), 'utf-8');
+      } catch {}
+
+      let hint = 'Pastikan server database MySQL aktif dan dapat diakses dari host ini.';
+      const code = err.code || '';
+      const errMessage = err.message || 'Gagal tersambung ke database.';
+
+      if (code === 'ER_USER_LIMIT_REACHED' || errMessage.includes('max_connections_per_hour')) {
+        hint = `Batas koneksi per jam MySQL pada hosting Hostinger/cPanel telah tercapai (max_connections_per_hour = 500).\n\nSOLUSI CEPAT:\n1. Buat MySQL User baru di Hostinger hPanel (misal: ${cfgToUse.user}_2) dan berikan All Privileges ke database "${cfgToUse.database}", lalu ubah nama User di form ini agar langsung aktif tanpa menunggu!\n2. ATAU tunggu sekitar 30–60 menit hingga server hosting mereset hitungan kuota jamannya.\n\nSistem saat ini telah dioptimalkan dengan Persistent Connection Pooling (Connection Reuse) sehingga ke depannya tidak akan lagi memboroskan koneksi.`;
+      } else if (code === 'ECONNREFUSED') {
+        hint = `Tidak dapat terhubung ke ${cfgToUse.host}:${cfgToUse.port}. Pastikan service MySQL/MariaDB aktif di XAMPP/cPanel/VPS dan port 3306 terbuka.`;
+      } else if (code === 'ER_ACCESS_DENIED_ERROR') {
+        hint = `Akses ditolak untuk user "${cfgToUse.user}". Pastikan kata sandi (password) dan hak akses (Privileges) user di phpMyAdmin sudah benar.`;
+      } else if (code === 'ER_BAD_DB_ERROR') {
+        hint = `Database "${cfgToUse.database}" tidak ditemukan di server MySQL. Silakan buat database terlebih dahulu di menu phpMyAdmin / cPanel MySQL Databases.`;
+      } else if (code === 'ETIMEDOUT' || code === 'EHOSTUNREACH') {
+        hint = `Koneksi timeout. Jika menggunakan hosting remote (cPanel/Hostinger/VPS), pastikan menu "Remote MySQL" di cPanel sudah menambahkan wildcard '%' atau IP server ini.`;
+      }
+
+      return {
+        success: false,
+        message: `Gagal terhubung ke MySQL (${code || 'ERROR'})`,
+        error: errMessage,
+        pingMs,
+        hint
+      };
+    } finally {
+      releaseOrDestroyConnection(connection, shouldDestroy);
     }
-
-    return {
-      success: false,
-      message: `Gagal terhubung ke MySQL (${code || 'ERROR'})`,
-      error: errMessage,
-      pingMs,
-      hint
-    };
-  } finally {
-    if (connection) {
-      connection.release();
-    }
-    // Do NOT end pool here - persistent connection pooling reuses the connection!
   }
+
+  return {
+    success: false,
+    message: 'Gagal terhubung ke MySQL',
+    error: 'Tidak dapat memperoleh koneksi database.',
+    pingMs: Date.now() - startTime
+  };
 }
 
 // SQL Table Schemas covering all 26+ collections and application data
@@ -1955,7 +2087,7 @@ export async function getAllSpmbCandidatesFromMysql(): Promise<any[]> {
   }
 }
 
-// Pull / Import all live data from MySQL database into application state
+// Pull / Import all live data from MySQL database into application state (with automatic dead-socket retry)
 export async function pullDataFromMysql(): Promise<{
   success: boolean;
   message: string;
@@ -1964,9 +2096,43 @@ export async function pullDataFromMysql(): Promise<{
   error?: string;
   durationMs?: number;
 }> {
+  const firstRes = await pullDataFromMysqlOnce();
+  if (!firstRes.success && firstRes.transient) {
+    console.warn(`[MySQL Pull Retry] Soket koneksi terputus sementara (${firstRes.error}), mencoba ulang dengan soket baru...`);
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    const retryRes = await pullDataFromMysqlOnce();
+    return {
+      success: retryRes.success,
+      message: retryRes.message,
+      data: retryRes.data,
+      counts: retryRes.counts,
+      error: retryRes.error,
+      durationMs: retryRes.durationMs
+    };
+  }
+  return {
+    success: firstRes.success,
+    message: firstRes.message,
+    data: firstRes.data,
+    counts: firstRes.counts,
+    error: firstRes.error,
+    durationMs: firstRes.durationMs
+  };
+}
+
+async function pullDataFromMysqlOnce(): Promise<{
+  success: boolean;
+  message: string;
+  data?: any;
+  counts?: Record<string, number>;
+  error?: string;
+  durationMs?: number;
+  transient?: boolean;
+}> {
   const startTime = Date.now();
   const pool = createPool();
   let connection: mysql.PoolConnection | null = null;
+  let shouldDestroy = false;
 
   try {
     connection = await pool.getConnection();
@@ -2710,14 +2876,17 @@ export async function pullDataFromMysql(): Promise<{
       durationMs
     };
   } catch (err: any) {
+    noteMysqlError(err);
+    shouldDestroy = isTransientMysqlConnectionError(err);
     return {
       success: false,
       message: 'Gagal menarik data dari database MySQL.',
       error: err.message || 'Kesalahan koneksi / query MySQL',
-      durationMs: Date.now() - startTime
+      durationMs: Date.now() - startTime,
+      transient: shouldDestroy
     };
   } finally {
-    if (connection) connection.release();
+    releaseOrDestroyConnection(connection, shouldDestroy);
   }
 }
 
@@ -3044,16 +3213,15 @@ export async function ensureAllMysqlTablesExist(): Promise<{ success: boolean; m
   }
 }
 
-// Direct single entity save / upsert into MySQL table with automatic reconnect retry on transient socket drop
+// Direct single entity save / upsert into MySQL table with dead-socket recovery (never resets healthy pooled sockets)
 export async function directSaveEntityToMysql(entityType: string, data: any): Promise<{ success: boolean; message: string; error?: string }> {
   if (!data || typeof data !== 'object') {
     return { success: false, message: 'Data entitas tidak valid.' };
   }
   const firstRes = await directSaveEntityToMysqlOnce(entityType, data);
   if (!firstRes.success && firstRes.transient) {
-    console.warn(`[MySQL Direct Save Retry - ${entityType}] Koneksi terputus sementara (${firstRes.error}), mereset pool dan mencoba ulang...`);
-    closeSharedPool();
-    await new Promise((resolve) => setTimeout(resolve, 250));
+    console.warn(`[MySQL Direct Save Retry - ${entityType}] Soket terputus sementara (${firstRes.error}), mencoba ulang dengan soket segar...`);
+    await new Promise((resolve) => setTimeout(resolve, 180));
     const retryRes = await directSaveEntityToMysqlOnce(entityType, data);
     return { success: retryRes.success, message: retryRes.message, error: retryRes.error };
   }
@@ -3063,6 +3231,7 @@ export async function directSaveEntityToMysql(entityType: string, data: any): Pr
 async function directSaveEntityToMysqlOnce(entityType: string, data: any): Promise<{ success: boolean; message: string; error?: string; transient?: boolean }> {
   const pool = createPool();
   let connection: mysql.PoolConnection | null = null;
+  let shouldDestroy = false;
 
   try {
     connection = await pool.getConnection();
@@ -3953,28 +4122,29 @@ async function directSaveEntityToMysqlOnce(entityType: string, data: any): Promi
       return { success: true, message: `Entitas "${typeKey}" (#${entityId}) langsung tersimpan ke MySQL (app_configs).` };
     }
   } catch (err: any) {
+    noteMysqlError(err);
+    shouldDestroy = isTransientMysqlConnectionError(err);
     console.error(`[MySQL Direct Save Error - ${entityType}]:`, err.message || err);
     return {
       success: false,
       message: `Gagal menyimpan entitas "${entityType}" ke MySQL`,
       error: err.message || String(err),
-      transient: isTransientMysqlConnectionError(err)
+      transient: shouldDestroy
     };
   } finally {
-    if (connection) connection.release();
+    releaseOrDestroyConnection(connection, shouldDestroy);
   }
 }
 
-// Batch entity save into MySQL table using a single database connection with automatic reconnect retry
+// Batch entity save into MySQL table using a single database connection with dead-socket recovery
 export async function directSaveEntitiesBatchToMysql(entityType: string, items: any[]): Promise<{ success: boolean; count: number; error?: string }> {
   if (!Array.isArray(items) || items.length === 0) {
     return { success: true, count: 0 };
   }
   const firstRes = await directSaveEntitiesBatchToMysqlOnce(entityType, items);
   if (!firstRes.success && firstRes.transient) {
-    console.warn(`[MySQL Batch Save Retry - ${entityType}] Koneksi terputus sementara (${firstRes.error}), mereset pool dan mencoba ulang...`);
-    closeSharedPool();
-    await new Promise((resolve) => setTimeout(resolve, 250));
+    console.warn(`[MySQL Batch Save Retry - ${entityType}] Soket terputus sementara (${firstRes.error}), mencoba ulang dengan soket segar...`);
+    await new Promise((resolve) => setTimeout(resolve, 180));
     const retryRes = await directSaveEntitiesBatchToMysqlOnce(entityType, items);
     return { success: retryRes.success, count: retryRes.count, error: retryRes.error };
   }
@@ -3984,6 +4154,7 @@ export async function directSaveEntitiesBatchToMysql(entityType: string, items: 
 async function directSaveEntitiesBatchToMysqlOnce(entityType: string, items: any[]): Promise<{ success: boolean; count: number; error?: string; transient?: boolean }> {
   const pool = createPool();
   let connection: mysql.PoolConnection | null = null;
+  let shouldDestroy = false;
   let savedCount = 0;
 
   try {
@@ -4446,10 +4617,12 @@ async function directSaveEntitiesBatchToMysqlOnce(entityType: string, items: any
 
     return { success: true, count: savedCount };
   } catch (err: any) {
+    noteMysqlError(err);
+    shouldDestroy = isTransientMysqlConnectionError(err);
     console.error(`[MySQL Batch Save Error - ${entityType}]:`, err.message || err);
-    return { success: false, count: savedCount, error: err.message || String(err), transient: isTransientMysqlConnectionError(err) };
+    return { success: false, count: savedCount, error: err.message || String(err), transient: shouldDestroy };
   } finally {
-    if (connection) connection.release();
+    releaseOrDestroyConnection(connection, shouldDestroy);
   }
 }
 

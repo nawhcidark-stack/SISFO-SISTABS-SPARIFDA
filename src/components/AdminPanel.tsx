@@ -2759,7 +2759,7 @@ export default function AdminPanel({
       fetchSystemStatus();
       fetchUploadedFiles();
       fetchBackups();
-      const interval = setInterval(fetchSystemStatus, 6000);
+      const interval = setInterval(fetchSystemStatus, 30000);
       return () => clearInterval(interval);
     }
   }, [adminTab]);

@@ -76,8 +76,8 @@ export const SharedTpQuickSelector: React.FC<SharedTpQuickSelectorProps> = ({
 
   useEffect(() => {
     fetchTps();
-    // Poll every 25s for auto-sync across peer teachers
-    const interval = setInterval(fetchTps, 25000);
+    // Poll every 2 minutes for auto-sync across peer teachers without overloading shared hosting
+    const interval = setInterval(fetchTps, 120000);
     return () => clearInterval(interval);
   }, []);
 

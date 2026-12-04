@@ -207,13 +207,20 @@ export function createMysqlRouter(providers: MysqlRouteDataProviders): Router {
     }
   });
 
-  // Live status of MySQL connection, ping, tables count
+  // Live status of MySQL connection, ping, tables count (cached 30s unless ?force=true)
+  let cachedMysqlStatusTest: { result: any; timestamp: number } | null = null;
   router.get('/mysql-status', async (req, res) => {
     try {
       const config = getSanitizedConfig();
+      const force = req.query.force === 'true';
       let liveTest = null;
       if (config.hasPassword && config.host && config.database) {
-        liveTest = await testMysqlConnection();
+        if (!force && cachedMysqlStatusTest && Date.now() - cachedMysqlStatusTest.timestamp < 30000) {
+          liveTest = cachedMysqlStatusTest.result;
+        } else {
+          liveTest = await testMysqlConnection();
+          cachedMysqlStatusTest = { result: liveTest, timestamp: Date.now() };
+        }
       }
       res.json({
         success: true,

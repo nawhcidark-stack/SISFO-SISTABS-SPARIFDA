@@ -16,7 +16,7 @@ import { Student, SppBill, SavingsTransaction, RealtimeNotification, MidtransCon
 import { generateSeedSharedTps } from "./src/server/seedSharedTps";
 import { isSameSubject, isSameSemester, isSameAcademicYear, toMasterSubjectName } from "./src/utils/subjectMatcher";
 import { AUTHORITATIVE_SAVINGS_MAP } from "./src/savings_map";
-import { loadMysqlConfig, getSanitizedConfig, saveMysqlConfig, syncDataToMysql, pullDataFromMysql, saveConfigToMysql, saveConfigsBatchToMysql, seedMissingConfigsToMysql, getConfigFromMysql, getAllConfigsFromMysql, triggerDebouncedMysqlSync, ensureAllMysqlTablesExist, testMysqlConnection, directSaveEntityToMysql, directDeleteEntityFromMysql, directSaveEntitiesBatchToMysql, directDeleteEntitiesBatchFromMysql, directClearTableInMysql, findSpmbCandidateInMysql, getAllCurriculumSubjectsFromMysql, getAllCurriculumTpFromMysql, getSharedPool, getAllGuestBooksFromMysql, saveGuestBookToMysql, deleteGuestBookFromMysql, getAllExtracurricularMasterFromMysql, saveExtracurricularMasterItemToMysql, replaceExtracurricularMasterListInMysql, deleteExtracurricularMasterFromMysql, getExtracurricularGradesFromMysql, saveExtracurricularGradesBatchToMysql, getAllInfractionRulesFromMysql, saveInfractionRulesBatchToMysql, sortInfractionRulesNaturally, getAllStudentInfractionLogsFromMysql, saveStudentInfractionLogsBatchToMysql, getAllCorrespondenceLogsFromMysql, saveCorrespondenceLogToMysql, deleteCorrespondenceLogFromMysql } from "./src/server/mysqlService";
+import { loadMysqlConfig, getSanitizedConfig, saveMysqlConfig, syncDataToMysql, pullDataFromMysql, saveConfigToMysql, saveConfigsBatchToMysql, seedMissingConfigsToMysql, getConfigFromMysql, getAllConfigsFromMysql, triggerDebouncedMysqlSync, ensureAllMysqlTablesExist, testMysqlConnection, isMysqlHourlyLimitCooldownActive, directSaveEntityToMysql, directDeleteEntityFromMysql, directSaveEntitiesBatchToMysql, directDeleteEntitiesBatchFromMysql, directClearTableInMysql, findSpmbCandidateInMysql, getAllCurriculumSubjectsFromMysql, getAllCurriculumTpFromMysql, getSharedPool, getAllGuestBooksFromMysql, saveGuestBookToMysql, deleteGuestBookFromMysql, getAllExtracurricularMasterFromMysql, saveExtracurricularMasterItemToMysql, replaceExtracurricularMasterListInMysql, deleteExtracurricularMasterFromMysql, getExtracurricularGradesFromMysql, saveExtracurricularGradesBatchToMysql, getAllInfractionRulesFromMysql, saveInfractionRulesBatchToMysql, sortInfractionRulesNaturally, getAllStudentInfractionLogsFromMysql, saveStudentInfractionLogsBatchToMysql, getAllCorrespondenceLogsFromMysql, saveCorrespondenceLogToMysql, deleteCorrespondenceLogFromMysql } from "./src/server/mysqlService";
 import { createMysqlRouter } from "./src/server/routes/mysqlRoutes";
 import { createSpmbRouter, generateAuthenticDocumentSvg } from "./src/server/routes/spmbRoutes";
 import { createMidtransRouter, formatMidtransPaymentMethod, resolveNetSavingsDepositAmount } from "./src/server/routes/midtransRoutes";
@@ -1489,10 +1489,19 @@ let dbSyncError: string | null = null;
 let lastSyncTime: string | null = new Date().toISOString();
 let isInitialSyncCompleted = false;
 
-// Helper to write an entity directly to MySQL table
+// Helper to write an entity directly to MySQL table (100% direct MySQL, no local storage fallback)
 async function persistEntity(type: string, data: any) {
   try {
-    return await directSaveEntityToMysql(type, data);
+    const res = await directSaveEntityToMysql(type, data);
+    if (res.success) {
+      mysqlDatabaseStatus = "ONLINE";
+      mysqlDatabaseError = null;
+      dbSyncStatus = "DATABASE MYSQL ONLINE (PRIMARY ENGINE)";
+      dbSyncError = null;
+      lastMysqlSyncTime = new Date().toISOString();
+      lastSyncTime = lastMysqlSyncTime;
+    }
+    return res;
   } catch (err: any) {
     console.error(`[MySQL Direct Write Error - ${type}]:`, err?.message || err);
     return { success: false, message: err?.message || String(err) };
@@ -1509,10 +1518,19 @@ async function removeEntity(type: string, id: string) {
   }
 }
 
-// Helper to write multiple entities in batch directly to MySQL table
+// Helper to write multiple entities in batch directly to MySQL table (100% direct MySQL)
 async function persistEntities(type: string, items: any[]) {
   try {
-    return await directSaveEntitiesBatchToMysql(type, items);
+    const res = await directSaveEntitiesBatchToMysql(type, items);
+    if (res.success) {
+      mysqlDatabaseStatus = "ONLINE";
+      mysqlDatabaseError = null;
+      dbSyncStatus = "DATABASE MYSQL ONLINE (PRIMARY ENGINE)";
+      dbSyncError = null;
+      lastMysqlSyncTime = new Date().toISOString();
+      lastSyncTime = lastMysqlSyncTime;
+    }
+    return res;
   } catch (err: any) {
     console.error(`[MySQL Direct Batch Write Error - ${type}]:`, err?.message || err);
     return { success: false, count: 0, error: err?.message || String(err) };
@@ -14802,9 +14820,9 @@ async function startServer() {
   // Integration validation status checker
   let lastAutoStatusCheck = 0;
   app.get("/api/system-status", async (req, res) => {
-    // If status is not ONLINE, auto-retry connection check (throttled to once every 10s)
+    // If status is not ONLINE, auto-retry connection check (throttled to once every 60s and skipped during hourly limit cooldown)
     const now = Date.now();
-    if (mysqlDatabaseStatus !== "ONLINE" && (now - lastAutoStatusCheck > 10000)) {
+    if (mysqlDatabaseStatus !== "ONLINE" && !isMysqlHourlyLimitCooldownActive() && (now - lastAutoStatusCheck > 60000)) {
       lastAutoStatusCheck = now;
       try {
         const testRes = await testMysqlConnection();
@@ -16324,12 +16342,12 @@ Petunjuk Ekstraksi:
   // Auto-absent journal generation is only triggered manually when requested by curriculum admin
 
 
-  // Periodic background synchronization of all Admin Panel & role configs from MySQL (keeps Dev and Public instances in sync without over-polling shared hosting)
+  // Periodic background synchronization of all Admin Panel & role configs from MySQL (every 3 minutes to preserve Hostinger hourly connection quota)
   setInterval(() => {
-    if (isMysqlHydrated) {
+    if (isMysqlHydrated && mysqlDatabaseStatus === "ONLINE" && !isMysqlHourlyLimitCooldownActive()) {
       refreshConfigsFromMysql().catch(() => {});
     }
-  }, 60000);
+  }, 180000);
 
   // Start background auto-backup engine checks
   setInterval(async () => {

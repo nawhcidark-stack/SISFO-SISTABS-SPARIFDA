@@ -1,4 +1,6 @@
 import * as XLSX from "xlsx";
+import { SpmbCandidate, SpmbSession } from "../types";
+import { classifySchoolOrigin } from "./spmbReceiptPrint";
 
 // 1. Export Daily Report (Laporan Harian) to Excel
 export function exportDailyReportToExcel(params: {
@@ -1264,5 +1266,444 @@ export function exportStudentRecapToExcel(params: {
   const safeYear = academicYear.replace("/", "-");
   XLSX.writeFile(wb, `Laporan_Rekapitulasi_Jumlah_Siswa_${safeYear}_${new Date().toISOString().split("T")[0]}.xlsx`);
 }
+
+// Helper: Build a strictly Text-formatted worksheet (every cell has t: "s" and z: "@")
+// Guarantees NISN, NIK, KK, registration numbers, phone numbers, RT/RW, postal codes, and dates
+// NEVER lose leading zeros or convert into scientific notation / Excel dates.
+function buildTextOnlyWorksheet(
+  rows: string[][],
+  options?: {
+    minColWidth?: number;
+    maxColWidth?: number;
+    colWidthOverrides?: Record<number, number>;
+    headerRowIndex?: number; // 0-based row index for AutoFilter
+    mergeTitleRows?: { rowIndices: number[]; mergeEndCol: number };
+  }
+): XLSX.WorkSheet {
+  const ws: XLSX.WorkSheet = {};
+  const maxRow = rows.length;
+  let maxCol = 0;
+
+  for (let r = 0; r < maxRow; r++) {
+    const row = rows[r] || [];
+    if (row.length > maxCol) maxCol = row.length;
+  }
+
+  const colMaxLengths: number[] = new Array(maxCol).fill(0);
+
+  for (let r = 0; r < maxRow; r++) {
+    const row = rows[r] || [];
+    for (let c = 0; c < row.length; c++) {
+      const rawVal = row[c];
+      const strVal = rawVal === null || rawVal === undefined ? "" : String(rawVal);
+      const cellRef = XLSX.utils.encode_cell({ r, c });
+      ws[cellRef] = {
+        t: "s",
+        v: strVal,
+        z: "@"
+      };
+
+      // Ignore merged title rows when computing column widths
+      const isTitleRow = options?.mergeTitleRows?.rowIndices.includes(r);
+      if (!isTitleRow) {
+        const len = strVal.length;
+        if (len > colMaxLengths[c]) {
+          colMaxLengths[c] = len;
+        }
+      }
+    }
+  }
+
+  if (maxRow > 0 && maxCol > 0) {
+    ws["!ref"] = XLSX.utils.encode_range({
+      s: { r: 0, c: 0 },
+      e: { r: maxRow - 1, c: maxCol - 1 }
+    });
+  }
+
+  const minW = options?.minColWidth ?? 10;
+  const maxW = options?.maxColWidth ?? 44;
+  ws["!cols"] = colMaxLengths.map((len, idx) => {
+    if (options?.colWidthOverrides && options.colWidthOverrides[idx] !== undefined) {
+      return { wch: options.colWidthOverrides[idx] };
+    }
+    const computed = Math.min(maxW, Math.max(minW, len + 4));
+    return { wch: computed };
+  });
+
+  if (options?.mergeTitleRows && maxCol > 0) {
+    const endCol = Math.min(options.mergeTitleRows.mergeEndCol, maxCol - 1);
+    ws["!merges"] = options.mergeTitleRows.rowIndices.map(r => ({
+      s: { r, c: 0 },
+      e: { r, c: endCol }
+    }));
+  }
+
+  if (
+    options?.headerRowIndex !== undefined &&
+    maxRow > options.headerRowIndex &&
+    maxCol > 0
+  ) {
+    ws["!autofilter"] = {
+      ref: XLSX.utils.encode_range({
+        s: { r: options.headerRowIndex, c: 0 },
+        e: { r: maxRow - 1, c: maxCol - 1 }
+      })
+    };
+  }
+
+  // Row heights for cleaner visual spacing
+  ws["!rows"] = rows.map((_, r) => {
+    if (r === 0) return { hpt: 24 };
+    if (r === 1) return { hpt: 20 };
+    if (options?.headerRowIndex !== undefined && r === options.headerRowIndex) {
+      return { hpt: 24 };
+    }
+    return { hpt: 19 };
+  });
+
+  return ws;
+}
+
+// 13. Export SPMB Basic Registration Form Data (Data Formulir Dasar Siswa Baru)
+// All cells are exported strictly as Excel Text (@) so registration numbers, NISN, NIK, KK,
+// phone numbers, RT/RW, postal codes, and dates remain 100% unaltered.
+export function exportSpmbBasicFormToExcel(params: {
+  candidates: SpmbCandidate[];
+  sessions?: SpmbSession[];
+  schoolName?: string;
+  academicYear?: string;
+  filterLabel?: string;
+}) {
+  const {
+    candidates,
+    sessions = [],
+    schoolName = "SMP MA'ARIF NU PANDAAN",
+    academicYear = "2026/2027",
+    filterLabel = "Semua Data Pendaftar"
+  } = params;
+
+  const toText = (val: unknown): string => {
+    if (val === null || val === undefined) return "";
+    return String(val).trim();
+  };
+
+  const formatGenderText = (gender?: string): string => {
+    const g = (gender || "").trim().toLowerCase();
+    if (g === "l" || g === "male" || g === "laki-laki") return "Laki-laki";
+    if (g === "p" || g === "female" || g === "perempuan") return "Perempuan";
+    return toText(gender);
+  };
+
+  const resolveSessionName = (sessionId?: string): string => {
+    if (!sessionId) return "";
+    const found = sessions.find(s => s.id === sessionId);
+    if (found?.name) return found.name;
+    const normalized = sessionId.toLowerCase();
+    if (normalized === "inden") return "Jalur Inden";
+    if (normalized === "gelombang-1") return "Gelombang 1";
+    if (normalized === "gelombang-2") return "Gelombang 2";
+    return sessionId;
+  };
+
+  const formatRegistrationDateText = (candidate: SpmbCandidate): string => {
+    const raw =
+      (candidate as any).registeredAt ||
+      candidate.createdAt ||
+      candidate.tokenPaidAt ||
+      "";
+    if (!raw) return "";
+    try {
+      const d = new Date(raw);
+      if (Number.isNaN(d.getTime())) return toText(raw);
+      const dd = String(d.getDate()).padStart(2, "0");
+      const mm = String(d.getMonth() + 1).padStart(2, "0");
+      const yyyy = d.getFullYear();
+      const hh = String(d.getHours()).padStart(2, "0");
+      const min = String(d.getMinutes()).padStart(2, "0");
+      return `${dd}-${mm}-${yyyy} ${hh}:${min}`;
+    } catch {
+      return toText(raw);
+    }
+  };
+
+  const formatTokenStatusText = (c: SpmbCandidate): string => {
+    if (c.registrationType === "school_collective") {
+      if (c.tokenPaymentStatus === "paid" || c.tokenPaid) {
+        return c.collectiveRefundStatus === "refunded"
+          ? "Kolektif (Token Sudah Dikembalikan)"
+          : "Kolektif (Sudah Bayar Online)";
+      }
+      return "Kolektif (Bebas Token)";
+    }
+    if (c.tokenPaymentStatus === "paid" || c.tokenPaid) return "Lunas";
+    if (c.tokenPaymentStatus === "waived") return "Dibebaskan";
+    if (c.tokenPaymentStatus === "pending_cash_teller") return "Menunggu Bayar Tunai";
+    if (c.tokenPaymentStatus === "pending") return "Menunggu Pembayaran";
+    return "Belum Lunas";
+  };
+
+  const formatReRegStatusText = (c: SpmbCandidate): string => {
+    if (
+      c.reRegistrationStatus === "paid" ||
+      c.reRegistrationPaid === true ||
+      (c as any).isReRegistered === true
+    ) {
+      return "Lunas";
+    }
+    if (c.reRegistrationStatus === "pending_cash_teller") return "Menunggu Bayar Tunai";
+    if (c.reRegistrationStatus === "pending") return "Menunggu Pembayaran";
+    return "Belum Lunas";
+  };
+
+  const formatAcceptanceStatusText = (c: SpmbCandidate): string => {
+    if (c.isPromotedToStudent) return "Sudah Dimigrasi ke Siswa Aktif";
+    switch (c.status) {
+      case "accepted":
+        return "Diterima";
+      case "rejected":
+        return "Ditolak / Mengundurkan Diri";
+      case "documents_verified":
+        return "Berkas Terverifikasi";
+      case "re_registered":
+        return "Sudah Daftar Ulang";
+      case "form_submitted":
+        return "Formulir Terisi";
+      case "registered":
+      default:
+        return "Terdaftar";
+    }
+  };
+
+  const buildFullAddress = (c: SpmbCandidate): string => {
+    const baseAddress = toText(c.address);
+    if (baseAddress) return baseAddress;
+    const parts: string[] = [];
+    if (toText(c.dusun)) parts.push(`Dsn. ${toText(c.dusun)}`);
+    if (toText(c.rt) || toText(c.rw)) {
+      parts.push(`RT ${toText(c.rt) || "-"} / RW ${toText(c.rw) || "-"}`);
+    }
+    if (toText(c.village)) parts.push(`Ds. ${toText(c.village)}`);
+    if (toText(c.district)) parts.push(`Kec. ${toText(c.district)}`);
+    if (toText(c.city)) parts.push(toText(c.city));
+    if (toText(c.postalCode)) parts.push(toText(c.postalCode));
+    return parts.join(", ");
+  };
+
+  const exportDateStr = new Date().toLocaleDateString("id-ID", {
+    day: "2-digit",
+    month: "long",
+    year: "numeric"
+  });
+
+  const headers: string[] = [
+    "No",
+    "No. Pendaftaran",
+    "NISN",
+    "NIK Siswa",
+    "No. Kartu Keluarga (KK)",
+    "No. Akta Kelahiran",
+    "Nama Lengkap",
+    "Nama Panggilan",
+    "Jenis Kelamin",
+    "Tempat Lahir",
+    "Tanggal Lahir",
+    "Agama",
+    "No. HP / WhatsApp Utama",
+    "No. HP Siswa",
+    "Asal Sekolah (SD/MI)",
+    "Kategori Asal Sekolah",
+    "Jalur Pendaftaran",
+    "Gelombang / Sesi",
+    "Alamat Lengkap",
+    "Dusun / Kampung",
+    "RT",
+    "RW",
+    "Desa / Kelurahan",
+    "Kecamatan",
+    "Kabupaten / Kota",
+    "Kode Pos",
+    "Anak Ke-",
+    "Jumlah Saudara",
+    "Tinggal Bersama",
+    "Nama Ayah",
+    "NIK Ayah",
+    "No. HP Ayah",
+    "Nama Ibu",
+    "NIK Ibu",
+    "No. HP Ibu",
+    "Nama Wali",
+    "NIK Wali",
+    "No. HP Wali",
+    "Ukuran Seragam",
+    "Status Token",
+    "Status Daftar Ulang",
+    "Kelengkapan Formulir",
+    "Status Penerimaan",
+    "Kelas Penempatan",
+    "Tanggal Daftar"
+  ];
+
+  const dataRows: string[][] = candidates.map((c, index) => {
+    const schoolClass = classifySchoolOrigin(c.schoolOrigin, c.schoolOriginType);
+    return [
+      String(index + 1),
+      toText(c.registrationNo || (c as any).registrationNumber),
+      toText(c.nisn),
+      toText(c.nik),
+      toText(c.kkNumber),
+      toText(c.birthCertNumber),
+      toText(c.fullName),
+      toText(c.nickname),
+      formatGenderText(c.gender),
+      toText(c.birthPlace),
+      toText(c.birthDate),
+      toText(c.religion) || "Islam",
+      toText(c.phone),
+      toText(c.studentPhone),
+      toText(c.schoolOrigin),
+      toText(schoolClass.displayName || schoolClass.categoryTag),
+      c.registrationType === "school_collective" ? "Kolektif Sekolah" : "Mandiri / Online",
+      resolveSessionName(c.sessionId),
+      buildFullAddress(c),
+      toText(c.dusun),
+      toText(c.rt),
+      toText(c.rw),
+      toText(c.village),
+      toText(c.district),
+      toText(c.city),
+      toText(c.postalCode),
+      toText(c.childOrder),
+      toText(c.siblingsCount),
+      toText(c.livingWith),
+      toText(c.fatherName),
+      toText(c.fatherNik),
+      toText(c.fatherPhone),
+      toText(c.motherName),
+      toText(c.motherNik),
+      toText(c.motherPhone),
+      toText(c.guardianName),
+      toText(c.guardianNik),
+      toText(c.guardianPhone),
+      toText(c.selectedUniformSize),
+      formatTokenStatusText(c),
+      formatReRegStatusText(c),
+      c.isFormCompleted ? "Lengkap" : "Belum Lengkap",
+      formatAcceptanceStatusText(c),
+      toText(c.assignedClass),
+      formatRegistrationDateText(c)
+    ];
+  });
+
+  const sheetRows: string[][] = [
+    [schoolName.toUpperCase()],
+    [`DATA FORMULIR DASAR CALON SISWA BARU (SPMB) - TAHUN PELAJARAN ${academicYear}`],
+    [`Filter Data: ${filterLabel} | Total Siswa: ${candidates.length} | Tanggal Export: ${exportDateStr}`],
+    ["Catatan: Seluruh kolom (No. Pendaftaran, NISN, NIK, KK, No. HP, dll.) disimpan dalam format Teks (@) agar angka dan nol di depan tidak berubah."],
+    [],
+    headers,
+    ...dataRows
+  ];
+
+  const wb = XLSX.utils.book_new();
+
+  // Sheet 1: Formulir Dasar Siswa Baru (100% Text Format)
+  const wsMain = buildTextOnlyWorksheet(sheetRows, {
+    minColWidth: 10,
+    maxColWidth: 42,
+    colWidthOverrides: {
+      0: 6,  // No
+      1: 20, // No. Pendaftaran
+      2: 16, // NISN
+      3: 20, // NIK Siswa
+      4: 22, // No. KK
+      5: 24, // No. Akta
+      6: 30, // Nama Lengkap
+      10: 15, // Tanggal Lahir
+      12: 20, // No. HP Utama
+      13: 18, // No. HP Siswa
+      14: 28, // Asal Sekolah
+      18: 38, // Alamat Lengkap
+      20: 8,  // RT
+      21: 8,  // RW
+      25: 12, // Kode Pos
+      30: 20, // NIK Ayah
+      31: 18, // HP Ayah
+      33: 20, // NIK Ibu
+      34: 18, // HP Ibu
+      36: 20, // NIK Wali
+      37: 18  // HP Wali
+    },
+    headerRowIndex: 5,
+    mergeTitleRows: {
+      rowIndices: [0, 1, 2, 3],
+      mergeEndCol: 9
+    }
+  });
+  XLSX.utils.book_append_sheet(wb, wsMain, "Formulir Dasar Siswa");
+
+  // Sheet 2: Ringkasan Rekapitulasi SPMB (100% Text Format)
+  const maleTotal = candidates.filter(c => formatGenderText(c.gender) === "Laki-laki").length;
+  const femaleTotal = candidates.filter(c => formatGenderText(c.gender) === "Perempuan").length;
+  const jogosariTotal = candidates.filter(c => classifySchoolOrigin(c.schoolOrigin, c.schoolOriginType).isJogosari).length;
+  const lpMaarifOtherTotal = candidates.filter(c => {
+    const sc = classifySchoolOrigin(c.schoolOrigin, c.schoolOriginType);
+    return sc.isLpMaarif && !sc.isJogosari;
+  }).length;
+  const umumTotal = candidates.filter(c => !classifySchoolOrigin(c.schoolOrigin, c.schoolOriginType).isLpMaarif).length;
+  const reRegPaidTotal = candidates.filter(c => formatReRegStatusText(c) === "Lunas").length;
+  const formDoneTotal = candidates.filter(c => c.isFormCompleted).length;
+
+  // Group counts per session
+  const sessionCounts = new Map<string, number>();
+  candidates.forEach(c => {
+    const name = resolveSessionName(c.sessionId) || "Lainnya";
+    sessionCounts.set(name, (sessionCounts.get(name) || 0) + 1);
+  });
+
+  const summaryRows: string[][] = [
+    [schoolName.toUpperCase()],
+    [`RINGKASAN REKAPITULASI DATA FORMULIR DASAR SPMB ${academicYear}`],
+    [`Filter: ${filterLabel} | Tanggal Export: ${exportDateStr}`],
+    [],
+    ["KATEGORI", "KETERANGAN", "JUMLAH"],
+    ["Total Pendaftar", "Total Calon Siswa Baru pada Export Ini", String(candidates.length)],
+    ["Jenis Kelamin", "Laki-laki", String(maleTotal)],
+    ["Jenis Kelamin", "Perempuan", String(femaleTotal)],
+    ["Asal Sekolah", "SD Ma'arif Jogosari", String(jogosariTotal)],
+    ["Asal Sekolah", "SD/MI LP. Ma'arif NU Lainnya", String(lpMaarifOtherTotal)],
+    ["Asal Sekolah", "SD / MI Umum", String(umumTotal)],
+    ["Administrasi", "Formulir Lengkap", String(formDoneTotal)],
+    ["Administrasi", "Daftar Ulang Lunas", String(reRegPaidTotal)],
+    ["Administrasi", "Daftar Ulang Belum Lunas", String(Math.max(0, candidates.length - reRegPaidTotal))],
+    [],
+    ["REKAP PER GELOMBANG / SESI", "NAMA GELOMBANG / SESI", "JUMLAH"],
+    ...Array.from(sessionCounts.entries()).map(([name, count]) => [
+      "Gelombang / Sesi",
+      name,
+      String(count)
+    ])
+  ];
+
+  const wsSummary = buildTextOnlyWorksheet(summaryRows, {
+    minColWidth: 16,
+    maxColWidth: 44,
+    colWidthOverrides: {
+      0: 26,
+      1: 42,
+      2: 14
+    },
+    mergeTitleRows: {
+      rowIndices: [0, 1, 2],
+      mergeEndCol: 2
+    }
+  });
+  XLSX.utils.book_append_sheet(wb, wsSummary, "Ringkasan Rekap");
+
+  const safeYear = academicYear.replace(/[^a-zA-Z0-9_-]/g, "-");
+  const dateTag = new Date().toISOString().split("T")[0];
+  XLSX.writeFile(wb, `Data_Formulir_Dasar_SPMB_${safeYear}_${dateTag}.xlsx`);
+}
+
 
 

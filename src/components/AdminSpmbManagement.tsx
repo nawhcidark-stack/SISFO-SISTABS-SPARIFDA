@@ -63,11 +63,13 @@ import {
   ShieldCheck,
   ArrowUpDown,
   LayoutGrid,
-  Table
+  Table,
+  FileSpreadsheet
 } from 'lucide-react';
 import BulkNisEditorModal from './BulkNisEditorModal';
 import { Student } from '../types';
 import { compressAndResizeImage } from '../utils/imageCompressor';
+import { exportSpmbBasicFormToExcel } from '../utils/excelExport';
 
 interface AdminSpmbManagementProps {
   schoolIdentity?: SchoolIdentity;
@@ -130,6 +132,7 @@ export default function AdminSpmbManagement({
   const [isProcessingAutoTransfer, setIsProcessingAutoTransfer] = useState<boolean>(false);
   const [autoTransferMsg, setAutoTransferMsg] = useState<string | null>(null);
   const [isRevertingTransfer, setIsRevertingTransfer] = useState<boolean>(false);
+  const [exportExcelNotice, setExportExcelNotice] = useState<string | null>(null);
 
   // Selected Candidate Modal
   const [selectedCandidate, setSelectedCandidate] = useState<SpmbCandidate | null>(null);
@@ -1063,6 +1066,43 @@ export default function AdminSpmbManagement({
     return (a.registrationNo || a.nisn || '').localeCompare(b.registrationNo || b.nisn || '');
   });
 
+  // Export Data Formulir Dasar Calon Siswa Baru ke Excel (100% Format Teks @)
+  const handleExportBasicFormExcel = () => {
+    if (sortedCandidates.length === 0) return;
+
+    const filterParts: string[] = [];
+    if (filterSession !== 'all') {
+      const sessName = config?.sessions?.find(s => s.id === filterSession)?.name || filterSession;
+      filterParts.push(`Gelombang: ${sessName}`);
+    }
+    if (filterStatus !== 'all') filterParts.push(`Status: ${filterStatus}`);
+    if (filterGender !== 'all') filterParts.push(`JK: ${filterGender === 'L' ? 'Laki-laki' : 'Perempuan'}`);
+    if (filterSchoolOrigin !== 'all') filterParts.push(`Asal Sekolah: ${filterSchoolOrigin}`);
+    if (filterCollective !== 'all') filterParts.push(`Jalur: ${filterCollective}`);
+    if (filterTransfer !== 'all') filterParts.push(`Pengalihan: ${filterTransfer}`);
+    if (searchQuery.trim()) filterParts.push(`Pencarian: "${searchQuery.trim()}"`);
+
+    const schoolName =
+      (currentSchoolIdentity as any)?.schoolName ||
+      (currentSchoolIdentity as any)?.name ||
+      "SMP MA'ARIF NU PANDAAN";
+
+    exportSpmbBasicFormToExcel({
+      candidates: sortedCandidates,
+      sessions: config?.sessions || [],
+      schoolName,
+      academicYear: config?.academicYear || '2026/2027',
+      filterLabel: filterParts.length > 0 ? filterParts.join(' | ') : 'Semua Data Pendaftar'
+    });
+
+    setExportExcelNotice(
+      `Berhasil mengunduh Excel Formulir Dasar untuk ${sortedCandidates.length} calon siswa (semua nomor, NISN, NIK, KK & HP disimpan dalam format Teks agar tidak berubah).`
+    );
+    window.setTimeout(() => {
+      setExportExcelNotice(null);
+    }, 6000);
+  };
+
   // Calculate Statistics
   const totalRegistered = candidates.length;
   
@@ -1823,6 +1863,18 @@ export default function AdminSpmbManagement({
 
             {/* Quick Action Buttons */}
             <div className="flex flex-wrap items-center gap-2 shrink-0">
+              {/* Export Excel Data Formulir Dasar Siswa Baru (Format Teks) */}
+              <button
+                type="button"
+                onClick={handleExportBasicFormExcel}
+                disabled={sortedCandidates.length === 0}
+                className="px-3.5 py-2 bg-emerald-50 hover:bg-emerald-100 disabled:opacity-50 disabled:cursor-not-allowed text-emerald-900 border border-emerald-300 font-bold text-xs rounded-xl flex items-center gap-1.5 shadow-xs transition-all cursor-pointer shrink-0"
+                title="Export data formulir dasar calon siswa baru ke Excel rapi dengan format Teks (@) agar nomor pendaftaran, NISN, NIK, KK, dan No. HP tidak berubah"
+              >
+                <FileSpreadsheet size={14} className="text-emerald-700" />
+                <span>Export Excel Formulir Dasar ({sortedCandidates.length})</span>
+              </button>
+
               {/* Trigger Auto Transfer */}
               <button
                 type="button"
@@ -1873,6 +1925,23 @@ export default function AdminSpmbManagement({
               </button>
             </div>
           </div>
+
+          {/* Export Excel Success Notification */}
+          {exportExcelNotice && (
+            <div className="p-3.5 rounded-2xl bg-emerald-50 border border-emerald-300 text-emerald-950 text-xs flex items-center justify-between gap-3 shadow-xs">
+              <div className="flex items-center gap-2.5">
+                <FileSpreadsheet size={16} className="text-emerald-700 shrink-0" />
+                <span className="font-bold">{exportExcelNotice}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setExportExcelNotice(null)}
+                className="text-emerald-700 hover:text-emerald-900 cursor-pointer"
+              >
+                <X size={14} />
+              </button>
+            </div>
+          )}
 
           {/* Auto Transfer Notification Message */}
           {autoTransferMsg && (

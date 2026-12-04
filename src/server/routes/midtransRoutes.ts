@@ -1,5 +1,4 @@
 import { Router } from "express";
-import { GoogleGenAI } from "@google/genai";
 import { 
   Student, 
   SppBill, 
@@ -2310,8 +2309,8 @@ export function createMidtransRouter(deps: MidtransRouterDeps): Router {
     totalKasVerifiedLifetime: 0,
     totalVerifiedTransactions: 0,
     totalVerifiedAmount: 0,
-    lastAiAnalysis: "AI Asisten Rekonsiliasi & Validasi Midtrans aktif memantau seluruh transaksi secara otomatis tanpa perintah.",
-    lastValidationConclusion: "TERVALIDASI 100% VALID & BENAR — Seluruh transaksi Midtrans yang sudah settle telah diverifikasi LUNAS dan sinkron dengan BKU Kas Bendahara.",
+    lastAiAnalysis: "Sistem rekonsiliasi manual Midtrans siap digunakan.",
+    lastValidationConclusion: "Seluruh transaksi Midtrans yang sudah settle telah diverifikasi LUNAS dan sinkron dengan BKU Kas Bendahara.",
     lastVerificationStatus: "VALID_AND_SYNCHRONIZED" as "VALID_AND_SYNCHRONIZED" | "RECONCILED_AND_FIXED" | "ATTENTION_REQUIRED",
     moduleValidationBreakdown: [] as AiMidtransModuleValidationSummary[],
     reconciledItemsHistory: [] as AiMidtransReconciledItem[],
@@ -2454,56 +2453,11 @@ export function createMidtransRouter(deps: MidtransRouterDeps): Router {
   }): Promise<string> {
     const totalFixed = params.settledButPendingFixedCount + params.gatewayReconciledCount;
     const formattedAmt = `Rp ${params.totalVerifiedAmount.toLocaleString("id-ID")}`;
-    const defaultSummary = totalFixed > 0
-      ? `LAPORAN REKONSILIASI & VALIDASI AI: AI Asisten telah memindai ${params.scannedCount} antrean transaksi dan secara otomatis merekonsiliasi ${totalFixed} transaksi Midtrans yang sudah SETTLE namun masih tertahan di status pending menjadi LUNAS (${params.kasVerifiedCount} jurnal BKU Bendahara turut divalidasi). Seluruh ${params.totalSettledTransactions} transaksi Midtrans senilai total ${formattedAmt} dinyatakan 100% VALID, BENAR, dan SINKRON.`
+    return totalFixed > 0
+      ? `Rekonsiliasi selesai: ${params.scannedCount} antrean transaksi dipindai dan ${totalFixed} transaksi Midtrans yang sudah SETTLE disinkronkan menjadi LUNAS (${params.kasVerifiedCount} jurnal BKU Bendahara turut divalidasi). Total ${params.totalSettledTransactions} transaksi Midtrans senilai ${formattedAmt} sudah sinkron.`
       : params.stillPendingCount > 0
-        ? `LAPORAN REKONSILIASI & VALIDASI AI: AI Asisten telah memverifikasi seluruh ${params.totalSettledTransactions} transaksi Midtrans yang sudah settle senilai total ${formattedAmt} (100% VALID & SINKRON dengan BKU Kas dan Saldo Siswa). Terdapat ${params.stillPendingCount} order berstatus pending di Midtrans yang masih menunggu pembayaran dari wali murid.`
-        : `LAPORAN REKONSILIASI & VALIDASI AI: AI Asisten telah memeriksa dan memvalidasi seluruh ${params.totalSettledTransactions} transaksi Midtrans (SPP, Non-SPP, Tabungan, Keranjang, dan SPMB) senilai total ${formattedAmt}. Tidak ditemukan transaksi settle yang tertahan di status pending — seluruh transaksi 100% VALID, BENAR, dan SINKRON.`;
-
-    if (!process.env.GEMINI_API_KEY) {
-      return defaultSummary;
-    }
-
-    if (totalFixed === 0 && params.expiredResetCount === 0 && aiMidtransAssistantState.totalScansRun > 1) {
-      return defaultSummary;
-    }
-
-    try {
-      const ai = new GoogleGenAI({
-        apiKey: process.env.GEMINI_API_KEY,
-        httpOptions: {
-          headers: {
-            "User-Agent": "aistudio-build",
-          }
-        }
-      });
-
-      const prompt = `Anda adalah AI Asisten Auditor, Rekonsiliasi & Validasi Otomatis Midtrans untuk sistem keuangan sekolah SMP Maarif NU Pandaan.
-Tugas Anda adalah mengecek transaksi Midtrans yang sudah settle tapi masih pending, merekonsiliasi, memverifikasi, memastikan semua transaksi via Midtrans valid dan benar secara otomatis tanpa perintah, serta memberikan Laporan Hasil Rekonsiliasi dan Validasi.
-
-Berikut hasil pemindaian, rekonsiliasi & validasi otomatis terbaru:
-- Total antrean order pending/unpaid yang dipindai: ${params.scannedCount}
-- Transaksi sudah SETTLE di Midtrans tapi masih pending di tagihan lokal (otomatis diperbaiki & divalidasi ke LUNAS): ${params.settledButPendingFixedCount}
-- Transaksi baru terdeteksi SETTLE dari API Live Midtrans Gateway (otomatis direkonsiliasi & divalidasi ke LUNAS): ${params.gatewayReconciledCount}
-- Transaksi kedaluwarsa/expire yang direset otomatis: ${params.expiredResetCount}
-- Transaksi masih menunggu pembayaran user di Midtrans (masih pending): ${params.stillPendingCount}
-- Jurnal BKU Kas Bendahara yang diverifikasi/disinkronkan otomatis: ${params.kasVerifiedCount}
-- Total seluruh transaksi Midtrans LUNAS & VALID di sistem: ${params.totalSettledTransactions} transaksi (Total Nominal Valid: ${formattedAmt})
-- Rincian tindakan: ${params.details.slice(0, 10).join(" | ") || "Semua transaksi sudah sinkron dan 100% valid."}
-
-Berikan Laporan Hasil Rekonsiliasi dan Validasi yang jelas, tegas, dan terstruktur (2-3 kalimat padat dalam Bahasa Indonesia formal) yang menyatakan hasil pengecekan transaksi settle yang sebelumnya pending, hasil rekonsiliasi, serta kepastian validasi bahwa seluruh transaksi Midtrans sudah 100% valid dan benar.`;
-
-      const response = await ai.models.generateContent({
-        model: "gemini-4-hydrogen",
-        contents: prompt,
-      });
-
-      const text = (response.text || "").trim();
-      return text || defaultSummary;
-    } catch (err: any) {
-      console.warn("[AI MIDTRANS ASSISTANT] Gemini narrative fallback:", err?.message || err);
-      return defaultSummary;
-    }
+        ? `Verifikasi selesai: seluruh ${params.totalSettledTransactions} transaksi Midtrans yang sudah settle senilai ${formattedAmt} sudah sinkron. Terdapat ${params.stillPendingCount} order berstatus pending yang masih menunggu pembayaran.`
+        : `Verifikasi selesai: seluruh ${params.totalSettledTransactions} transaksi Midtrans senilai ${formattedAmt} sudah sinkron dan tidak ada transaksi settle yang tertahan di status pending.`;
   }
 
   async function runAutomatedMidtransReconciliation(trigger: "auto_daemon" | "startup" | "manual" = "auto_daemon") {
@@ -2843,13 +2797,13 @@ Berikan Laporan Hasil Rekonsiliasi dan Validasi yang jelas, tegas, dan terstrukt
                 type: "incoming",
                 category: `SPP ${b.month} ${b.year}`,
                 amount: Number(b.amount) || 0,
-                description: `Pembayaran Online Midtrans (Verified by AI Assistant): SPP ${b.month} ${b.year} (${student?.name || "Siswa"}) [Order: ${b.orderId}]`,
+                description: `Pembayaran Online Midtrans (Rekonsiliasi): SPP ${b.month} ${b.year} (${student?.name || "Siswa"}) [Order: ${b.orderId}]`,
                 date: (b.paidAt || new Date().toISOString()).substring(0, 10),
                 source: "spp",
                 studentName: student?.name,
                 studentId: student?.id,
                 nis: student?.nis,
-                createdBy: "AI Asisten Rekonsiliasi Midtrans",
+                createdBy: "Sistem Rekonsiliasi Midtrans",
                 paymentMethod: "bank",
                 orderId: b.orderId,
                 transactionId: b.transactionId,
@@ -2898,13 +2852,13 @@ Berikan Laporan Hasil Rekonsiliasi dan Validasi yang jelas, tegas, dan terstrukt
                 type: "incoming",
                 category: m.title || "Tagihan Non-SPP",
                 amount: Number(m.amount) || 0,
-                description: `Pembayaran Online Midtrans (Verified by AI Assistant): ${m.title} (${student?.name || "Siswa"}) [Order: ${m.orderId}]`,
+                description: `Pembayaran Online Midtrans (Rekonsiliasi): ${m.title} (${student?.name || "Siswa"}) [Order: ${m.orderId}]`,
                 date: (m.paidAt || new Date().toISOString()).substring(0, 10),
                 source: "custom",
                 studentName: student?.name,
                 studentId: student?.id,
                 nis: student?.nis,
-                createdBy: "AI Asisten Rekonsiliasi Midtrans",
+                createdBy: "Sistem Rekonsiliasi Midtrans",
                 paymentMethod: "bank",
                 orderId: m.orderId,
                 transactionId: m.transactionId,
@@ -3016,9 +2970,9 @@ Berikan Laporan Hasil Rekonsiliasi dan Validasi yang jelas, tegas, dan terstrukt
 
       if (totalReconciledNow > 0) {
         broadcastNotification({
-          id: `notif-ai-midtrans-${Date.now()}`,
-          title: "🤖 Laporan AI Asisten Midtrans: Rekonsiliasi & Validasi Sukses",
-          message: `AI Asisten merekonsiliasi & memvalidasi ${totalReconciledNow} transaksi Midtrans yang sudah settle namun masih pending menjadi LUNAS.`,
+          id: `notif-midtrans-reconcile-${Date.now()}`,
+          title: "Rekonsiliasi Midtrans Sukses",
+          message: `Rekonsiliasi menyinkronkan ${totalReconciledNow} transaksi Midtrans yang sudah settle menjadi LUNAS.`,
           type: "payment",
           category: "pembayaran",
           createdAt: nowIso
@@ -3062,20 +3016,7 @@ Berikan Laporan Hasil Rekonsiliasi dan Validasi yang jelas, tegas, dan terstrukt
     console.error("[AI MIDTRANS ASSISTANT] Init restore waived SPP error:", e);
   }
 
-  // Jalankan AI Asisten secara OTOMATIS tanpa perintah saat startup (setelah 5 detik) dan setiap 12 Jam sekali di latar belakang
-  setTimeout(() => {
-    runAutomatedMidtransReconciliation("startup").catch(err =>
-      console.error("[AI MIDTRANS ASSISTANT] Startup scan error:", err)
-    );
-  }, 5000);
-
-  setInterval(() => {
-    if (aiMidtransAssistantState.isActive && !aiMidtransAssistantState.isRunning) {
-      runAutomatedMidtransReconciliation("auto_daemon").catch(err =>
-        console.error("[AI MIDTRANS ASSISTANT] Periodic auto-scan error:", err)
-      );
-    }
-  }, 12 * 60 * 60 * 1000); // 12 Jam sekali (43.200.000 ms)
+  // Fitur AI Asisten Rekonsiliasi otomatis telah dinonaktifkan; rekonsiliasi dijalankan secara manual saat diminta admin.
 
   // =========================================================================
   // API ROUTE DEFINITIONS
@@ -3186,34 +3127,30 @@ Berikan Laporan Hasil Rekonsiliasi dan Validasi yang jelas, tegas, dan terstrukt
     res.json({ success: true, transactions: midtransTransactions });
   });
 
-  // 7. Auto-Poller & AI Assistant Status + Reconciliation & Validation Report Endpoint
-  router.get(["/midtrans-autopoller-status", "/midtrans/ai-assistant-status"], (req, res) => {
+  // 7. Manual Reconciliation Status Endpoint
+  router.get("/midtrans-autopoller-status", (req, res) => {
     const validationReport = buildModuleValidationBreakdown();
 
     res.json({
       success: true,
       stats: midtransAutoPollerStats,
-      aiAssistant: {
-        ...aiMidtransAssistantState,
-        totalSettledTransactions: validationReport.totalVerifiedTransactions,
-        totalVerifiedTransactions: validationReport.totalVerifiedTransactions,
-        totalVerifiedAmount: validationReport.totalVerifiedAmount,
-        currentPendingQueueCount: validationReport.totalPendingQueue,
-        moduleValidationBreakdown: validationReport.breakdown
-      },
       config: {
         hasServerKey: !!(midtransConfig.serverKey || "").trim(),
         isProduction: midtransConfig.isProduction,
         isDisabled: !!midtransConfig.isDisabled
+      },
+      summary: {
+        totalSettledTransactions: validationReport.totalVerifiedTransactions,
+        totalVerifiedAmount: validationReport.totalVerifiedAmount,
+        currentPendingQueueCount: validationReport.totalPendingQueue
       }
     });
   });
 
-  // 8. Run AI Assistant Reconciliation On-Demand or Auto-Heartbeat Endpoint
-  router.post(["/midtrans-autopoller-run", "/midtrans/ai-assistant-run", "/treasurer/reconcile-all"], async (req, res) => {
+  // 8. Run Manual Midtrans Reconciliation On-Demand Endpoint
+  router.post(["/midtrans-autopoller-run", "/treasurer/reconcile-all"], async (req, res) => {
     try {
-      const triggerMode = req.body?.trigger === "auto_daemon" ? "auto_daemon" : "manual";
-      const result = await runAutomatedMidtransReconciliation(triggerMode);
+      const result = await runAutomatedMidtransReconciliation("manual");
       res.json({
         success: true,
         ...result,

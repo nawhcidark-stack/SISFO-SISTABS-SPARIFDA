@@ -29,7 +29,6 @@ import {
 } from "../utils/excelExport";
 import { MidtransBulkReportModal } from "./MidtransBulkReportModal";
 import { SingleMidtransReconcileModal } from "./SingleMidtransReconcileModal";
-import { AiMidtransReconciliationAssistant } from "./AiMidtransReconciliationAssistant";
 import MidtransPayModal from "./MidtransPayModal";
 import TeacherRoleTransitionModal from "./TeacherRoleTransitionModal";
 import { notifyFinancialUpdateLocally } from "../utils/syncEvents";
@@ -8859,8 +8858,6 @@ export default function AdminPanel({
 
         {adminTab === "rekonsiliasi" && (
           <div className="flex flex-col gap-6 w-full animate-fade-in text-left">
-            <AiMidtransReconciliationAssistant onReconciled={onRefresh} />
-
             <motion.div
               initial={{ opacity: 0, y: 15 }}
               animate={{ opacity: 1, y: 0 }}

@@ -34,9 +34,39 @@ export default function MidtransPayModal({
 
   const safeAmount = typeof amount === 'number' && !isNaN(amount) ? amount : (Number(amount) || 0);
 
+  const verifiedRef = React.useRef<boolean>(false);
+
+  const verifyRealOrderOnce = async (targetOrderId: string): Promise<boolean> => {
+    try {
+      const res = await fetch('/api/verify-midtrans-order', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ orderId: targetOrderId, silentCheck: true })
+      });
+      if (!res.ok) return false;
+      const data = await res.json();
+      return Boolean(data?.settled);
+    } catch {
+      return false;
+    }
+  };
+
+  const verifyRealOrderWithRetry = async (targetOrderId: string): Promise<boolean> => {
+    const delays = [0, 1800, 3500];
+    for (const delay of delays) {
+      if (delay > 0) {
+        await new Promise((resolve) => setTimeout(resolve, delay));
+      }
+      const settled = await verifyRealOrderOnce(targetOrderId);
+      if (settled) return true;
+    }
+    return false;
+  };
+
   useEffect(() => {
     if (!isOpen || !token) return;
 
+    verifiedRef.current = false;
     setErrorMessage(null);
 
     // If this is a mock token (e.g. Sandbox mode or local dev without active production keys)
@@ -46,6 +76,31 @@ export default function MidtransPayModal({
     }
 
     setStatus('loading');
+    let isCancelled = false;
+
+    const completeVerifiedSettlement = () => {
+      if (verifiedRef.current || isCancelled) return;
+      verifiedRef.current = true;
+      try {
+        if ((window as any).snap && typeof (window as any).snap.hide === 'function') {
+          (window as any).snap.hide();
+        }
+      } catch (_) {}
+      setStatus('success');
+      onSuccess();
+    };
+
+    // Lightweight background check ONLY while the real Snap popup is open (every 6s)
+    // Automatically detects QRIS / e-wallet / VA settlement without any manual action
+    const liveCheckTimer = orderId
+      ? window.setInterval(async () => {
+          if (verifiedRef.current || isCancelled) return;
+          const settled = await verifyRealOrderOnce(orderId);
+          if (settled) {
+            completeVerifiedSettlement();
+          }
+        }, 6000)
+      : undefined;
 
     // Function to initialize payment using client-side Snap SDK
     const initSnapPay = () => {
@@ -58,25 +113,31 @@ export default function MidtransPayModal({
 
       try {
         snapInstance.pay(token, {
-          onSuccess: function (result: any) {
-            console.log('Midtrans Snap Payment Success:', result);
+          onSuccess: async function (result: any) {
+            const resolvedOrderId = result?.order_id || orderId;
             setStatus('success');
-            // Instant verification request to update local database state securely
-            fetch('/api/simulate-payment-success', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ orderId, paymentType: result?.payment_type || 'Midtrans Snap' })
-            })
-              .then(() => {
-                onSuccess();
-              })
-              .catch((err) => {
-                console.error('Local verification sync failed:', err);
-                onSuccess();
-              });
+            if (resolvedOrderId) {
+              const verified = await verifyRealOrderWithRetry(resolvedOrderId);
+              if (!verified && !isProduction) {
+                // Sandbox fallback only when not in production mode
+                await fetch('/api/simulate-payment-success', {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({ orderId: resolvedOrderId, paymentType: result?.payment_type || 'Midtrans Snap' })
+                }).catch(() => {});
+              }
+            }
+            completeVerifiedSettlement();
           },
-          onPending: function (result: any) {
-            console.log('Midtrans Snap Payment Pending:', result);
+          onPending: async function (result: any) {
+            const resolvedOrderId = result?.order_id || orderId;
+            if (resolvedOrderId && !verifiedRef.current) {
+              const settled = await verifyRealOrderOnce(resolvedOrderId);
+              if (settled) {
+                completeVerifiedSettlement();
+                return;
+              }
+            }
             onClose();
           },
           onError: function (result: any) {
@@ -84,8 +145,14 @@ export default function MidtransPayModal({
             setStatus('error');
             setErrorMessage(result?.status_message || 'Terjadi kesalahan saat memproses pembayaran di Midtrans.');
           },
-          onClose: function () {
-            console.log('Midtrans Snap overlay closed by user');
+          onClose: async function () {
+            if (orderId && !verifiedRef.current) {
+              const settled = await verifyRealOrderOnce(orderId);
+              if (settled) {
+                completeVerifiedSettlement();
+                return;
+              }
+            }
             onClose();
           }
         });
@@ -150,6 +217,10 @@ export default function MidtransPayModal({
     }
 
     return () => {
+      isCancelled = true;
+      if (liveCheckTimer) {
+        window.clearInterval(liveCheckTimer);
+      }
       try {
         if ((window as any).snap && typeof (window as any).snap.hide === 'function') {
           (window as any).snap.hide();
@@ -216,21 +287,23 @@ export default function MidtransPayModal({
               <span className="text-slate-600 font-bold">Rp {safeAmount.toLocaleString('id-ID')}</span>
             </div>
 
-            {/* Fallback simulation button if popup is blocked */}
             <div className="mt-6 flex flex-col gap-2 w-full">
-              <button
-                type="button"
-                onClick={handleExecuteMockPayment}
-                className="w-full text-xs font-bold text-emerald-700 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 py-2 rounded-xl transition-all cursor-pointer flex items-center justify-center gap-1.5"
-              >
-                <CheckCircle2 size={13} /> Selesaikan Pembayaran Langsung (Bypass)
-              </button>
+              {redirectUrl && /^https:\/\//i.test(redirectUrl) && !redirectUrl.includes('mock-') && (
+                <a
+                  href={redirectUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="w-full text-xs font-bold text-emerald-700 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 py-2 rounded-xl transition-all cursor-pointer flex items-center justify-center gap-1.5"
+                >
+                  <ExternalLink size={13} /> Buka Halaman Pembayaran Midtrans
+                </a>
+              )}
               <button
                 type="button"
                 onClick={onClose}
                 className="w-full text-xs text-slate-500 hover:text-slate-800 border border-slate-200 hover:border-slate-300 rounded-xl px-4 py-2 transition-all font-semibold cursor-pointer"
               >
-                Batalkan Pembayaran
+                Tutup Jendela
               </button>
             </div>
           </div>
@@ -394,13 +467,15 @@ export default function MidtransPayModal({
               Pastikan konfigurasi Client Key dan Server Key (Production/Sandbox) di Panel Pengaturan Admin sudah diatur dengan benar dan sesuai lingkungan (Sandbox / Production).
             </p>
             <div className="mt-6 flex flex-col gap-2 w-full font-sans">
-              <button
-                type="button"
-                onClick={handleExecuteMockPayment}
-                className="w-full text-xs font-bold text-emerald-700 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 py-2.5 rounded-xl transition-all cursor-pointer flex items-center justify-center gap-1.5"
-              >
-                <CheckCircle2 size={13} /> Selesaikan Pembayaran (Mode Uji Coba)
-              </button>
+              {token?.startsWith('mock-') && (
+                <button
+                  type="button"
+                  onClick={handleExecuteMockPayment}
+                  className="w-full text-xs font-bold text-emerald-700 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 py-2.5 rounded-xl transition-all cursor-pointer flex items-center justify-center gap-1.5"
+                >
+                  <CheckCircle2 size={13} /> Selesaikan Pembayaran (Mode Uji Coba)
+                </button>
+              )}
               <button
                 type="button"
                 onClick={onClose}

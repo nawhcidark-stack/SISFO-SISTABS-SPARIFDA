@@ -943,11 +943,16 @@ export default function StudentPanel({
     return list;
   }, [bills, miscBills, transactions]);
 
-  // Silent background status sync (runs strictly in background, no UI display)
-  const hasTriggeredSilentReconcile = React.useRef<boolean>(false);
+  // Silent background status sync (event-driven: runs on mount & when returning from m-Banking/e-wallet ONLY if pending orders exist)
+  const lastSilentReconcileAtRef = React.useRef<number>(0);
   useEffect(() => {
-    if (currentStudent && pendingOrders.length > 0 && !hasTriggeredSilentReconcile.current) {
-      hasTriggeredSilentReconcile.current = true;
+    if (!currentStudent || pendingOrders.length === 0) return;
+
+    const triggerSilentVerify = () => {
+      const now = Date.now();
+      if (now - lastSilentReconcileAtRef.current < 20_000) return;
+      lastSilentReconcileAtRef.current = now;
+
       fetch('/api/student/auto-reconcile-retry', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -955,12 +960,30 @@ export default function StudentPanel({
       })
         .then(res => res.json())
         .then(data => {
-          if (data.reconciled && onRefresh) {
+          if ((data.reconciled || data.newlyResolvedCount > 0) && onRefresh) {
             onRefresh();
           }
         })
         .catch(() => {});
-    }
+    };
+
+    // 1. Check immediately on mount / new pending order
+    triggerSilentVerify();
+
+    // 2. Re-check automatically when student/parent switches back from BCA/BRI/GoPay/Dana/ShopeePay
+    const handleVisibilityOrFocus = () => {
+      if (document.visibilityState === 'visible') {
+        triggerSilentVerify();
+      }
+    };
+
+    document.addEventListener('visibilitychange', handleVisibilityOrFocus);
+    window.addEventListener('focus', handleVisibilityOrFocus);
+
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibilityOrFocus);
+      window.removeEventListener('focus', handleVisibilityOrFocus);
+    };
   }, [pendingOrders.length, currentStudent?.id]);
 
   // Buku Induk Editor states

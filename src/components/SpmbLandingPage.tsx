@@ -428,6 +428,34 @@ export default function SpmbLandingPage({
     loadConfig();
   }, []);
 
+  // Otomatis cek status pembayaran SPMB ketika pendaftar kembali dari aplikasi m-Banking / e-Wallet (hanya jika masih pending)
+  const lastSpmbAutoSyncRef = React.useRef<number>(0);
+  useEffect(() => {
+    const targetNisn = activeCandidate?.nisn;
+    const hasPendingSpmbPayment = Boolean(
+      activeCandidate && (
+        (!activeCandidate.tokenPaid && activeCandidate.tokenPaymentStatus !== 'paid' && activeCandidate.tokenPaymentStatus !== 'waived') ||
+        (!activeCandidate.reRegistrationPaid && activeCandidate.reRegistrationStatus === 'pending')
+      )
+    );
+    if (!targetNisn || !hasPendingSpmbPayment) return;
+
+    const handleReturnToTab = () => {
+      if (document.visibilityState !== 'visible') return;
+      const now = Date.now();
+      if (now - lastSpmbAutoSyncRef.current < 15_000) return;
+      lastSpmbAutoSyncRef.current = now;
+      handleCheckStatus(targetNisn);
+    };
+
+    document.addEventListener('visibilitychange', handleReturnToTab);
+    window.addEventListener('focus', handleReturnToTab);
+    return () => {
+      document.removeEventListener('visibilitychange', handleReturnToTab);
+      window.removeEventListener('focus', handleReturnToTab);
+    };
+  }, [activeCandidate?.nisn, activeCandidate?.tokenPaid, activeCandidate?.tokenPaymentStatus, activeCandidate?.reRegistrationPaid, activeCandidate?.reRegistrationStatus]);
+
   // Fetch Midtrans Config & Load Snap.js Script
   useEffect(() => {
     const initMidtransSnapScript = async () => {
@@ -1154,69 +1182,91 @@ export default function SpmbLandingPage({
     }
   };
 
-  // 2. Step 2: Handle Midtrans Payment Success (Token or Re-Registration)
+  // 2. Step 2: Handle Midtrans Payment Success (Token or Re-Registration) with automatic retry for gateway propagation delay
   const handlePaymentSuccess = async (verifiedOrderId?: string | null, verifiedType?: 'token' | 'rereg', paymentTypeStr?: string) => {
     setIsPayModalOpen(false);
     const orderIdToUse = verifiedOrderId || snapOrderId;
     const typeToUse = verifiedType || snapPayType;
+    const retryDelays = [0, 2000, 4000];
 
     if (typeToUse === 'token') {
-      try {
-        const res = await fetch('/api/spmb/verify-token-payment', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            candidateData: regForm,
-            orderId: orderIdToUse,
-            paymentType: paymentTypeStr || 'Midtrans Snap Online'
-          })
-        });
+      let lastErrorMsg = '';
+      for (const delay of retryDelays) {
+        if (delay > 0) await new Promise((r) => setTimeout(r, delay));
+        try {
+          const res = await fetch('/api/spmb/verify-token-payment', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              candidateData: regForm,
+              orderId: orderIdToUse,
+              paymentType: paymentTypeStr || 'Midtrans Snap Online'
+            })
+          });
 
-        if (res.ok) {
-          const verified = await res.json();
-          setActiveCandidate(verified.candidate);
-          setFullForm(initializeFullFormData(verified.candidate));
-          setSearchNisn(verified.candidate.nisn);
-          setActiveTab('portal');
-          setPortalTab('form'); // Direct to fill full Data Lengkap Siswa form
-          
-          QRCode.toDataURL(`SPMB-${verified.candidate.nisn}-${verified.candidate.fullName}`, {
-            margin: 1,
-            width: 140,
-            color: { dark: '#0f172a', light: '#ffffff' }
-          }).then(url => setQrCodeDataUrl(url)).catch(() => {});
-        } else {
-          const err = await res.json();
-          alert(err.error || 'Gagal memverifikasi status pembayaran token.');
+          if (res.ok) {
+            const verified = await res.json();
+            setActiveCandidate(verified.candidate);
+            setFullForm(initializeFullFormData(verified.candidate));
+            setSearchNisn(verified.candidate.nisn);
+            setActiveTab('portal');
+            setPortalTab('form');
+
+            QRCode.toDataURL(`SPMB-${verified.candidate.nisn}-${verified.candidate.fullName}`, {
+              margin: 1,
+              width: 140,
+              color: { dark: '#0f172a', light: '#ffffff' }
+            }).then(url => setQrCodeDataUrl(url)).catch(() => {});
+            return;
+          } else {
+            const err = await res.json().catch(() => ({}));
+            lastErrorMsg = err.error || 'Menunggu konfirmasi settlement dari Midtrans...';
+          }
+        } catch (e) {
+          console.error('Failed to verify token payment:', e);
         }
-      } catch (e) {
-        console.error('Failed to verify token payment:', e);
+      }
+      // Fallback: refresh candidate status directly (also triggers live Midtrans check on server)
+      const fallbackNisn = regForm.nisn || activeCandidate?.nisn;
+      if (fallbackNisn) {
+        await handleCheckStatus(fallbackNisn);
+      } else if (lastErrorMsg) {
+        setSnapError(lastErrorMsg);
       }
     } else if (typeToUse === 'rereg' && activeCandidate) {
-      try {
-        const res = await fetch('/api/spmb/verify-reregistration-payment', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            nisn: activeCandidate.nisn,
-            orderId: orderIdToUse,
-            amount: snapAmount,
-            selectedUniformSize,
-            customUniformNote,
-            paymentType: paymentTypeStr || 'Midtrans Snap Online'
-          })
-        });
+      let lastErrorMsg = '';
+      for (const delay of retryDelays) {
+        if (delay > 0) await new Promise((r) => setTimeout(r, delay));
+        try {
+          const res = await fetch('/api/spmb/verify-reregistration-payment', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              nisn: activeCandidate.nisn,
+              orderId: orderIdToUse,
+              amount: snapAmount,
+              selectedUniformSize,
+              customUniformNote,
+              paymentType: paymentTypeStr || 'Midtrans Snap Online'
+            })
+          });
 
-        if (res.ok) {
-          const verified = await res.json();
-          setActiveCandidate(verified.candidate);
-          setPortalTab('card'); // Direct to official acceptance card after re-registration
-        } else {
-          const err = await res.json();
-          alert(err.error || 'Gagal memverifikasi status daftar ulang.');
+          if (res.ok) {
+            const verified = await res.json();
+            setActiveCandidate(verified.candidate);
+            setPortalTab('card');
+            return;
+          } else {
+            const err = await res.json().catch(() => ({}));
+            lastErrorMsg = err.error || 'Menunggu konfirmasi settlement daftar ulang dari Midtrans...';
+          }
+        } catch (e) {
+          console.error('Failed to verify re-reg payment:', e);
         }
-      } catch (e) {
-        console.error('Failed to verify re-reg payment:', e);
+      }
+      await handleCheckStatus(activeCandidate.nisn);
+      if (lastErrorMsg) {
+        setSnapError(lastErrorMsg);
       }
     }
   };

@@ -1,3 +1,4 @@
+import crypto from "crypto";
 import { Router } from "express";
 import { 
   Student, 
@@ -738,7 +739,11 @@ export function createMidtransRouter(deps: MidtransRouterDeps): Router {
     if (!data.orderId) return;
     const existing = midtransTransactions.find(t => t.orderId === data.orderId || (data.transactionId && t.transactionId === data.transactionId));
     if (existing) {
-      existing.transactionStatus = data.transactionStatus;
+      // Never downgrade an already settled transaction back to pending
+      const alreadySettled = existing.transactionStatus === "settlement" || existing.transactionStatus === "capture";
+      if (!(alreadySettled && data.transactionStatus === "pending")) {
+        existing.transactionStatus = data.transactionStatus;
+      }
       if (data.transactionId) existing.transactionId = data.transactionId;
       if (data.paymentType) existing.paymentType = data.paymentType;
       if (data.settlementTime) existing.settlementTime = data.settlementTime;
@@ -746,6 +751,12 @@ export function createMidtransRouter(deps: MidtransRouterDeps): Router {
       if (data.studentName && !existing.studentName) existing.studentName = data.studentName;
       if (data.studentNis && !existing.studentNis) existing.studentNis = data.studentNis;
       if (data.description && !existing.description) existing.description = data.description;
+      if (data.rawResponse && typeof data.rawResponse === "object") {
+        existing.rawResponse = {
+          ...(existing.rawResponse && typeof existing.rawResponse === "object" ? existing.rawResponse : {}),
+          ...data.rawResponse
+        };
+      }
       existing.updatedAt = new Date().toISOString();
       if (persistEntity) {
         persistEntity("midtrans", existing).catch(() => {});
@@ -764,6 +775,7 @@ export function createMidtransRouter(deps: MidtransRouterDeps): Router {
         paymentType: data.paymentType || "Midtrans",
         transactionTime: data.transactionTime || new Date().toISOString(),
         settlementTime: data.settlementTime || (data.transactionStatus === "settlement" ? new Date().toISOString() : undefined),
+        rawResponse: data.rawResponse,
         createdAt: new Date().toISOString(),
         updatedAt: new Date().toISOString()
       };
@@ -935,13 +947,55 @@ export function createMidtransRouter(deps: MidtransRouterDeps): Router {
     });
   }
 
+  // Constant-time Midtrans Webhook SHA-512 Signature Verification
+  // Formula: SHA512(order_id + status_code + gross_amount + serverKey)
+  function verifyMidtransWebhookSignature(payload: any, serverKey: string): "valid" | "invalid" | "missing" {
+    const providedSig = typeof payload?.signature_key === "string" ? payload.signature_key.trim().toLowerCase() : "";
+    if (!providedSig) return "missing";
+    if (!serverKey) return "missing";
+
+    const orderId = String(payload?.order_id ?? "");
+    const statusCode = String(payload?.status_code ?? "");
+    const grossAmount = String(payload?.gross_amount ?? "");
+    const expectedSig = crypto
+      .createHash("sha512")
+      .update(`${orderId}${statusCode}${grossAmount}${serverKey}`)
+      .digest("hex")
+      .toLowerCase();
+
+    try {
+      const a = Buffer.from(providedSig, "utf8");
+      const b = Buffer.from(expectedSig, "utf8");
+      if (a.length !== b.length) return "invalid";
+      return crypto.timingSafeEqual(a, b) ? "valid" : "invalid";
+    } catch {
+      return "invalid";
+    }
+  }
+
+  async function fetchJsonWithTimeout(url: string, headers: Record<string, string>, timeoutMs = 8000): Promise<{ ok: boolean; status: number; data: any }> {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const res = await fetch(url, { method: "GET", headers, signal: controller.signal });
+      let data: any = null;
+      try {
+        data = await res.json();
+      } catch (_) {}
+      return { ok: res.ok, status: res.status, data };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   async function getMidtransStatus(orderId: string): Promise<any> {
     const serverKey = (midtransConfig.serverKey || process.env.MIDTRANS_SERVER_KEY || "").trim();
     if (!serverKey || !orderId) return null;
     const cleanId = String(orderId).trim().replace(/^#+/, "").replace(/^["']|["']$/g, "").trim();
     if (!cleanId) return null;
     const authHeader = Buffer.from(`${serverKey}:`).toString("base64");
-    
+    const headers = { "Authorization": `Basic ${authHeader}`, "Accept": "application/json" };
+
     const primaryUrl = midtransConfig.isProduction
       ? `https://api.midtrans.com/v2/${encodeURIComponent(cleanId)}/status`
       : `https://api.sandbox.midtrans.com/v2/${encodeURIComponent(cleanId)}/status`;
@@ -949,27 +1003,61 @@ export function createMidtransRouter(deps: MidtransRouterDeps): Router {
       ? `https://api.sandbox.midtrans.com/v2/${encodeURIComponent(cleanId)}/status`
       : `https://api.midtrans.com/v2/${encodeURIComponent(cleanId)}/status`;
 
-    try {
-      let res = await fetch(primaryUrl, {
-        method: "GET",
-        headers: { "Authorization": `Basic ${authHeader}`, "Accept": "application/json" }
-      });
-      if (res.ok) {
-        const data = await res.json();
-        if (data && data.status_code && data.status_code !== "404") return data;
+    // Primary environment with 1 retry on transient network timeout / 5xx
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const res = await fetchJsonWithTimeout(primaryUrl, headers, 8000);
+        if (res.ok && res.data && res.data.status_code && res.data.status_code !== "404") {
+          return res.data;
+        }
+        // Only retry primary on transient server error (5xx), not 404
+        if (res.status >= 500 && attempt === 0) {
+          await new Promise(r => setTimeout(r, 600));
+          continue;
+        }
+        break;
+      } catch (e) {
+        if (attempt === 0) {
+          await new Promise(r => setTimeout(r, 600));
+          continue;
+        }
+        console.error("[Midtrans Status Fetch Error]:", (e as Error)?.message || e);
       }
-      res = await fetch(fallbackUrl, {
-        method: "GET",
-        headers: { "Authorization": `Basic ${authHeader}`, "Accept": "application/json" }
-      });
-      if (res.ok) {
-        const data = await res.json();
-        if (data && data.status_code && data.status_code !== "404") return data;
-      }
-    } catch (e) {
-      console.error("[Midtrans Status Fetch Error]:", e);
     }
+
+    // Fallback check against alternate environment (helpful when keys/mode switched mid-flight)
+    try {
+      const res = await fetchJsonWithTimeout(fallbackUrl, headers, 6000);
+      if (res.ok && res.data && res.data.status_code && res.data.status_code !== "404") {
+        return res.data;
+      }
+    } catch (_) {}
+
     return null;
+  }
+
+  // Per-order concurrency lock so concurrent Webhook + Active Watcher + Client verification
+  // NEVER race, double-credit savings, or create duplicate BKU Kas rows.
+  const inFlightOrderLocks = new Map<string, Promise<{
+    status: "settled" | "expired" | "pending" | "not_found" | "no_change";
+    actionTaken: boolean;
+    detailMessage: string;
+    midtransStatus: any;
+  }>>();
+
+  // Active lightweight order watchers (cancelled immediately when webhook/client settles the order)
+  const activeOrderWatchTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  const activeOrderWatchStep = new Map<string, number>();
+
+  function cancelOrderWatcher(orderId: string) {
+    const clean = (orderId || "").trim();
+    if (!clean) return;
+    const timer = activeOrderWatchTimers.get(clean);
+    if (timer) {
+      clearTimeout(timer);
+      activeOrderWatchTimers.delete(clean);
+    }
+    activeOrderWatchStep.delete(clean);
   }
 
   const midtransAutoPollerStats = {
@@ -1348,6 +1436,34 @@ export function createMidtransRouter(deps: MidtransRouterDeps): Router {
     detailMessage: string;
     midtransStatus: any;
   }> {
+    const lockKey = (orderId || "").trim().toLowerCase();
+    if (!lockKey) {
+      return { status: "not_found", actionTaken: false, detailMessage: "Order ID kosong", midtransStatus: null };
+    }
+    const existingLock = inFlightOrderLocks.get(lockKey);
+    if (existingLock) {
+      // Wait for in-flight execution; if caller passed an authoritative settlement payload, re-run once lock clears
+      const firstResult = await existingLock;
+      const incomingTs = String(customMidtransStatus?.transaction_status || "").toLowerCase();
+      if (firstResult.status === "settled" || (incomingTs !== "settlement" && incomingTs !== "capture")) {
+        return firstResult;
+      }
+    }
+    const promise = _processMidtransOrderStatusCore(orderId, customMidtransStatus).finally(() => {
+      if (inFlightOrderLocks.get(lockKey) === promise) {
+        inFlightOrderLocks.delete(lockKey);
+      }
+    });
+    inFlightOrderLocks.set(lockKey, promise);
+    return promise;
+  }
+
+  async function _processMidtransOrderStatusCore(orderId: string, customMidtransStatus?: any): Promise<{
+    status: "settled" | "expired" | "pending" | "not_found" | "no_change";
+    actionTaken: boolean;
+    detailMessage: string;
+    midtransStatus: any;
+  }> {
     const cleanOrderId = (orderId || "").trim();
     if (!cleanOrderId) {
       return { status: "not_found", actionTaken: false, detailMessage: "Order ID kosong", midtransStatus: null };
@@ -1370,9 +1486,11 @@ export function createMidtransRouter(deps: MidtransRouterDeps): Router {
       }
     }
 
-    const ts = statusData.transaction_status || "";
-    const isSettled = ts === "settlement" || ts === "capture";
-    const isExpired = ts === "expire" || ts === "cancel" || ts === "deny";
+    const ts = String(statusData.transaction_status || "").toLowerCase();
+    const fraudStatus = String(statusData.fraud_status || "").toLowerCase();
+    // Capture is only settled when fraud_status is absent or 'accept' (never 'challenge'/'deny')
+    const isSettled = ts === "settlement" || (ts === "capture" && (!fraudStatus || fraudStatus === "accept"));
+    const isExpired = ts === "expire" || ts === "cancel" || ts === "deny" || ts === "failure";
     const paymentType = statusData.payment_type || "Online Gateway";
     const actualPaymentType = formatMidtransPaymentMethod(paymentType);
     const midtransTime = statusData.settlement_time || statusData.transaction_time || "";
@@ -1383,13 +1501,32 @@ export function createMidtransRouter(deps: MidtransRouterDeps): Router {
     const upperTargetOrderId = targetOrderId.toUpperCase();
     const upperCleanOrderId = cleanOrderId.toUpperCase();
 
+    // Stop any background watcher immediately once order reaches terminal state
+    if (isSettled || isExpired) {
+      cancelOrderWatcher(cleanOrderId);
+      if (targetOrderId !== cleanOrderId) cancelOrderWatcher(targetOrderId);
+    }
+
+    // Retrieve stored order->bill mapping metadata (survives when user generates a 2nd QRIS/VA and pays the 1st!)
+    const storedMtRecord = midtransTransactions.find(
+      t => t.orderId === targetOrderId || t.orderId === cleanOrderId || (targetTransactionId && t.transactionId === targetTransactionId)
+    );
+    const relatedMeta = (storedMtRecord?.rawResponse && typeof storedMtRecord.rawResponse === "object")
+      ? storedMtRecord.rawResponse
+      : {};
+    const relatedSppIds: string[] = Array.isArray(relatedMeta.relatedSppIds) ? relatedMeta.relatedSppIds : [];
+    const relatedMiscIds: string[] = Array.isArray(relatedMeta.relatedMiscIds) ? relatedMeta.relatedMiscIds : [];
+    const relatedSavingsIds: string[] = Array.isArray(relatedMeta.relatedSavingsIds) ? relatedMeta.relatedSavingsIds : [];
+
     let actionTaken = false;
     let detailMessage = "";
+    const persistTasks: Promise<any>[] = [];
 
     // 1. SPP BILLS
     if (upperTargetOrderId.startsWith("SPP-") || upperCleanOrderId.startsWith("SPP-")) {
       const activeOrderId = upperTargetOrderId.startsWith("SPP-") ? targetOrderId : cleanOrderId;
-      const bill = findSppBillMatching(activeOrderId, sppBills, undefined, { studentsList: students, miscBillsList: miscBills }) || 
+      const bill = (relatedSppIds.length > 0 ? sppBills.find(b => relatedSppIds.includes(b.id)) : undefined) ||
+                   findSppBillMatching(activeOrderId, sppBills, undefined, { studentsList: students, miscBillsList: miscBills }) || 
                    findSppBillMatching(cleanOrderId, sppBills, undefined, { studentsList: students, miscBillsList: miscBills });
       if (bill) {
         if (isManuallyWaivedSppBill(bill)) {
@@ -1484,12 +1621,20 @@ export function createMidtransRouter(deps: MidtransRouterDeps): Router {
             const student = students.find(s => s.id === bill.studentId);
             detailMessage = `Tagihan SPP ${bill.month} ${bill.year} (${student?.name || "Siswa"}) sudah berstatus LUNAS.`;
           }
-        } else if (isExpired && bill.status === "pending") {
+        } else if (isExpired && bill.status === "pending" && (bill.orderId === activeOrderId || bill.orderId === cleanOrderId)) {
           bill.status = "unpaid";
           bill.orderId = undefined;
           actionTaken = true;
+          recordOrUpdateMidtransTransaction({
+            orderId: targetOrderId,
+            transactionId: targetTransactionId,
+            billType: "spp",
+            grossAmount: bill.amount,
+            transactionStatus: ts === "cancel" ? "cancel" : ts === "deny" ? "deny" : "expire",
+            paymentType: actualPaymentType
+          });
           if (persistEntity) {
-            persistEntity("sppBills", bill).catch(err => console.error("Error persisting reset SPP to MySQL:", err));
+            persistTasks.push(persistEntity("sppBills", bill).catch(err => console.error("Error persisting reset SPP to MySQL:", err)));
           }
           detailMessage = `Tagihan SPP ${bill.month} ${bill.year} direset menjadi belum bayar karena expired/cancel.`;
         }
@@ -1499,7 +1644,8 @@ export function createMidtransRouter(deps: MidtransRouterDeps): Router {
     // 2. MISC BILLS
     else if (upperTargetOrderId.startsWith("MISC-") || upperCleanOrderId.startsWith("MISC-")) {
       const activeOrderId = upperTargetOrderId.startsWith("MISC-") ? targetOrderId : cleanOrderId;
-      const bill = findMiscBillMatching(activeOrderId, miscBills, undefined, { studentsList: students }) ||
+      const bill = (relatedMiscIds.length > 0 ? miscBills.find(m => relatedMiscIds.includes(m.id)) : undefined) ||
+                   findMiscBillMatching(activeOrderId, miscBills, undefined, { studentsList: students }) ||
                    findMiscBillMatching(cleanOrderId, miscBills, undefined, { studentsList: students }) ||
                    miscBills.find(m => m.orderId === activeOrderId || m.orderId === cleanOrderId || m.id === cleanOrderId);
       if (bill) {
@@ -1574,12 +1720,20 @@ export function createMidtransRouter(deps: MidtransRouterDeps): Router {
             actionTaken = true;
             detailMessage = `Tagihan Non-SPP "${bill.title}" sudah berstatus LUNAS.`;
           }
-        } else if (isExpired && bill.status === "pending") {
+        } else if (isExpired && bill.status === "pending" && (bill.orderId === activeOrderId || bill.orderId === cleanOrderId)) {
           bill.status = "unpaid";
           bill.orderId = undefined;
           actionTaken = true;
+          recordOrUpdateMidtransTransaction({
+            orderId: targetOrderId,
+            transactionId: targetTransactionId,
+            billType: "misc",
+            grossAmount: bill.amount,
+            transactionStatus: ts === "cancel" ? "cancel" : ts === "deny" ? "deny" : "expire",
+            paymentType: actualPaymentType
+          });
           if (persistEntity) {
-            persistEntity("miscBills", bill).catch(err => console.error("Error persisting reset Misc to MySQL:", err));
+            persistTasks.push(persistEntity("miscBills", bill).catch(err => console.error("Error persisting reset Misc to MySQL:", err)));
           }
           detailMessage = `Tagihan Non-SPP "${bill.title}" direset menjadi belum bayar karena expired.`;
         }
@@ -1589,7 +1743,8 @@ export function createMidtransRouter(deps: MidtransRouterDeps): Router {
     // 3. SAVINGS DEPOSITS
     else if (upperTargetOrderId.startsWith("SAV-") || upperCleanOrderId.startsWith("SAV-")) {
       const activeOrderId = upperTargetOrderId.startsWith("SAV-") ? targetOrderId : cleanOrderId;
-      const trans = savingsTransactions.find(t => t.orderId === activeOrderId || t.orderId === cleanOrderId || t.id === cleanOrderId);
+      const trans = (relatedSavingsIds.length > 0 ? savingsTransactions.find(t => relatedSavingsIds.includes(t.id)) : undefined) ||
+                    savingsTransactions.find(t => t.orderId === activeOrderId || t.orderId === cleanOrderId || t.id === cleanOrderId);
       if (trans) {
         if (trans.isVoidedByAdmin || voidedPayments.some(v => v.billId === trans.id || (trans.orderId && v.orderId === trans.orderId))) {
           return { status: "settled", actionTaken: false, detailMessage: `Transaksi setoran tabungan ini telah dibatalkan / dikoreksi oleh Admin dan tidak boleh dipulihkan otomatis.`, midtransStatus: statusData };
@@ -1654,9 +1809,9 @@ export function createMidtransRouter(deps: MidtransRouterDeps): Router {
     // 4. MULTI-BILL CART
     else if (upperTargetOrderId.startsWith("CART-") || upperCleanOrderId.startsWith("CART-") || upperTargetOrderId.startsWith("COLLECTIVE-CART-") || upperCleanOrderId.startsWith("COLLECTIVE-CART-")) {
       const activeOrderId = (upperTargetOrderId.startsWith("CART-") || upperTargetOrderId.startsWith("COLLECTIVE-CART-")) ? targetOrderId : cleanOrderId;
-      const matchedSpp = sppBills.filter(b => (b.orderId === activeOrderId || b.orderId === cleanOrderId));
-      const matchedMisc = miscBills.filter(m => (m.orderId === activeOrderId || m.orderId === cleanOrderId));
-      const matchedSavings = savingsTransactions.filter(t => (t.orderId === activeOrderId || t.orderId === cleanOrderId));
+      const matchedSpp = sppBills.filter(b => b.orderId === activeOrderId || b.orderId === cleanOrderId || relatedSppIds.includes(b.id));
+      const matchedMisc = miscBills.filter(m => m.orderId === activeOrderId || m.orderId === cleanOrderId || relatedMiscIds.includes(m.id));
+      const matchedSavings = savingsTransactions.filter(t => t.orderId === activeOrderId || t.orderId === cleanOrderId || relatedSavingsIds.includes(t.id));
 
       if (matchedSpp.length > 0 || matchedMisc.length > 0 || matchedSavings.length > 0) {
         if (isSettled) {
@@ -1753,25 +1908,61 @@ export function createMidtransRouter(deps: MidtransRouterDeps): Router {
               ).catch(() => {});
             }
 
+            // Record in Kas BKU Bendahara for Cart SPP/Non-SPP if not already recorded
+            const cartBillTotal = matchedSpp.reduce((sum, b) => sum + (Number(b.amount) || 0), 0) +
+                                  matchedMisc.reduce((sum, m) => sum + (Number(m.amount) || 0), 0);
+            const existingCartKas = treasurerTransactions.find(t => (t.orderId && t.orderId === activeOrderId) || (targetTransactionId && t.transactionId === targetTransactionId));
+            if (!existingCartKas && cartBillTotal > 0) {
+              const newCartKas: TreasurerTransaction = {
+                id: `trx-kas-cart-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+                type: "incoming",
+                category: matchedSpp.length > 0 ? "Pembayaran Keranjang SPP" : "Pembayaran Keranjang Non-SPP",
+                amount: cartBillTotal,
+                description: `Pembayaran Online Midtrans Keranjang (${matchedSpp.length} SPP, ${matchedMisc.length} Non-SPP) (${student?.name || "Siswa"}) [Order: ${activeOrderId}]`,
+                date: resolvedPaidAt.substring(0, 10),
+                source: matchedSpp.length > 0 ? "spp" : "custom",
+                studentName: student?.name,
+                studentId: student?.id,
+                nis: student?.nis,
+                createdBy: "Midtrans Gateway (Online)",
+                paymentMethod: "bank",
+                orderId: activeOrderId,
+                transactionId: targetTransactionId,
+                fundingSource: "Kas Bank/Midtrans"
+              };
+              treasurerTransactions.unshift(newCartKas);
+              if (persistEntity) {
+                persistTasks.push(persistEntity("treasurerTransactions", newCartKas).catch(err => console.error("Error persisting cart Kas:", err)));
+              }
+            }
+
             if (persistEntities) {
-              if (matchedSpp.length > 0) persistEntities("sppBills", matchedSpp).catch(err => console.error("Error persisting cart SPP to MySQL:", err));
-              if (matchedMisc.length > 0) persistEntities("miscBills", matchedMisc).catch(err => console.error("Error persisting cart Misc to MySQL:", err));
-              if (matchedSavings.length > 0) persistEntities("savingsTransactions", matchedSavings).catch(err => console.error("Error persisting cart Savings to MySQL:", err));
+              if (matchedSpp.length > 0) persistTasks.push(persistEntities("sppBills", matchedSpp).catch(err => console.error("Error persisting cart SPP to MySQL:", err)));
+              if (matchedMisc.length > 0) persistTasks.push(persistEntities("miscBills", matchedMisc).catch(err => console.error("Error persisting cart Misc to MySQL:", err)));
+              if (matchedSavings.length > 0) persistTasks.push(persistEntities("savingsTransactions", matchedSavings).catch(err => console.error("Error persisting cart Savings to MySQL:", err)));
             }
             if (persistEntity && student) {
-              persistEntity("students", student).catch(err => console.error("Error persisting cart student balance to MySQL:", err));
+              persistTasks.push(persistEntity("students", student).catch(err => console.error("Error persisting cart student balance to MySQL:", err)));
             }
 
             detailMessage = `Keranjang pembayaran (${matchedSpp.length} SPP, ${matchedMisc.length} Non-SPP, ${matchedSavings.length} Tabungan) berhasil di-settle LUNAS.`;
           }
         } else if (isExpired) {
-          matchedSpp.forEach(b => { if (b.status === "pending") { b.status = "unpaid"; b.orderId = undefined; actionTaken = true; } });
-          matchedMisc.forEach(m => { if (m.status === "pending") { m.status = "unpaid"; m.orderId = undefined; actionTaken = true; } });
-          matchedSavings.forEach(t => { if (t.status === "pending") { t.status = "failed"; actionTaken = true; } });
+          matchedSpp.forEach(b => { if (b.status === "pending" && (b.orderId === activeOrderId || b.orderId === cleanOrderId)) { b.status = "unpaid"; b.orderId = undefined; actionTaken = true; } });
+          matchedMisc.forEach(m => { if (m.status === "pending" && (m.orderId === activeOrderId || m.orderId === cleanOrderId)) { m.status = "unpaid"; m.orderId = undefined; actionTaken = true; } });
+          matchedSavings.forEach(t => { if (t.status === "pending" && (t.orderId === activeOrderId || t.orderId === cleanOrderId)) { t.status = "failed"; actionTaken = true; } });
+          recordOrUpdateMidtransTransaction({
+            orderId: activeOrderId,
+            transactionId: targetTransactionId,
+            billType: "cart",
+            grossAmount: Number(statusData.gross_amount) || 0,
+            transactionStatus: ts === "cancel" ? "cancel" : ts === "deny" ? "deny" : "expire",
+            paymentType: actualPaymentType
+          });
           if (persistEntities) {
-            if (matchedSpp.length > 0) persistEntities("sppBills", matchedSpp).catch(err => console.error("Error persisting expired cart SPP to MySQL:", err));
-            if (matchedMisc.length > 0) persistEntities("miscBills", matchedMisc).catch(err => console.error("Error persisting expired cart Misc to MySQL:", err));
-            if (matchedSavings.length > 0) persistEntities("savingsTransactions", matchedSavings).catch(err => console.error("Error persisting expired cart Savings to MySQL:", err));
+            if (matchedSpp.length > 0) persistTasks.push(persistEntities("sppBills", matchedSpp).catch(err => console.error("Error persisting expired cart SPP to MySQL:", err)));
+            if (matchedMisc.length > 0) persistTasks.push(persistEntities("miscBills", matchedMisc).catch(err => console.error("Error persisting expired cart Misc to MySQL:", err)));
+            if (matchedSavings.length > 0) persistTasks.push(persistEntities("savingsTransactions", matchedSavings).catch(err => console.error("Error persisting expired cart Savings to MySQL:", err)));
           }
           detailMessage = `Keranjang pembayaran direset karena expired/cancel.`;
         }
@@ -1963,16 +2154,12 @@ export function createMidtransRouter(deps: MidtransRouterDeps): Router {
             }
             candidate.cashPaymentDeadline = candidate.tokenExpiryTime;
             candidate.updatedAt = new Date().toISOString();
-            saveState();
-            try {
-              const { directSaveEntityToMysql } = require("../mysqlService");
-              directSaveEntityToMysql("spmb_candidates", candidate).catch(() => {});
-            } catch (_) {}
             actionTaken = true;
             detailMessage = `Pembayaran token SPMB a.n ${candidate.fullName} telah expired di Midtrans. Masa tenggang diperpanjang 3 hari untuk opsi Bayar Tunai di Sekolah (s.d. ${candidate.tokenExpiryTime} WIB).`;
           }
         } else if (isRereg) {
           if (isSettled) {
+            const wasPaid = Boolean(candidate.reRegistrationPaid && candidate.reRegistrationStatus === "paid");
             const grossAmt = Number(statusData?.gross_amount) || Number(candidate.reRegistrationAmount) || Number(candidate.reRegistrationFee) || 560000;
             candidate.tokenPaid = true;
             candidate.tokenPaymentStatus = "paid";
@@ -2002,8 +2189,29 @@ export function createMidtransRouter(deps: MidtransRouterDeps): Router {
               settlementTime: resolvedPaidAt
             });
 
+            if (!wasPaid) {
+              broadcastNotification({
+                id: `notif-spmb-rereg-${Date.now()}-${candidate.nisn || candidate.id}`,
+                title: "Daftar Ulang SPMB Lunas ✅",
+                message: `Pembayaran Daftar Ulang SPMB a.n. ${candidate.fullName} (${candidate.nisn || candidate.registrationNo}) sebesar Rp ${grossAmt.toLocaleString("id-ID")} via ${actualPaymentType} telah LUNAS otomatis.`,
+                type: "payment",
+                category: "pembayaran",
+                createdAt: new Date().toISOString()
+              });
+            }
+
             detailMessage = `Daftar Ulang SPMB a.n ${candidate.fullName} (${candidate.registrationNo}) sebesar Rp ${grossAmt.toLocaleString('id-ID')} berhasil di-settle LUNAS.`;
-          } else if (isExpired && candidate.reRegistrationStatus === "pending") {
+          } else if (ts === "pending") {
+            if (candidate.reRegistrationStatus !== "paid") {
+              candidate.reRegistrationStatus = "pending";
+              candidate.reRegistrationOrderId = targetOrderId;
+              candidate.reRegistrationMethod = actualPaymentType;
+              candidate.reRegistrationPaymentMethod = actualPaymentType;
+              candidate.updatedAt = new Date().toISOString();
+              actionTaken = true;
+              detailMessage = `Pembayaran daftar ulang SPMB a.n ${candidate.fullName} berstatus PENDING di Midtrans.`;
+            }
+          } else if (isExpired && candidate.reRegistrationStatus === "pending" && (candidate.reRegistrationOrderId === activeOrderId || candidate.reRegistrationOrderId === cleanOrderId)) {
             candidate.reRegistrationStatus = "unpaid";
             candidate.reRegistrationOrderId = undefined;
             actionTaken = true;
@@ -2011,7 +2219,7 @@ export function createMidtransRouter(deps: MidtransRouterDeps): Router {
           }
         }
         if (actionTaken && persistEntity) {
-          persistEntity("spmbCandidates", candidate).catch(err => console.error("Error persisting SPMB candidate to MySQL:", err));
+          persistTasks.push(persistEntity("spmbCandidates", candidate).catch(err => console.error("Error persisting SPMB candidate to MySQL:", err)));
         }
       }
     }
@@ -2235,6 +2443,10 @@ export function createMidtransRouter(deps: MidtransRouterDeps): Router {
           }
         }
       }
+    }
+
+    if (persistTasks.length > 0) {
+      await Promise.allSettled(persistTasks);
     }
 
     if (actionTaken) {
@@ -3016,7 +3228,238 @@ export function createMidtransRouter(deps: MidtransRouterDeps): Router {
     console.error("[AI MIDTRANS ASSISTANT] Init restore waived SPP error:", e);
   }
 
-  // Fitur AI Asisten Rekonsiliasi otomatis telah dinonaktifkan; rekonsiliasi dijalankan secara manual saat diminta admin.
+  // =========================================================================
+  // LIGHTWEIGHT ZERO-MISS MIDTRANS AUTO-VERIFICATION ENGINE (SHOPEE-GRADE)
+  // 1) Primary: Instant push via /api/midtrans-webhook (0 idle load)
+  // 2) Secondary: Event-driven exponential-backoff watcher ONLY for newly created active orders
+  // 3) Safety-Net: Ultra-light 5-min in-memory sweeper (0 MySQL queries when idle, max 8 due orders/cycle)
+  // =========================================================================
+  const ACTIVE_WATCH_DELAYS_MS = [
+    20_000,       // +20s  (QRIS / GoPay / ShopeePay / Dana instant)
+    60_000,       // +1m   (QRIS / e-wallet)
+    180_000,      // +3m   (m-Banking VA)
+    600_000,      // +10m  (m-Banking VA)
+    1_800_000,    // +30m  (ATM / VA)
+    7_200_000,    // +2h   (VA / Convenience Store)
+    21_600_000,   // +6h   (VA)
+    64_800_000    // +18h  (VA before 24h expiry)
+  ];
+
+  // Track last Midtrans API probe time per order to avoid redundant outbound calls
+  const lastGatewayProbeAt = new Map<string, number>();
+
+  function watchOrderUntilFinal(orderId: string) {
+    const clean = (orderId || "").trim();
+    if (!clean) return;
+    // Do not schedule watchers for mock/non-Midtrans orders
+    if (clean.toUpperCase().startsWith("TUNAI-") || clean.toUpperCase().startsWith("ORD-WAIVED")) return;
+
+    // Reset watcher for this order
+    cancelOrderWatcher(clean);
+    activeOrderWatchStep.set(clean, 0);
+
+    const scheduleStep = (stepIndex: number) => {
+      if (stepIndex >= ACTIVE_WATCH_DELAYS_MS.length) {
+        cancelOrderWatcher(clean);
+        return;
+      }
+      const delay = ACTIVE_WATCH_DELAYS_MS[stepIndex];
+      const timer = setTimeout(async () => {
+        activeOrderWatchTimers.delete(clean);
+        try {
+          const serverKey = (midtransConfig.serverKey || process.env.MIDTRANS_SERVER_KEY || "").trim();
+          if (!serverKey || midtransConfig.isDisabled) {
+            cancelOrderWatcher(clean);
+            return;
+          }
+
+          // Skip if already settled/expired locally by webhook or client
+          const mtRec = midtransTransactions.find(t => t.orderId === clean);
+          if (mtRec && (mtRec.transactionStatus === "settlement" || mtRec.transactionStatus === "capture" || mtRec.transactionStatus === "expire" || mtRec.transactionStatus === "cancel" || mtRec.transactionStatus === "deny")) {
+            // Double check if settled in midtransTransactions but somehow local bill still pending
+            if (mtRec.transactionStatus === "settlement" || mtRec.transactionStatus === "capture") {
+              await processMidtransOrderStatus(clean, {
+                order_id: clean,
+                transaction_id: mtRec.transactionId || clean,
+                transaction_status: mtRec.transactionStatus,
+                payment_type: mtRec.paymentType || "Midtrans",
+                settlement_time: mtRec.settlementTime || mtRec.updatedAt || new Date().toISOString(),
+                gross_amount: mtRec.grossAmount || 0
+              });
+            }
+            cancelOrderWatcher(clean);
+            return;
+          }
+
+          lastGatewayProbeAt.set(clean, Date.now());
+          const result = await processMidtransOrderStatus(clean);
+          if (result.status === "settled" || result.status === "expired") {
+            cancelOrderWatcher(clean);
+            return;
+          }
+        } catch (err) {
+          console.error(`[Midtrans Active Watcher] Error checking ${clean}:`, (err as Error)?.message || err);
+        }
+
+        // Still pending -> schedule next exponential backoff check
+        activeOrderWatchStep.set(clean, stepIndex + 1);
+        scheduleStep(stepIndex + 1);
+      }, delay);
+
+      if (typeof timer.unref === "function") timer.unref();
+      activeOrderWatchTimers.set(clean, timer);
+    };
+
+    scheduleStep(0);
+  }
+
+  let isSafetySweepRunning = false;
+  async function runLightweightSafetyNetSweep(source: "startup" | "interval" = "interval") {
+    if (isSafetySweepRunning) return;
+    isSafetySweepRunning = true;
+    try {
+      const now = Date.now();
+      const voidedOrdSet = new Set((voidedPayments || []).map(v => (v.orderId || "").trim()).filter(Boolean));
+      const voidedBillSet = new Set((voidedPayments || []).map(v => (v.billId || "").trim()).filter(Boolean));
+
+      // PASS A (0 network, 0 idle DB): Reconcile any midtransTransactions already marked settlement/capture
+      // whose local SPP/Misc/Savings/SPMB record is still pending/unpaid.
+      for (const mt of midtransTransactions) {
+        if (mt.transactionStatus !== "settlement" && mt.transactionStatus !== "capture") continue;
+        const cleanOrd = (mt.orderId || "").trim();
+        if (!cleanOrd || voidedOrdSet.has(cleanOrd) || cleanOrd.toUpperCase().startsWith("ORD-WAIVED")) continue;
+
+        const meta = (mt.rawResponse && typeof mt.rawResponse === "object") ? mt.rawResponse : {};
+        const relSpp: string[] = Array.isArray(meta.relatedSppIds) ? meta.relatedSppIds : [];
+        const relMisc: string[] = Array.isArray(meta.relatedMiscIds) ? meta.relatedMiscIds : [];
+        const relSav: string[] = Array.isArray(meta.relatedSavingsIds) ? meta.relatedSavingsIds : [];
+
+        const hasUnsettledLocal =
+          sppBills.some(b => !isManuallyWaivedSppBill(b) && !b.isVoidedByAdmin && !voidedBillSet.has(b.id) && b.status !== "paid" && (b.orderId === cleanOrd || relSpp.includes(b.id))) ||
+          miscBills.some(m => !m.isVoidedByAdmin && !voidedBillSet.has(m.id) && m.status !== "paid" && (m.orderId === cleanOrd || relMisc.includes(m.id))) ||
+          savingsTransactions.some(t => !t.isVoidedByAdmin && !voidedBillSet.has(t.id) && t.status !== "success" && (t.orderId === cleanOrd || relSav.includes(t.id))) ||
+          spmbCandidates.some(c =>
+            (c.tokenPaymentOrderId === cleanOrd && !c.tokenPaid) ||
+            (c.reRegistrationOrderId === cleanOrd && !c.reRegistrationPaid)
+          );
+
+        if (hasUnsettledLocal) {
+          await processMidtransOrderStatus(cleanOrd, {
+            order_id: cleanOrd,
+            transaction_id: mt.transactionId || cleanOrd,
+            transaction_status: mt.transactionStatus,
+            payment_type: mt.paymentType || "Midtrans",
+            settlement_time: mt.settlementTime || mt.updatedAt || new Date().toISOString(),
+            gross_amount: mt.grossAmount || 0
+          });
+        }
+      }
+
+      // PASS B (Adaptive lightweight live check): Only runs when serverKey is configured AND pending orders exist
+      const serverKey = (midtransConfig.serverKey || process.env.MIDTRANS_SERVER_KEY || "").trim();
+      if (!serverKey || midtransConfig.isDisabled) return;
+
+      const MAX_ORDER_AGE_MS = 48 * 60 * 60 * 1000; // 48 hours window (covers VA 24h + late settlement buffer)
+      const pendingCandidates = new Map<string, number>(); // orderId -> createdTimestamp
+
+      const registerCandidate = (orderId?: string, createdAtStr?: string) => {
+        const ord = (orderId || "").trim();
+        if (!ord) return;
+        const upper = ord.toUpperCase();
+        if (voidedOrdSet.has(ord) || upper.startsWith("ORD-WAIVED") || upper.startsWith("TUNAI-")) return;
+        // Must look like a Midtrans order
+        if (!/^(SPP-|MISC-|SAV-|CART-|COLLECTIVE-CART-|SPMB-TOKEN-|SPMB-REREG-)/.test(upper)) return;
+        const parsedTime = createdAtStr ? Date.parse(createdAtStr) : NaN;
+        const ts = !isNaN(parsedTime) ? parsedTime : now;
+        // Skip orders older than 48h from automatic sweep to keep server ultra-light
+        if (now - ts > MAX_ORDER_AGE_MS) return;
+        const prev = pendingCandidates.get(ord);
+        if (prev === undefined || ts > prev) {
+          pendingCandidates.set(ord, ts);
+        }
+      };
+
+      sppBills.forEach(b => {
+        if (!isManuallyWaivedSppBill(b) && !b.isVoidedByAdmin && !voidedBillSet.has(b.id) && (b.status === "pending" || b.status === "unpaid") && b.orderId) {
+          registerCandidate(b.orderId, (b as any).updatedAt || (b as any).createdAt);
+        }
+      });
+      miscBills.forEach(m => {
+        if (!m.isVoidedByAdmin && !voidedBillSet.has(m.id) && m.status !== "paid" && m.orderId) {
+          registerCandidate(m.orderId, (m as any).updatedAt || (m as any).createdAt);
+        }
+      });
+      savingsTransactions.forEach(t => {
+        if (!t.isVoidedByAdmin && !voidedBillSet.has(t.id) && t.status === "pending" && t.orderId) {
+          registerCandidate(t.orderId, t.createdAt);
+        }
+      });
+      spmbCandidates.forEach(c => {
+        if (!c.tokenPaid && c.tokenPaymentOrderId) {
+          registerCandidate(c.tokenPaymentOrderId, c.updatedAt || c.createdAt);
+        }
+        if (!c.reRegistrationPaid && c.reRegistrationOrderId) {
+          registerCandidate(c.reRegistrationOrderId, c.updatedAt || c.createdAt);
+        }
+      });
+      // Also include recent pending records in midtransTransactions (catches multi-attempt older QRIS/VA!)
+      midtransTransactions.forEach(mt => {
+        if (mt.transactionStatus === "pending" && mt.orderId) {
+          registerCandidate(mt.orderId, mt.updatedAt || mt.createdAt || mt.transactionTime);
+        }
+      });
+
+      if (pendingCandidates.size === 0) return;
+
+      // Filter only orders whose adaptive cooldown has elapsed (max 8 per sweep so server stays feather-light)
+      const dueOrders: string[] = [];
+      for (const [ordId, createdTs] of Array.from(pendingCandidates.entries())) {
+        const ageMs = Math.max(0, now - createdTs);
+        const lastProbe = lastGatewayProbeAt.get(ordId) || 0;
+        const requiredCooldown =
+          source === "startup" ? 0 :
+          ageMs < 10 * 60_000 ? 4.5 * 60_000 :       // <10m old: every ~5m
+          ageMs < 2 * 60 * 60_000 ? 15 * 60_000 :    // 10m-2h old: every 15m
+          ageMs < 24 * 60 * 60_000 ? 45 * 60_000 :   // 2h-24h old: every 45m
+          120 * 60_000;                              // 24h-48h old: every 2h
+
+        if (now - lastProbe >= requiredCooldown) {
+          dueOrders.push(ordId);
+          if (dueOrders.length >= 8) break;
+        }
+      }
+
+      // Process due orders sequentially (max 1 concurrent request -> zero CPU/socket spike)
+      for (const ordId of dueOrders) {
+        lastGatewayProbeAt.set(ordId, Date.now());
+        try {
+          await processMidtransOrderStatus(ordId);
+        } catch (err) {
+          console.error(`[Midtrans Safety Sweep] Error checking ${ordId}:`, (err as Error)?.message || err);
+        }
+      }
+
+      // Prune stale probe timestamps (> 48h) so memory never grows
+      if (lastGatewayProbeAt.size > 300) {
+        for (const [k, ts] of Array.from(lastGatewayProbeAt.entries())) {
+          if (now - ts > MAX_ORDER_AGE_MS) lastGatewayProbeAt.delete(k);
+        }
+      }
+    } finally {
+      isSafetySweepRunning = false;
+    }
+  }
+
+  // Startup catch-up sweep (25s after boot, after MySQL hydration) + gentle 5-minute in-memory safety sweep
+  const startupSweepTimer = setTimeout(() => {
+    runLightweightSafetyNetSweep("startup").catch(() => {});
+  }, 25_000);
+  if (typeof startupSweepTimer.unref === "function") startupSweepTimer.unref();
+
+  const periodicSweepInterval = setInterval(() => {
+    runLightweightSafetyNetSweep("interval").catch(() => {});
+  }, 5 * 60_000);
+  if (typeof periodicSweepInterval.unref === "function") periodicSweepInterval.unref();
 
   // =========================================================================
   // API ROUTE DEFINITIONS
@@ -3195,18 +3638,40 @@ export function createMidtransRouter(deps: MidtransRouterDeps): Router {
     return Array.from(orderIds);
   }
 
+  // Lightweight per-student cooldown map (prevents spam while NEVER permanently locking out verification)
+  const studentAutoCheckCooldownMap = new Map<string, number>();
+
   async function executeStudentAutoReconcileRetry(studentId: string, specificOrderId?: string) {
     const pendingOrders = getStudentPendingMidtransOrders(studentId, specificOrderId);
+    // Also include recent pending orders from midtransTransactions belonging to this student (handles multi-attempt QRIS/VA!)
+    const studentObj = students.find(s => s.id === studentId);
+    const pendingSet = new Set<string>(pendingOrders);
+    if (studentObj) {
+      const cutoff = Date.now() - 48 * 60 * 60 * 1000;
+      midtransTransactions.forEach(mt => {
+        if (mt.transactionStatus === "pending" && mt.orderId) {
+          const meta = (mt.rawResponse && typeof mt.rawResponse === "object") ? mt.rawResponse : {};
+          const belongsToStudent =
+            meta.studentId === studentId ||
+            (studentObj.nis && mt.studentNis && String(mt.studentNis).trim() === String(studentObj.nis).trim());
+          const ts = Date.parse(mt.updatedAt || mt.createdAt || mt.transactionTime || "");
+          if (belongsToStudent && (isNaN(ts) || ts >= cutoff)) {
+            pendingSet.add(mt.orderId);
+          }
+        }
+      });
+    }
+    const ordersToVerify = Array.from(pendingSet);
 
     let state = studentRetryMap.get(studentId);
-    if (!state || (specificOrderId && state.currentOrderId && specificOrderId !== state.currentOrderId)) {
+    if (!state) {
       state = {
         studentId,
         currentOrderId: specificOrderId,
         attempts: 0,
         maxAttempts: 3,
         lastAttemptAt: new Date().toISOString(),
-        pendingOrderIds: pendingOrders,
+        pendingOrderIds: ordersToVerify,
         resolvedOrderIds: [],
         isExhausted: false,
         status: "idle",
@@ -3215,9 +3680,10 @@ export function createMidtransRouter(deps: MidtransRouterDeps): Router {
       studentRetryMap.set(studentId, state);
     }
 
-    if (pendingOrders.length === 0) {
+    if (ordersToVerify.length === 0) {
       state.status = "settled";
       state.pendingOrderIds = [];
+      state.isExhausted = false;
       state.lastMessage = "Semua tagihan dan setoran tabungan siswa telah lunas / masuk saldo.";
       return {
         success: true,
@@ -3228,18 +3694,15 @@ export function createMidtransRouter(deps: MidtransRouterDeps): Router {
         newlyResolvedCount: 0,
         pendingOrders: [],
         resolvedOrders: state.resolvedOrderIds,
-        isExhausted: state.isExhausted,
+        isExhausted: false,
         message: state.lastMessage
       };
     }
 
-    // STRICT 3x POLICY:
-    // Jika jatah 3x percobaan rekonsiliasi habis maka tidak ada percobaan lagi.
-    // Percobaan berikutnya baru aktif jika ada transaksi baru.
-    if (state.attempts >= 3 || state.isExhausted) {
-      state.isExhausted = true;
-      state.status = "pending";
-      state.lastMessage = "Jatah 3x percobaan rekonsiliasi habis. Percobaan selanjutnya pada transaksi berikutnya.";
+    // Lightweight 15-second cooldown per student (unless a specific new orderId is explicitly checked)
+    const now = Date.now();
+    const lastCheck = studentAutoCheckCooldownMap.get(studentId) || 0;
+    if (!specificOrderId && now - lastCheck < 15_000) {
       return {
         success: true,
         reconciled: false,
@@ -3247,20 +3710,25 @@ export function createMidtransRouter(deps: MidtransRouterDeps): Router {
         maxAttempts: 3,
         resolvedCount: state.resolvedOrderIds.length,
         newlyResolvedCount: 0,
-        pendingOrders,
+        pendingOrders: ordersToVerify,
         resolvedOrders: state.resolvedOrderIds,
-        isExhausted: true,
-        message: state.lastMessage
+        isExhausted: false,
+        throttled: true,
+        message: "Menunggu jeda singkat sebelum pemeriksaan otomatis berikutnya."
       };
     }
+    studentAutoCheckCooldownMap.set(studentId, now);
 
     state.attempts += 1;
+    state.currentOrderId = specificOrderId || state.currentOrderId;
     state.lastAttemptAt = new Date().toISOString();
     state.status = "retrying";
+    state.isExhausted = false;
 
     let newlyResolvedCount = 0;
-    for (const ordId of pendingOrders) {
+    for (const ordId of ordersToVerify) {
       try {
+        lastGatewayProbeAt.set(ordId, Date.now());
         const result = await processMidtransOrderStatus(ordId);
         if (result.actionTaken || result.status === "settled") {
           newlyResolvedCount++;
@@ -3279,40 +3747,40 @@ export function createMidtransRouter(deps: MidtransRouterDeps): Router {
     if (remainingPending.length === 0) {
       state.status = "settled";
       state.isExhausted = false;
-      state.lastMessage = `Rekonsiliasi otomatis latar belakang berhasil pada percobaan ke-${state.attempts}/3. Transaksi lunas / saldo masuk.`;
+      state.lastMessage = "Transaksi Midtrans berhasil diverifikasi otomatis LUNAS.";
       saveState();
 
-      broadcastNotification({
-        id: `auto-recon-${Date.now()}-${studentId}`,
-        studentId,
-        title: "Pembayaran Terverifikasi Lunas ✅",
-        message: `Status transaksi Midtrans Anda berhasil diverifikasi otomatis LUNAS.`,
-        type: "payment",
-        category: "pembayaran",
-        createdAt: new Date().toISOString()
-      });
-    } else if (state.attempts >= 3) {
-      state.status = "pending";
-      state.isExhausted = true;
-      state.lastMessage = `Jatah 3x percobaan rekonsiliasi otomatis habis. Percobaan selanjutnya pada transaksi berikutnya.`;
+      if (newlyResolvedCount > 0) {
+        broadcastNotification({
+          id: `auto-recon-${Date.now()}-${studentId}`,
+          studentId,
+          title: "Pembayaran Terverifikasi Lunas ✅",
+          message: "Status transaksi Midtrans Anda berhasil diverifikasi otomatis LUNAS.",
+          type: "payment",
+          category: "pembayaran",
+          createdAt: new Date().toISOString()
+        });
+      }
     } else {
-      state.status = "retrying";
+      state.status = "pending";
       state.isExhausted = false;
-      state.lastMessage = `Percobaan rekonsiliasi latar belakang ke-${state.attempts} dari 3 telah dijalankan.`;
+      state.lastMessage = newlyResolvedCount > 0
+        ? `${newlyResolvedCount} transaksi berhasil diverifikasi lunas.`
+        : "Menunggu konfirmasi settlement dari Midtrans.";
     }
 
     studentRetryMap.set(studentId, state);
 
     return {
       success: true,
-      reconciled: remainingPending.length === 0,
+      reconciled: remainingPending.length === 0 || newlyResolvedCount > 0,
       attempt: state.attempts,
       maxAttempts: 3,
       resolvedCount: state.resolvedOrderIds.length,
       newlyResolvedCount,
       pendingOrders: remainingPending,
       resolvedOrders: state.resolvedOrderIds,
-      isExhausted: state.isExhausted,
+      isExhausted: false,
       message: state.lastMessage
     };
   }
@@ -3320,7 +3788,6 @@ export function createMidtransRouter(deps: MidtransRouterDeps): Router {
   function scheduleStudentAutoReconcileQueue(studentId: string, orderId: string) {
     if (!studentId || !orderId) return;
 
-    // Reset attempt counter ONLY upon creating a new transaction (orderId)
     studentRetryMap.set(studentId, {
       studentId,
       currentOrderId: orderId,
@@ -3331,44 +3798,11 @@ export function createMidtransRouter(deps: MidtransRouterDeps): Router {
       resolvedOrderIds: [],
       isExhausted: false,
       status: "retrying",
-      lastMessage: `Memulai rekonsiliasi otomatis latar belakang untuk order ${orderId}...`
+      lastMessage: `Memantau status pembayaran otomatis untuk order ${orderId}...`
     });
 
-    // Attempt 1: ~4s
-    setTimeout(async () => {
-      try {
-        const st = studentRetryMap.get(studentId);
-        if (st && !st.isExhausted && st.currentOrderId === orderId && st.attempts < 1) {
-          await executeStudentAutoReconcileRetry(studentId, orderId);
-        }
-      } catch (e) {
-        console.error(`[STUDENT AUTO-RETRY BACKGROUND] Error Percobaan 1 ${studentId}:`, e);
-      }
-    }, 4000);
-
-    // Attempt 2: ~12s
-    setTimeout(async () => {
-      try {
-        const st = studentRetryMap.get(studentId);
-        if (st && !st.isExhausted && st.currentOrderId === orderId && st.attempts < 2) {
-          await executeStudentAutoReconcileRetry(studentId, orderId);
-        }
-      } catch (e) {
-        console.error(`[STUDENT AUTO-RETRY BACKGROUND] Error Percobaan 2 ${studentId}:`, e);
-      }
-    }, 12000);
-
-    // Attempt 3: ~24s
-    setTimeout(async () => {
-      try {
-        const st = studentRetryMap.get(studentId);
-        if (st && !st.isExhausted && st.currentOrderId === orderId && st.attempts < 3) {
-          await executeStudentAutoReconcileRetry(studentId, orderId);
-        }
-      } catch (e) {
-        console.error(`[STUDENT AUTO-RETRY BACKGROUND] Error Percobaan 3 ${studentId}:`, e);
-      }
-    }, 24000);
+    // Delegate to lightweight exponential-backoff watcher (automatically cancelled on webhook settlement)
+    watchOrderUntilFinal(orderId);
   }
 
   router.post("/verify-midtrans-pending", async (req, res) => {
@@ -3474,6 +3908,9 @@ export function createMidtransRouter(deps: MidtransRouterDeps): Router {
     bill.orderId = orderId;
     bill.status = "pending";
     saveState();
+    if (persistEntity) {
+      await persistEntity("sppBills", bill).catch(() => {});
+    }
     scheduleStudentAutoReconcileQueue(student.id, orderId);
 
     const hasMidtrans = midtransConfig.serverKey && midtransConfig.clientKey;
@@ -3535,7 +3972,11 @@ export function createMidtransRouter(deps: MidtransRouterDeps): Router {
         studentNis: student.nis,
         description: `SPP ${bill.month} ${bill.year}`,
         transactionStatus: "pending",
-        paymentType: "Midtrans Snap"
+        paymentType: "Midtrans Snap",
+        rawResponse: {
+          studentId: student.id,
+          relatedSppIds: [bill.id]
+        }
       });
 
       res.json({
@@ -3736,7 +4177,13 @@ export function createMidtransRouter(deps: MidtransRouterDeps): Router {
         studentNis: student.nis,
         description: `Paket Pembayaran (${selectedSpp.length} SPP, ${selectedMisc.length} Non-SPP, ${selectedSavings.length} Tabungan)`,
         transactionStatus: "pending",
-        paymentType: "Midtrans Snap Cart"
+        paymentType: "Midtrans Snap Cart",
+        rawResponse: {
+          studentId: student.id,
+          relatedSppIds: selectedSpp.map(b => b.id),
+          relatedMiscIds: selectedMisc.map(m => m.id),
+          relatedSavingsIds: createdCartSavings.map(t => t.id)
+        }
       });
 
       res.json({
@@ -3787,6 +4234,9 @@ export function createMidtransRouter(deps: MidtransRouterDeps): Router {
     bill.orderId = orderId;
     bill.status = "pending";
     saveState();
+    if (persistEntity) {
+      await persistEntity("miscBills", bill).catch(() => {});
+    }
     scheduleStudentAutoReconcileQueue(student.id, orderId);
 
     const hasMidtrans = midtransConfig.serverKey && midtransConfig.clientKey;
@@ -3834,7 +4284,11 @@ export function createMidtransRouter(deps: MidtransRouterDeps): Router {
         studentNis: student.nis,
         description: bill.title,
         transactionStatus: "pending",
-        paymentType: "Midtrans Snap"
+        paymentType: "Midtrans Snap",
+        rawResponse: {
+          studentId: student.id,
+          relatedMiscIds: [bill.id]
+        }
       });
 
       res.json({
@@ -3937,7 +4391,11 @@ export function createMidtransRouter(deps: MidtransRouterDeps): Router {
         studentNis: student.nis,
         description: "Setor Tabungan Siswa",
         transactionStatus: "pending",
-        paymentType: "Midtrans Snap"
+        paymentType: "Midtrans Snap",
+        rawResponse: {
+          studentId: student.id,
+          relatedSavingsIds: [trans.id]
+        }
       });
 
       res.json({
@@ -4120,179 +4578,161 @@ export function createMidtransRouter(deps: MidtransRouterDeps): Router {
   });
 
   // 15. Midtrans Webhook (Direct HTTP POST callback from Midtrans)
+  // Instant, zero-load, event-driven settlement for ALL modules (SPP, Non-SPP, Tabungan, Keranjang, SPMB, Koperasi).
   router.post("/midtrans-webhook", async (req, res) => {
-    const webhookData = req.body;
-    const { order_id, transaction_status, payment_type, gross_amount, transaction_id } = webhookData;
-    console.log("[Midtrans Webhook Callback]:", { order_id, transaction_status, payment_type, gross_amount, transaction_id });
-
-    if (!order_id) {
+    const webhookData = req.body || {};
+    const rawOrderId = typeof webhookData.order_id === "string" ? webhookData.order_id.trim() : "";
+    if (!rawOrderId) {
       return res.status(400).json({ status: "error", message: "Order ID missing" });
     }
 
+    const serverKey = (midtransConfig.serverKey || process.env.MIDTRANS_SERVER_KEY || "").trim();
+    const sigCheck = verifyMidtransWebhookSignature(webhookData, serverKey);
+
+    if (serverKey && sigCheck === "invalid") {
+      console.warn("[Midtrans Webhook] Rejected invalid signature_key for order:", rawOrderId);
+      return res.status(403).json({ status: "error", message: "Invalid webhook signature" });
+    }
+
+    // Authoritative payload resolution:
+    // - If SHA-512 signature_key is valid -> trust verified Midtrans payload immediately (zero extra network call!)
+    // - If signature_key is missing while serverKey is configured -> confirm live against Midtrans Status API
+    let verifiedPayload = webhookData;
+    if (serverKey && sigCheck === "missing") {
+      const liveStatus = await getMidtransStatus(rawOrderId);
+      if (!liveStatus || !liveStatus.transaction_status) {
+        return res.status(403).json({
+          status: "error",
+          message: "Webhook tanpa signature_key tidak terkonfirmasi di Gateway Midtrans."
+        });
+      }
+      verifiedPayload = liveStatus;
+    }
+
+    const order_id = String(verifiedPayload.order_id || rawOrderId).trim();
+    const transaction_status = String(verifiedPayload.transaction_status || "").toLowerCase();
+    const payment_type = verifiedPayload.payment_type;
+    const gross_amount = verifiedPayload.gross_amount;
+    const transaction_id = verifiedPayload.transaction_id;
+
+    console.log("[Midtrans Webhook Verified]:", {
+      order_id,
+      transaction_status,
+      fraud_status: verifiedPayload.fraud_status,
+      payment_type,
+      gross_amount,
+      transaction_id,
+      sigCheck
+    });
+
     try {
-      // 1. Catat di riwayat transaksi Midtrans
-      const upperWebhookOrderId = String(order_id).toUpperCase();
+      const upperWebhookOrderId = order_id.toUpperCase();
+      const resolvedBillType: MidtransTransactionRecord["billType"] =
+        upperWebhookOrderId.startsWith("SPP-") ? "spp" :
+        upperWebhookOrderId.startsWith("MISC-") ? "misc" :
+        upperWebhookOrderId.startsWith("SAV-") ? "savings" :
+        (upperWebhookOrderId.startsWith("CART-") || upperWebhookOrderId.startsWith("COLLECTIVE-CART-")) ? "cart" :
+        upperWebhookOrderId.startsWith("SPMB-REREG-") ? "spmb_reregistration" :
+        upperWebhookOrderId.startsWith("SPMB-") ? "spmb_token" :
+        "other";
+
+      const normalizedMtStatus: MidtransTransactionRecord["transactionStatus"] =
+        transaction_status === "settlement" ? "settlement" :
+        transaction_status === "capture" ? "capture" :
+        transaction_status === "pending" ? "pending" :
+        transaction_status === "expire" ? "expire" :
+        transaction_status === "cancel" ? "cancel" :
+        transaction_status === "deny" ? "deny" :
+        transaction_status === "refund" || transaction_status === "partial_refund" ? "refund" :
+        "failure";
+
+      // 1. Always record/update the transaction log first
       recordOrUpdateMidtransTransaction({
         orderId: order_id,
         transactionId: transaction_id,
-        billType: upperWebhookOrderId.startsWith("SPMB-REREG-")
-          ? "spmb_reregistration"
-          : (upperWebhookOrderId.startsWith("SPMB-") ? "spmb_token" : "other"),
+        billType: resolvedBillType,
         grossAmount: Number(gross_amount) || 0,
-        transactionStatus: transaction_status,
+        transactionStatus: normalizedMtStatus,
         paymentType: formatMidtransPaymentMethod(payment_type),
-        settlementTime: webhookData.settlement_time || webhookData.transaction_time || new Date().toISOString(),
+        transactionTime: verifiedPayload.transaction_time ? parseMidtransTime(verifiedPayload.transaction_time) : undefined,
+        settlementTime: (transaction_status === "settlement" || transaction_status === "capture")
+          ? parseMidtransTime(verifiedPayload.settlement_time || verifiedPayload.transaction_time || "")
+          : undefined,
         description: `Callback Midtrans [${order_id}] - Status: ${transaction_status}`
       });
 
-      // 2. Jika transaksi SPMB Token atau Daftar Ulang, sinkronkan langsung status calon murid baru
-      let spmbActionTaken = false;
-      if (upperWebhookOrderId.startsWith("SPMB-TOKEN-")) {
-        const candIdx = spmbCandidates.findIndex(c => 
-          c.tokenPaymentOrderId === order_id || 
-          c.tokenOrderId === order_id || 
-          (c.nisn && String(order_id).includes(c.nisn))
-        );
-        if (candIdx !== -1) {
-          const candidate = spmbCandidates[candIdx];
-          const ts = String(transaction_status || "").toLowerCase();
-          const isSettled = ts === "settlement" || ts === "capture";
-          const isPending = ts === "pending";
-          const isExpired = ts === "expire" || ts === "cancel" || ts === "deny";
+      // 2. Process ALL payment types automatically (SPP, Non-SPP, Tabungan, Keranjang, SPMB Token, SPMB Daftar Ulang)
+      const reconResult = await processMidtransOrderStatus(order_id, verifiedPayload);
 
-          if (isSettled) {
-            candidate.tokenPaid = true;
-            candidate.tokenPaymentStatus = "paid";
-            candidate.tokenPaidAt = webhookData.settlement_time || webhookData.transaction_time || new Date().toISOString();
-            candidate.tokenPaymentMethod = formatMidtransPaymentMethod(payment_type);
-            candidate.tokenPaymentOrderId = order_id;
-            if (!candidate.status || (candidate.status as string) === "pending" || (candidate.status as string) === "token_pending") {
-              candidate.status = "registered";
-            }
-            candidate.updatedAt = new Date().toISOString();
-            saveState();
-            if (persistEntity) persistEntity("spmbCandidates", candidate).catch(() => {});
-            spmbActionTaken = true;
-          } else if (isPending) {
-            candidate.tokenPaid = false;
-            candidate.tokenPaymentStatus = "pending";
-            if (webhookData.expiry_time) candidate.tokenExpiryTime = webhookData.expiry_time;
-            if (webhookData.va_numbers) candidate.tokenVaNumbers = webhookData.va_numbers;
-            if (payment_type) candidate.tokenPaymentType = payment_type;
-            candidate.tokenPaymentMethod = formatMidtransPaymentMethod(payment_type);
-            candidate.updatedAt = new Date().toISOString();
-            saveState();
-            if (persistEntity) persistEntity("spmbCandidates", candidate).catch(() => {});
-            spmbActionTaken = true;
-          } else if (isExpired) {
-            candidate.tokenSnapExpired = true;
-            candidate.tokenPaymentStatus = "pending";
-            candidate.snapExpiredAt = new Date().toISOString();
-
-            const threeDaysLater = new Date(Date.now() + 3 * 24 * 60 * 60 * 1000);
-            const y = threeDaysLater.getFullYear();
-            const mo = String(threeDaysLater.getMonth() + 1).padStart(2, '0');
-            const da = String(threeDaysLater.getDate()).padStart(2, '0');
-            const ho = String(threeDaysLater.getHours()).padStart(2, '0');
-            const mi = String(threeDaysLater.getMinutes()).padStart(2, '0');
-            const se = String(threeDaysLater.getSeconds()).padStart(2, '0');
-            const expiryStr = `${y}-${mo}-${da} ${ho}:${mi}:${se}`;
-
-            if (!candidate.tokenExpiryTime || new Date(candidate.tokenExpiryTime.replace(" ", "T")).getTime() < threeDaysLater.getTime()) {
-              candidate.tokenExpiryTime = expiryStr;
-            }
-            candidate.cashPaymentDeadline = candidate.tokenExpiryTime;
-            candidate.updatedAt = new Date().toISOString();
-            saveState();
-            if (persistEntity) persistEntity("spmbCandidates", candidate).catch(() => {});
-            spmbActionTaken = true;
-          }
-        }
-      } else if (upperWebhookOrderId.startsWith("SPMB-REREG-")) {
-        const candIdx = spmbCandidates.findIndex(c => 
-          c.reRegistrationOrderId === order_id || 
-          (c.nisn && String(order_id).includes(c.nisn))
-        );
-        if (candIdx !== -1) {
-          const candidate = spmbCandidates[candIdx];
-          const ts = String(transaction_status || "").toLowerCase();
-          const isSettled = ts === "settlement" || ts === "capture";
-          const isPending = ts === "pending";
-          const isExpired = ts === "expire" || ts === "cancel" || ts === "deny";
-
-          if (isSettled) {
-            const grossAmt = Number(gross_amount) || Number(candidate.reRegistrationAmount) || Number(candidate.reRegistrationFee) || 560000;
-            const formattedMethod = formatMidtransPaymentMethod(payment_type);
-            candidate.tokenPaid = true;
-            candidate.tokenPaymentStatus = "paid";
-            candidate.reRegistrationPaid = true;
-            candidate.reRegistrationStatus = "paid";
-            candidate.reRegistrationPaidAt = webhookData.settlement_time || webhookData.transaction_time || new Date().toISOString();
-            candidate.reRegistrationMethod = formattedMethod;
-            candidate.reRegistrationPaymentMethod = formattedMethod;
-            candidate.reRegistrationOrderId = order_id;
-            candidate.reRegistrationAmount = grossAmt;
-            candidate.totalReRegistrationPaid = grossAmt;
-            candidate.reRegistrationFee = grossAmt;
-            candidate.status = (candidate.documentsUploaded || candidate.isFormCompleted) ? "accepted" : "re_registered";
-            candidate.updatedAt = new Date().toISOString();
-            saveState();
-            if (persistEntity) persistEntity("spmbCandidates", candidate).catch(() => {});
-            spmbActionTaken = true;
-          } else if (isPending) {
-            if (candidate.reRegistrationStatus !== "paid") {
-              candidate.reRegistrationStatus = "pending";
-              candidate.reRegistrationOrderId = order_id;
-              candidate.reRegistrationMethod = formatMidtransPaymentMethod(payment_type);
-              candidate.reRegistrationPaymentMethod = formatMidtransPaymentMethod(payment_type);
-              candidate.updatedAt = new Date().toISOString();
-              saveState();
-              if (persistEntity) persistEntity("spmbCandidates", candidate).catch(() => {});
-              spmbActionTaken = true;
-            }
-          } else if (isExpired) {
-            if (candidate.reRegistrationStatus === "pending") {
-              candidate.reRegistrationStatus = "unpaid";
-              candidate.updatedAt = new Date().toISOString();
-              saveState();
-              if (persistEntity) persistEntity("spmbCandidates", candidate).catch(() => {});
-              spmbActionTaken = true;
-            }
-          }
-        }
+      // If Midtrans reports pending (e.g. VA generated), ensure lightweight watcher is active in case settlement webhook ever drops
+      if (transaction_status === "pending") {
+        watchOrderUntilFinal(order_id);
       }
 
-      res.json({
+      return res.json({
         status: "ok",
-        actionTaken: spmbActionTaken,
-        message: spmbActionTaken 
-          ? `Callback Midtrans untuk SPMB [${order_id}] berhasil diproses (Status: ${transaction_status}).`
-          : "Callback Midtrans diterima dan dicatat dalam riwayat transaksi. Rekonsiliasi otomatis dinonaktifkan untuk tagihan internal sekolah."
+        orderId: order_id,
+        transactionStatus: transaction_status,
+        actionTaken: reconResult.actionTaken,
+        message: reconResult.detailMessage || `Callback Midtrans [${order_id}] berhasil diproses (Status: ${transaction_status}).`
       });
     } catch (e) {
       const err = e as Error;
       console.error("[Midtrans Webhook Error]:", err);
-      res.status(500).json({ status: "error", message: err.message });
+      return res.status(500).json({ status: "error", message: err.message });
     }
   });
 
-  // 16. Verify single order directly
+  // 16. Verify single order directly (supports silentCheck for lightweight live auto-detection)
   router.post("/verify-midtrans-order", async (req, res) => {
-    const { orderId } = req.body;
+    const { orderId, silentCheck = false } = req.body || {};
     if (!orderId || typeof orderId !== "string" || !orderId.trim()) {
       return res.status(400).json({ error: "Order ID atau nomor referensi wajib diisi." });
     }
     const cleanOrderId = orderId.trim().replace(/^#+/, "").replace(/^["']|["']$/g, "").trim();
 
     try {
+      // Fast path: check if already settled locally (avoids unnecessary outbound Midtrans API hit!)
+      const existingSettledMt = midtransTransactions.find(
+        t => t.orderId === cleanOrderId && (t.transactionStatus === "settlement" || t.transactionStatus === "capture")
+      );
+      if (existingSettledMt && silentCheck) {
+        const localRecon = await processMidtransOrderStatus(cleanOrderId, {
+          order_id: cleanOrderId,
+          transaction_id: existingSettledMt.transactionId || cleanOrderId,
+          transaction_status: existingSettledMt.transactionStatus,
+          payment_type: existingSettledMt.paymentType || "Midtrans",
+          settlement_time: existingSettledMt.settlementTime || existingSettledMt.updatedAt || new Date().toISOString(),
+          gross_amount: existingSettledMt.grossAmount || 0
+        });
+        return res.json({
+          success: true,
+          settled: true,
+          transactionStatus: existingSettledMt.transactionStatus,
+          type: localRecon.actionTaken ? "reconciled" : "already_settled",
+          message: localRecon.detailMessage || "Pembayaran sudah berstatus LUNAS.",
+          reconResult: localRecon
+        });
+      }
+
+      lastGatewayProbeAt.set(cleanOrderId, Date.now());
       const midtransStatus = await getMidtransStatus(cleanOrderId);
       if (!midtransStatus) {
+        if (silentCheck) {
+          return res.json({
+            success: true,
+            settled: false,
+            transactionStatus: "not_found",
+            message: "Menunggu transaksi tercatat di Midtrans."
+          });
+        }
         const localSpp = sppBills.find(b => b.orderId === cleanOrderId || b.id === cleanOrderId);
         const localMisc = miscBills.find(b => b.orderId === cleanOrderId || b.id === cleanOrderId);
         const localSavings = savingsTransactions.find(t => t.orderId === cleanOrderId || t.id === cleanOrderId);
         if (localSpp || localMisc || localSavings) {
           return res.json({
             success: true,
+            settled: false,
             type: "local_only",
             message: "Data transaksi ditemukan di sistem internal sekolah.",
             item: localSpp || localMisc || localSavings
@@ -4301,9 +4741,24 @@ export function createMidtransRouter(deps: MidtransRouterDeps): Router {
         return res.status(404).json({ error: `Order ID '${cleanOrderId}' tidak ditemukan di Gateway Midtrans maupun database lokal.` });
       }
 
-      const ts = midtransStatus.transaction_status;
-      const isSettled = ts === "settlement" || ts === "capture";
+      const ts = String(midtransStatus.transaction_status || "").toLowerCase();
+      const fraudStatus = String(midtransStatus.fraud_status || "").toLowerCase();
+      const isSettled = ts === "settlement" || (ts === "capture" && (!fraudStatus || fraudStatus === "accept"));
+      const isExpired = ts === "expire" || ts === "cancel" || ts === "deny" || ts === "failure";
+
       if (!isSettled) {
+        if (isExpired) {
+          await processMidtransOrderStatus(cleanOrderId, midtransStatus);
+        }
+        if (silentCheck) {
+          return res.json({
+            success: true,
+            settled: false,
+            expired: isExpired,
+            transactionStatus: ts || "pending",
+            midtransStatus
+          });
+        }
         return res.status(400).json({
           error: `Transaksi ditemukan di Midtrans tetapi status saat ini adalah '${(ts || 'unknown').toUpperCase()}'. Hanya transaksi dengan status SETTLEMENT/CAPTURE yang dapat diverifikasi sebagai LUNAS.`,
           midtransStatus
@@ -4313,6 +4768,8 @@ export function createMidtransRouter(deps: MidtransRouterDeps): Router {
       const reconResult = await processMidtransOrderStatus(cleanOrderId, midtransStatus);
       return res.json({
         success: true,
+        settled: true,
+        transactionStatus: ts,
         type: reconResult.actionTaken ? "reconciled" : "midtrans_only",
         message: reconResult.actionTaken
           ? `BERHASIL! ${reconResult.detailMessage || "Status pembayaran tagihan telah diperbarui menjadi LUNAS."}`

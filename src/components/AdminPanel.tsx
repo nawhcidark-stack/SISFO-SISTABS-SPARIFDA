@@ -2958,6 +2958,8 @@ export default function AdminPanel({
 
   // Bulk Savings Withdrawal States
   const [isBulkWithdrawOpen, setIsBulkWithdrawOpen] = useState(false);
+  const [bulkWithdrawPurpose, setBulkWithdrawPurpose] = useState<"general" | "misc_bill">("general");
+  const [bulkMiscBillTitle, setBulkMiscBillTitle] = useState<string>("");
   const [bulkTargetMode, setBulkTargetMode] = useState<"class" | "checklist" | "grade">("class");
   const [bulkGrade, setBulkGrade] = useState<"7" | "8" | "9">("7");
   const [bulkTargetClass, setBulkTargetClass] = useState<string>("");
@@ -2969,12 +2971,16 @@ export default function AdminPanel({
   const [bulkNotes, setBulkNotes] = useState("");
   const [bulkAllowDebt, setBulkAllowDebt] = useState(true);
   const [bulkProcessing, setBulkProcessing] = useState(false);
+  const [bulkConfirmPending, setBulkConfirmPending] = useState(false);
   const [bulkFeedback, setBulkFeedback] = useState<{
     success: boolean;
     message: string;
     successCount?: number;
     totalDeducted?: number;
     skippedCount?: number;
+    skippedNoBillCount?: number;
+    paidMiscCount?: number;
+    miscBillTitle?: string;
   } | null>(null);
 
   // Auto-select initial class for bulk savings withdrawal
@@ -3067,6 +3073,158 @@ export default function AdminPanel({
   const handleDeselectAllBulkFiltered = (studentList: Student[]) => {
     const idsSet = new Set(studentList.map((s) => s.id));
     setSelectedBulkStudentIds((prev) => prev.filter((id) => !idsSet.has(id)));
+  };
+
+  // Distinct Misc Bill titles with unpaid counts for Bulk Savings Withdrawal -> Misc Bill Payment
+  const availableBulkMiscTitles = useMemo(() => {
+    const map = new Map<string, { title: string; unpaidCount: number; totalCount: number; minAmount: number; maxAmount: number }>();
+    for (const b of miscBills) {
+      const title = String(b.title || "").trim();
+      if (!title) continue;
+      const amt = Number(b.amount) || 0;
+      const entry = map.get(title) || {
+        title,
+        unpaidCount: 0,
+        totalCount: 0,
+        minAmount: amt,
+        maxAmount: amt,
+      };
+      entry.totalCount += 1;
+      if (b.status !== "paid") {
+        entry.unpaidCount += 1;
+        if (amt > 0) {
+          entry.minAmount = entry.minAmount > 0 ? Math.min(entry.minAmount, amt) : amt;
+          entry.maxAmount = Math.max(entry.maxAmount, amt);
+        }
+      }
+      map.set(title, entry);
+    }
+    return Array.from(map.values())
+      .filter((item) => item.unpaidCount > 0)
+      .sort((a, b) => a.title.localeCompare(b.title));
+  }, [miscBills]);
+
+  // Auto-select first unpaid misc bill title when switching to misc_bill mode
+  useEffect(() => {
+    if (bulkWithdrawPurpose === "misc_bill") {
+      if (
+        (!bulkMiscBillTitle || !availableBulkMiscTitles.some((t) => t.title === bulkMiscBillTitle)) &&
+        availableBulkMiscTitles.length > 0
+      ) {
+        const firstTitle = availableBulkMiscTitles[0].title;
+        setBulkMiscBillTitle(firstTitle);
+        setBulkNotes(`Pembayaran Tagihan Lain-Lain: ${firstTitle}`);
+      }
+    }
+  }, [bulkWithdrawPurpose, availableBulkMiscTitles, bulkMiscBillTitle]);
+
+  // Reset inline confirmation whenever bulk form configuration changes
+  useEffect(() => {
+    setBulkConfirmPending(false);
+  }, [
+    bulkWithdrawPurpose,
+    bulkMiscBillTitle,
+    bulkTargetMode,
+    bulkTargetClass,
+    bulkGrade,
+    useClassCustomChecklist,
+    selectedBulkStudentIds,
+    bulkAmount,
+    bulkNotes,
+    bulkAllowDebt,
+  ]);
+
+  // Fast lookup map: studentId / nis -> unpaid MiscBill for the selected bulkMiscBillTitle
+  const unpaidMiscBillByStudentKey = useMemo(() => {
+    const map = new Map<string, MiscBill>();
+    if (!bulkMiscBillTitle) return map;
+    const titleLower = bulkMiscBillTitle.trim().toLowerCase();
+    for (const b of miscBills) {
+      if (b.status === "paid") continue;
+      if (String(b.title || "").trim().toLowerCase() !== titleLower) continue;
+      if (b.studentId) {
+        map.set(String(b.studentId).trim(), b);
+      }
+    }
+    return map;
+  }, [miscBills, bulkMiscBillTitle]);
+
+  const paidMiscBillByStudentKey = useMemo(() => {
+    const map = new Map<string, MiscBill>();
+    if (!bulkMiscBillTitle) return map;
+    const titleLower = bulkMiscBillTitle.trim().toLowerCase();
+    for (const b of miscBills) {
+      if (b.status !== "paid") continue;
+      if (String(b.title || "").trim().toLowerCase() !== titleLower) continue;
+      if (b.studentId) {
+        map.set(String(b.studentId).trim(), b);
+      }
+    }
+    return map;
+  }, [miscBills, bulkMiscBillTitle]);
+
+  const getStudentUnpaidBulkMiscBill = (st: Student): MiscBill | undefined => {
+    const nisStr = String(st.nis || "").trim();
+    return (
+      unpaidMiscBillByStudentKey.get(st.id) ||
+      (nisStr ? unpaidMiscBillByStudentKey.get(nisStr) : undefined) ||
+      (nisStr ? unpaidMiscBillByStudentKey.get(`std-${nisStr}`) : undefined)
+    );
+  };
+
+  const getStudentPaidBulkMiscBill = (st: Student): MiscBill | undefined => {
+    const nisStr = String(st.nis || "").trim();
+    return (
+      paidMiscBillByStudentKey.get(st.id) ||
+      (nisStr ? paidMiscBillByStudentKey.get(nisStr) : undefined) ||
+      (nisStr ? paidMiscBillByStudentKey.get(`std-${nisStr}`) : undefined)
+    );
+  };
+
+  // Summary metrics when paying Misc Bills via bulk savings withdrawal
+  const bulkMiscPreviewStats = useMemo(() => {
+    let unpaidCount = 0;
+    let eligibleCount = 0;
+    let insufficientCount = 0;
+    let noBillOrPaidCount = 0;
+    let totalBillAmount = 0;
+
+    if (bulkWithdrawPurpose !== "misc_bill" || !bulkMiscBillTitle) {
+      return { unpaidCount, eligibleCount, insufficientCount, noBillOrPaidCount, totalBillAmount };
+    }
+
+    for (const st of effectiveBulkTargetStudents) {
+      const bill = getStudentUnpaidBulkMiscBill(st);
+      if (!bill || Number(bill.amount || 0) <= 0) {
+        noBillOrPaidCount += 1;
+        continue;
+      }
+      unpaidCount += 1;
+      const billAmt = Number(bill.amount) || 0;
+      const bal = Number(st.savingsBalance) || 0;
+      if (bal < billAmt) {
+        insufficientCount += 1;
+        if (!bulkAllowDebt) {
+          continue;
+        }
+      }
+      eligibleCount += 1;
+      totalBillAmount += billAmt;
+    }
+
+    return { unpaidCount, eligibleCount, insufficientCount, noBillOrPaidCount, totalBillAmount };
+  }, [bulkWithdrawPurpose, bulkMiscBillTitle, effectiveBulkTargetStudents, unpaidMiscBillByStudentKey, bulkAllowDebt]);
+
+  const handleSelectOnlyUnpaidBulkFiltered = (studentList: Student[]) => {
+    const eligibleIds = studentList
+      .filter((st) => {
+        const bill = getStudentUnpaidBulkMiscBill(st);
+        if (!bill || Number(bill.amount || 0) <= 0) return false;
+        if (!bulkAllowDebt && (Number(st.savingsBalance) || 0) < Number(bill.amount || 0)) return false;
+        return true;
+      })
+      .map((s) => s.id);
+    setSelectedBulkStudentIds(eligibleIds);
   };
 
   // Printing & Receipt States
@@ -7835,10 +7993,10 @@ export default function AdminPanel({
                       <p className="text-xs text-emerald-700 font-medium leading-relaxed">
                         {bulkFeedback.message}
                       </p>
-                      <div className="grid grid-cols-2 sm:grid-cols-3 gap-3 mt-1.5 bg-white/60 p-3 rounded-lg border border-emerald-100">
+                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 mt-1.5 bg-white/60 p-3 rounded-lg border border-emerald-100">
                         <div>
                           <span className="text-[9px] text-slate-500 font-bold uppercase block">
-                            Siswa Didebet
+                            {bulkFeedback.miscBillTitle ? "Tagihan Dilunasi" : "Siswa Didebet"}
                           </span>
                           <span className="text-sm font-extrabold text-slate-800 font-mono">
                             {bulkFeedback.successCount || 0} Siswa
@@ -7847,10 +8005,20 @@ export default function AdminPanel({
                         {bulkFeedback.skippedCount !== undefined && (
                           <div>
                             <span className="text-[9px] text-slate-500 font-bold uppercase block">
-                              Siswa Dilewati (Saldo Kurang)
+                              Dilewati (Saldo Kurang)
                             </span>
                             <span className="text-sm font-extrabold text-slate-800 font-mono">
                               {bulkFeedback.skippedCount} Siswa
+                            </span>
+                          </div>
+                        )}
+                        {bulkFeedback.skippedNoBillCount !== undefined && bulkFeedback.skippedNoBillCount > 0 && (
+                          <div>
+                            <span className="text-[9px] text-slate-500 font-bold uppercase block">
+                              Sudah Lunas / Tanpa Tagihan
+                            </span>
+                            <span className="text-sm font-extrabold text-slate-600 font-mono">
+                              {bulkFeedback.skippedNoBillCount} Siswa
                             </span>
                           </div>
                         )}
@@ -7869,8 +8037,11 @@ export default function AdminPanel({
                           type="button"
                           onClick={() => {
                             setBulkFeedback(null);
+                            setBulkConfirmPending(false);
                             setBulkAmount("");
-                            setBulkNotes("");
+                            if (bulkWithdrawPurpose === "general") {
+                              setBulkNotes("");
+                            }
                           }}
                           className="px-2.5 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white text-[10px] font-bold uppercase tracking-wider rounded-lg transition-colors cursor-pointer"
                         >
@@ -7881,6 +8052,7 @@ export default function AdminPanel({
                           onClick={() => {
                             setIsBulkWithdrawOpen(false);
                             setBulkFeedback(null);
+                            setBulkConfirmPending(false);
                             setBulkAmount("");
                             setBulkNotes("");
                           }}
@@ -7894,10 +8066,114 @@ export default function AdminPanel({
                     <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
                       {/* Left: Configuration Inputs & Selectors */}
                       <div className="lg:col-span-8 flex flex-col gap-4">
-                        {/* 1. Pilih Skema / Mode Target Penarikan */}
+                        {/* 0. Pilih Jenis / Tujuan Penarikan Tabungan Massal */}
                         <div className="flex flex-col gap-1.5">
                           <label className="text-[10px] font-bold text-slate-600 uppercase tracking-wide">
-                            1. Pilih Skema Sasaran Penarikan
+                            1. Jenis / Tujuan Penarikan Tabungan Massal
+                          </label>
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 p-1 bg-white border border-rose-200/80 rounded-xl shadow-3xs">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setBulkWithdrawPurpose("general");
+                                if (bulkNotes.startsWith("Pembayaran Tagihan Lain-Lain:")) {
+                                  setBulkNotes("");
+                                }
+                              }}
+                              className={`py-2 px-3 rounded-lg text-xs font-bold transition-all cursor-pointer flex items-center justify-center gap-1.5 ${
+                                bulkWithdrawPurpose === "general"
+                                  ? "bg-rose-600 text-white shadow-xs font-extrabold"
+                                  : "text-slate-600 hover:text-slate-900 hover:bg-rose-50/50"
+                              }`}
+                            >
+                              <Banknote size={14} />
+                              <span>Penarikan Umum / Nominal Bebas</span>
+                            </button>
+
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setBulkWithdrawPurpose("misc_bill");
+                                if (bulkMiscBillTitle) {
+                                  setBulkNotes(`Pembayaran Tagihan Lain-Lain: ${bulkMiscBillTitle}`);
+                                } else if (availableBulkMiscTitles.length > 0) {
+                                  const firstTitle = availableBulkMiscTitles[0].title;
+                                  setBulkMiscBillTitle(firstTitle);
+                                  setBulkNotes(`Pembayaran Tagihan Lain-Lain: ${firstTitle}`);
+                                }
+                              }}
+                              className={`py-2 px-3 rounded-lg text-xs font-bold transition-all cursor-pointer flex items-center justify-center gap-1.5 ${
+                                bulkWithdrawPurpose === "misc_bill"
+                                  ? "bg-indigo-600 text-white shadow-xs font-extrabold"
+                                  : "text-slate-600 hover:text-slate-900 hover:bg-indigo-50/50"
+                              }`}
+                            >
+                              <FileCheck size={14} />
+                              <span>Bayar Tagihan Lain-Lain (Auto Lunas)</span>
+                              {availableBulkMiscTitles.length > 0 && (
+                                <span className={`ml-0.5 px-1.5 py-0.2 text-[10px] font-black rounded-full ${bulkWithdrawPurpose === "misc_bill" ? "bg-white text-indigo-700" : "bg-indigo-100 text-indigo-800"}`}>
+                                  {availableBulkMiscTitles.length}
+                                </span>
+                              )}
+                            </button>
+                          </div>
+                        </div>
+
+                        {/* Misc Bill Picker Subpanel (when misc_bill mode is active) */}
+                        {bulkWithdrawPurpose === "misc_bill" && (
+                          <div className="flex flex-col gap-2 p-3.5 bg-indigo-50/60 border border-indigo-200 rounded-xl shadow-3xs">
+                            <div className="flex items-center justify-between gap-2">
+                              <label className="text-[10px] font-extrabold text-indigo-900 uppercase tracking-wide flex items-center gap-1.5">
+                                <FileCheck size={13} className="text-indigo-600" />
+                                <span>Pilih Tagihan Lain-Lain yang Akan Dilunasi:</span>
+                              </label>
+                              {bulkMiscBillTitle && (
+                                <span className="text-[10px] font-bold text-indigo-700">
+                                  Nominal otomatis mengikuti tagihan masing-masing siswa
+                                </span>
+                              )}
+                            </div>
+
+                            {availableBulkMiscTitles.length === 0 ? (
+                              <div className="p-3 bg-white border border-indigo-200 rounded-lg text-xs text-slate-500 font-medium">
+                                Tidak ada Tagihan Lain-Lain yang masih berstatus belum lunas saat ini.
+                              </div>
+                            ) : (
+                              <>
+                                <select
+                                  value={bulkMiscBillTitle}
+                                  onChange={(e) => {
+                                    const title = e.target.value;
+                                    setBulkMiscBillTitle(title);
+                                    setBulkNotes(title ? `Pembayaran Tagihan Lain-Lain: ${title}` : "");
+                                  }}
+                                  className="w-full px-3 py-2 bg-white border border-indigo-300 rounded-xl text-xs font-bold text-slate-800 focus:outline-none focus:ring-2 focus:ring-indigo-500 cursor-pointer"
+                                >
+                                  <option value="">-- Pilih Jenis Tagihan Lain-Lain --</option>
+                                  {availableBulkMiscTitles.map((item) => {
+                                    const priceLabel =
+                                      item.minAmount === item.maxAmount
+                                        ? `Rp ${item.minAmount.toLocaleString("id-ID")}`
+                                        : `Rp ${item.minAmount.toLocaleString("id-ID")} – Rp ${item.maxAmount.toLocaleString("id-ID")}`;
+                                    return (
+                                      <option key={item.title} value={item.title}>
+                                        {item.title} ({item.unpaidCount} belum lunas • {priceLabel})
+                                      </option>
+                                    );
+                                  })}
+                                </select>
+                                <p className="text-[10px] text-indigo-800/80 font-medium leading-relaxed">
+                                  Siswa yang sudah lunas atau tidak memiliki tagihan <strong>{bulkMiscBillTitle || "terpilih"}</strong> akan otomatis dilewati (tidak dipotong). Siswa yang punya tagihan akan dipotong sesuai nominal tagihannya dan statusnya langsung menjadi <strong>LUNAS</strong>.
+                                </p>
+                              </>
+                            )}
+                          </div>
+                        )}
+
+                        {/* 2. Pilih Skema / Mode Target Penarikan */}
+                        <div className="flex flex-col gap-1.5">
+                          <label className="text-[10px] font-bold text-slate-600 uppercase tracking-wide">
+                            2. Pilih Skema Sasaran Penarikan
                           </label>
                           <div className="grid grid-cols-3 gap-2 p-1 bg-white border border-rose-200/80 rounded-xl shadow-3xs">
                             <button
@@ -8012,7 +8288,16 @@ export default function AdminPanel({
                                 </label>
 
                                 {useClassCustomChecklist && (
-                                  <div className="flex items-center gap-1.5">
+                                  <div className="flex flex-wrap items-center gap-1.5">
+                                    {bulkWithdrawPurpose === "misc_bill" && bulkMiscBillTitle && (
+                                      <button
+                                        type="button"
+                                        onClick={() => handleSelectOnlyUnpaidBulkFiltered(classStudentsForBulk)}
+                                        className="text-[9px] font-bold text-indigo-700 hover:text-indigo-900 bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 px-2 py-0.5 rounded cursor-pointer"
+                                      >
+                                        Pilih Belum Lunas Saja
+                                      </button>
+                                    )}
                                     <button
                                       type="button"
                                       onClick={() => handleSelectAllBulkFiltered(classStudentsForBulk)}
@@ -8045,6 +8330,9 @@ export default function AdminPanel({
                                           <th className="py-1.5 px-3 w-10 text-center">Pilih</th>
                                           <th className="py-1.5 px-3">Nama Siswa</th>
                                           <th className="py-1.5 px-3">NIS</th>
+                                          {bulkWithdrawPurpose === "misc_bill" && (
+                                            <th className="py-1.5 px-3 text-right">Tagihan</th>
+                                          )}
                                           <th className="py-1.5 px-3 text-right">Saldo Tabungan</th>
                                           <th className="py-1.5 px-3 text-center">Status</th>
                                         </tr>
@@ -8053,7 +8341,10 @@ export default function AdminPanel({
                                         {classStudentsForBulk.map((st) => {
                                           const isChecked = selectedBulkStudentIds.includes(st.id);
                                           const bal = st.savingsBalance || 0;
-                                          const isSufficient = Number(bulkAmount || 0) <= 0 || bal >= Number(bulkAmount);
+                                          const unpaidBill = bulkWithdrawPurpose === "misc_bill" ? getStudentUnpaidBulkMiscBill(st) : undefined;
+                                          const paidBill = bulkWithdrawPurpose === "misc_bill" && !unpaidBill ? getStudentPaidBulkMiscBill(st) : undefined;
+                                          const requiredAmt = bulkWithdrawPurpose === "misc_bill" ? Number(unpaidBill?.amount || 0) : Number(bulkAmount || 0);
+                                          const isSufficient = requiredAmt <= 0 || bal >= requiredAmt;
                                           return (
                                             <tr
                                               key={st.id}
@@ -8076,11 +8367,28 @@ export default function AdminPanel({
                                               <td className="py-1.5 px-3 font-mono text-[11px] text-slate-500">
                                                 {st.nis}
                                               </td>
+                                              {bulkWithdrawPurpose === "misc_bill" && (
+                                                <td className="py-1.5 px-3 font-mono text-[11px] text-right">
+                                                  {unpaidBill ? (
+                                                    <span className="font-bold text-indigo-700">
+                                                      Rp {Number(unpaidBill.amount).toLocaleString("id-ID")}
+                                                    </span>
+                                                  ) : paidBill ? (
+                                                    <span className="text-[10px] font-bold text-emerald-600">Sudah Lunas</span>
+                                                  ) : (
+                                                    <span className="text-[10px] text-slate-400">Tidak Ada</span>
+                                                  )}
+                                                </td>
+                                              )}
                                               <td className="py-1.5 px-3 font-mono font-bold text-right text-slate-700">
                                                 Rp {bal.toLocaleString("id-ID")}
                                               </td>
                                               <td className="py-1.5 px-3 text-center">
-                                                {isSufficient ? (
+                                                {bulkWithdrawPurpose === "misc_bill" && !unpaidBill ? (
+                                                  <span className="inline-flex px-1.5 py-0.2 rounded text-[9px] font-bold bg-slate-100 text-slate-500 border border-slate-200">
+                                                    Lewati
+                                                  </span>
+                                                ) : isSufficient ? (
                                                   <span className="inline-flex px-1.5 py-0.2 rounded text-[9px] font-bold bg-emerald-50 text-emerald-700 border border-emerald-200">
                                                     Cukup
                                                   </span>
@@ -8145,8 +8453,18 @@ export default function AdminPanel({
                             </div>
 
                             {/* Batch Action Buttons */}
-                            <div className="flex items-center justify-between pt-1">
-                              <div className="flex items-center gap-1.5">
+                            <div className="flex flex-wrap items-center justify-between gap-1.5 pt-1">
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                {bulkWithdrawPurpose === "misc_bill" && bulkMiscBillTitle && (
+                                  <button
+                                    type="button"
+                                    onClick={() => handleSelectOnlyUnpaidBulkFiltered(checklistFilteredStudents)}
+                                    className="text-[10px] font-bold text-indigo-700 hover:text-indigo-900 bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 px-2.5 py-1 rounded-md transition-colors cursor-pointer flex items-center gap-1"
+                                  >
+                                    <FileCheck size={12} />
+                                    <span>Pilih Belum Lunas Saja</span>
+                                  </button>
+                                )}
                                 <button
                                   type="button"
                                   onClick={() => handleSelectAllBulkFiltered(checklistFilteredStudents)}
@@ -8183,6 +8501,9 @@ export default function AdminPanel({
                                       <th className="py-2 px-3">Nama Siswa</th>
                                       <th className="py-2 px-3">Kelas</th>
                                       <th className="py-2 px-3">NIS</th>
+                                      {bulkWithdrawPurpose === "misc_bill" && (
+                                        <th className="py-2 px-3 text-right">Tagihan</th>
+                                      )}
                                       <th className="py-2 px-3 text-right">Saldo Tabungan</th>
                                       <th className="py-2 px-3 text-center">Kecukupan</th>
                                     </tr>
@@ -8191,7 +8512,10 @@ export default function AdminPanel({
                                     {checklistFilteredStudents.map((st) => {
                                       const isChecked = selectedBulkStudentIds.includes(st.id);
                                       const bal = st.savingsBalance || 0;
-                                      const isSufficient = Number(bulkAmount || 0) <= 0 || bal >= Number(bulkAmount);
+                                      const unpaidBill = bulkWithdrawPurpose === "misc_bill" ? getStudentUnpaidBulkMiscBill(st) : undefined;
+                                      const paidBill = bulkWithdrawPurpose === "misc_bill" && !unpaidBill ? getStudentPaidBulkMiscBill(st) : undefined;
+                                      const requiredAmt = bulkWithdrawPurpose === "misc_bill" ? Number(unpaidBill?.amount || 0) : Number(bulkAmount || 0);
+                                      const isSufficient = requiredAmt <= 0 || bal >= requiredAmt;
                                       return (
                                         <tr
                                           key={st.id}
@@ -8219,11 +8543,28 @@ export default function AdminPanel({
                                           <td className="py-1.5 px-3 font-mono text-[11px] text-slate-500">
                                             {st.nis}
                                           </td>
+                                          {bulkWithdrawPurpose === "misc_bill" && (
+                                            <td className="py-1.5 px-3 font-mono text-[11px] text-right">
+                                              {unpaidBill ? (
+                                                <span className="font-bold text-indigo-700">
+                                                  Rp {Number(unpaidBill.amount).toLocaleString("id-ID")}
+                                                </span>
+                                              ) : paidBill ? (
+                                                <span className="text-[10px] font-bold text-emerald-600">Sudah Lunas</span>
+                                              ) : (
+                                                <span className="text-[10px] text-slate-400">Tidak Ada</span>
+                                              )}
+                                            </td>
+                                          )}
                                           <td className="py-1.5 px-3 font-mono font-bold text-right text-slate-800">
                                             Rp {bal.toLocaleString("id-ID")}
                                           </td>
                                           <td className="py-1.5 px-3 text-center">
-                                            {isSufficient ? (
+                                            {bulkWithdrawPurpose === "misc_bill" && !unpaidBill ? (
+                                              <span className="inline-flex px-1.5 py-0.2 rounded text-[9px] font-bold bg-slate-100 text-slate-500 border border-slate-200">
+                                                Lewati
+                                              </span>
+                                            ) : isSufficient ? (
                                               <span className="inline-flex px-1.5 py-0.2 rounded text-[9px] font-bold bg-emerald-50 text-emerald-700 border border-emerald-200">
                                                 Cukup
                                               </span>
@@ -8281,58 +8622,66 @@ export default function AdminPanel({
                           </div>
                         )}
 
-                        {/* 3. Nominal Penarikan per Siswa (Rp) */}
-                        <div className="flex flex-col gap-1.5 p-3.5 bg-white border border-rose-200/80 rounded-xl shadow-3xs">
-                          <label className="text-[10px] font-bold text-slate-600 uppercase tracking-wide">
-                            2. Nominal Penarikan per Siswa (Rp)
-                          </label>
-                          <div className="relative">
-                            <span className="absolute inset-y-0 left-0 flex items-center pl-3.5 pb-0.5 font-sans font-bold text-slate-400 text-xs">
-                              Rp
-                            </span>
-                            <input
-                              type="number"
-                              required
-                              min="1"
-                              value={bulkAmount}
-                              onChange={(e) => setBulkAmount(e.target.value)}
-                              placeholder="Masukkan nominal, contoh: 50000"
-                              className="w-full pl-10 pr-3 py-2 border border-slate-200 rounded-xl font-mono font-bold text-xs focus:ring-1 focus:ring-rose-500 text-slate-800 focus:outline-none"
-                            />
-                          </div>
+                        {/* 3. Nominal Penarikan per Siswa (Rp) — hanya untuk penarikan umum */}
+                        {bulkWithdrawPurpose === "general" && (
+                          <div className="flex flex-col gap-1.5 p-3.5 bg-white border border-rose-200/80 rounded-xl shadow-3xs">
+                            <label className="text-[10px] font-bold text-slate-600 uppercase tracking-wide">
+                              3. Nominal Penarikan per Siswa (Rp)
+                            </label>
+                            <div className="relative">
+                              <span className="absolute inset-y-0 left-0 flex items-center pl-3.5 pb-0.5 font-sans font-bold text-slate-400 text-xs">
+                                Rp
+                              </span>
+                              <input
+                                type="number"
+                                required
+                                min="1"
+                                value={bulkAmount}
+                                onChange={(e) => setBulkAmount(e.target.value)}
+                                placeholder="Masukkan nominal, contoh: 50000"
+                                className="w-full pl-10 pr-3 py-2 border border-slate-200 rounded-xl font-mono font-bold text-xs focus:ring-1 focus:ring-rose-500 text-slate-800 focus:outline-none"
+                              />
+                            </div>
 
-                          {/* Quick selection tags */}
-                          <div className="flex flex-wrap gap-1.5 mt-1">
-                            {[10000, 25000, 50000, 75000, 100000, 150000, 200000].map(
-                              (val) => (
-                                <button
-                                  key={val}
-                                  type="button"
-                                  onClick={() => setBulkAmount(String(val))}
-                                  className={`px-2 py-1 rounded-md text-[9px] font-bold transition-all cursor-pointer ${
-                                    bulkAmount === String(val)
-                                      ? "bg-rose-100 text-rose-800 border border-rose-300 font-extrabold"
-                                      : "bg-slate-50 hover:bg-slate-100 text-slate-600 border border-slate-200"
-                                  }`}
-                                >
-                                  Rp {val.toLocaleString("id-ID")}
-                                </button>
-                              ),
-                            )}
+                            {/* Quick selection tags */}
+                            <div className="flex flex-wrap gap-1.5 mt-1">
+                              {[10000, 25000, 50000, 75000, 100000, 150000, 200000].map(
+                                (val) => (
+                                  <button
+                                    key={val}
+                                    type="button"
+                                    onClick={() => setBulkAmount(String(val))}
+                                    className={`px-2 py-1 rounded-md text-[9px] font-bold transition-all cursor-pointer ${
+                                      bulkAmount === String(val)
+                                        ? "bg-rose-100 text-rose-800 border border-rose-300 font-extrabold"
+                                        : "bg-slate-50 hover:bg-slate-100 text-slate-600 border border-slate-200"
+                                    }`}
+                                  >
+                                    Rp {val.toLocaleString("id-ID")}
+                                  </button>
+                                ),
+                              )}
+                            </div>
                           </div>
-                        </div>
+                        )}
 
                         {/* 4. Alasan / Keterangan Penarikan */}
                         <div className="flex flex-col gap-1.5 p-3.5 bg-white border border-rose-200/80 rounded-xl shadow-3xs">
                           <label className="text-[10px] font-bold text-slate-600 uppercase tracking-wide">
-                            3. Alasan / Keterangan Penarikan (Tercatat di Mutasi / Buku Kas)
+                            {bulkWithdrawPurpose === "misc_bill"
+                              ? "3. Keterangan Mutasi Tabungan (Opsional / Otomatis)"
+                              : "4. Alasan / Keterangan Penarikan (Tercatat di Mutasi / Buku Kas)"}
                           </label>
                           <input
                             type="text"
-                            required
+                            required={bulkWithdrawPurpose === "general"}
                             value={bulkNotes}
                             onChange={(e) => setBulkNotes(e.target.value)}
-                            placeholder="Contoh: Biaya Ujian Akhir Semester Genap, Modul LKS Kelas 7..."
+                            placeholder={
+                              bulkWithdrawPurpose === "misc_bill"
+                                ? `Pembayaran Tagihan Lain-Lain: ${bulkMiscBillTitle || "Buku TKA"}`
+                                : "Contoh: Biaya Ujian Akhir Semester Genap, Modul LKS Kelas 7..."
+                            }
                             className="w-full px-3.5 py-2 border border-slate-200 rounded-xl text-xs font-semibold focus:ring-1 focus:ring-rose-500 text-slate-800 focus:outline-none"
                           />
                         </div>
@@ -8352,29 +8701,38 @@ export default function AdminPanel({
                           >
                             Izinkan saldo siswa menjadi minus{" "}
                             <span className="text-slate-400 font-normal">
-                              (Catat sebagai defisit/utang jika saldo tabungan tidak cukup)
+                              (Jika tidak dicentang, siswa dengan saldo kurang akan otomatis dilewati)
                             </span>
                           </label>
                         </div>
                       </div>
 
                       {/* Right: Informational / Metric / Action Summary Card */}
-                      <div className="lg:col-span-4 sticky top-4 bg-rose-50/70 border border-rose-200 rounded-xl p-4 flex flex-col justify-between gap-4 shadow-2xs">
+                      <div className={`lg:col-span-4 sticky top-4 rounded-xl p-4 flex flex-col justify-between gap-4 shadow-2xs border ${bulkWithdrawPurpose === "misc_bill" ? "bg-indigo-50/70 border-indigo-200" : "bg-rose-50/70 border-rose-200"}`}>
                         <div className="flex flex-col gap-3">
-                          <div className="flex items-center justify-between border-b border-rose-200 pb-2">
-                            <h5 className="font-extrabold text-rose-950 text-[10px] uppercase tracking-wider flex items-center gap-1.5">
-                              <ListChecks size={13} className="text-rose-700" />
-                              <span>Rangkuman Penarikan</span>
+                          <div className={`flex items-center justify-between border-b pb-2 ${bulkWithdrawPurpose === "misc_bill" ? "border-indigo-200" : "border-rose-200"}`}>
+                            <h5 className={`font-extrabold text-[10px] uppercase tracking-wider flex items-center gap-1.5 ${bulkWithdrawPurpose === "misc_bill" ? "text-indigo-950" : "text-rose-950"}`}>
+                              <ListChecks size={13} className={bulkWithdrawPurpose === "misc_bill" ? "text-indigo-700" : "text-rose-700"} />
+                              <span>{bulkWithdrawPurpose === "misc_bill" ? "Rangkuman Pelunasan" : "Rangkuman Penarikan"}</span>
                             </h5>
-                            <span className="text-[9px] font-black uppercase px-2 py-0.5 rounded-full bg-rose-200/80 text-rose-900">
+                            <span className={`text-[9px] font-black uppercase px-2 py-0.5 rounded-full ${bulkWithdrawPurpose === "misc_bill" ? "bg-indigo-200/80 text-indigo-900" : "bg-rose-200/80 text-rose-900"}`}>
                               {bulkTargetMode === "checklist" ? "Ceklist" : (bulkTargetMode === "class" ? "Per Kelas" : "Per Tingkat")}
                             </span>
                           </div>
 
                           <div className="flex flex-col gap-2">
+                            {bulkWithdrawPurpose === "misc_bill" && (
+                              <div className="flex justify-between text-[11px] border-b border-indigo-100 pb-1.5">
+                                <span className="text-slate-500 font-medium">Tagihan Lain-Lain</span>
+                                <span className="font-extrabold text-indigo-900 text-xs text-right max-w-[160px] truncate" title={bulkMiscBillTitle}>
+                                  {bulkMiscBillTitle || "-"}
+                                </span>
+                              </div>
+                            )}
+
                             <div className="flex justify-between text-[11px] border-b border-rose-150 pb-1.5">
                               <span className="text-slate-500 font-medium">Sasaran Target</span>
-                              <span className="font-extrabold text-rose-900 font-mono text-xs text-right">
+                              <span className="font-extrabold text-slate-900 font-mono text-xs text-right">
                                 {bulkTargetMode === "checklist"
                                   ? `${effectiveBulkTargetStudents.length} Siswa Terpilih`
                                   : (bulkTargetMode === "class"
@@ -8383,118 +8741,175 @@ export default function AdminPanel({
                               </span>
                             </div>
 
-                            <div className="flex justify-between text-[11px] border-b border-rose-150 pb-1.5">
-                              <span className="text-slate-500 font-medium">Jumlah Siswa Didebet</span>
-                              <span className="font-extrabold text-slate-900 font-mono text-xs">
-                                {effectiveBulkTargetStudents.length} Siswa
-                              </span>
-                            </div>
+                            {bulkWithdrawPurpose === "misc_bill" ? (
+                              <>
+                                <div className="flex justify-between text-[11px] border-b border-indigo-100 pb-1.5">
+                                  <span className="text-slate-500 font-medium">Akan Dilunasi</span>
+                                  <span className="font-extrabold text-emerald-700 font-mono text-xs">
+                                    {bulkMiscPreviewStats.eligibleCount} Siswa
+                                  </span>
+                                </div>
+                                {bulkMiscPreviewStats.noBillOrPaidCount > 0 && (
+                                  <div className="flex justify-between text-[11px] border-b border-indigo-100 pb-1.5">
+                                    <span className="text-slate-500 font-medium">Sudah Lunas / Tanpa Tagihan</span>
+                                    <span className="font-bold text-slate-500 font-mono text-xs">
+                                      {bulkMiscPreviewStats.noBillOrPaidCount} Siswa (Lewati)
+                                    </span>
+                                  </div>
+                                )}
+                                {bulkMiscPreviewStats.insufficientCount > 0 && (
+                                  <div className="flex justify-between text-[11px] border-b border-indigo-100 pb-1.5">
+                                    <span className="text-slate-500 font-medium">Saldo Kurang</span>
+                                    <span className="font-bold text-amber-700 font-mono text-xs">
+                                      {bulkMiscPreviewStats.insufficientCount} Siswa {bulkAllowDebt ? "(Minus)" : "(Lewati)"}
+                                    </span>
+                                  </div>
+                                )}
+                                <div className="flex justify-between text-[11px] pt-0.5">
+                                  <span className="text-slate-600 font-bold">Total Potong Tabungan</span>
+                                  <span className="font-black text-indigo-700 font-mono text-sm">
+                                    Rp {bulkMiscPreviewStats.totalBillAmount.toLocaleString("id-ID")}
+                                  </span>
+                                </div>
+                              </>
+                            ) : (
+                              <>
+                                <div className="flex justify-between text-[11px] border-b border-rose-150 pb-1.5">
+                                  <span className="text-slate-500 font-medium">Jumlah Siswa Didebet</span>
+                                  <span className="font-extrabold text-slate-900 font-mono text-xs">
+                                    {effectiveBulkTargetStudents.length} Siswa
+                                  </span>
+                                </div>
 
-                            <div className="flex justify-between text-[11px] border-b border-rose-150 pb-1.5 font-medium">
-                              <span className="text-slate-500">Nominal per Siswa</span>
-                              <span className="font-bold text-slate-800 font-mono text-xs">
-                                Rp {Number(bulkAmount || 0).toLocaleString("id-ID")}
-                              </span>
-                            </div>
+                                <div className="flex justify-between text-[11px] border-b border-rose-150 pb-1.5 font-medium">
+                                  <span className="text-slate-500">Nominal per Siswa</span>
+                                  <span className="font-bold text-slate-800 font-mono text-xs">
+                                    Rp {Number(bulkAmount || 0).toLocaleString("id-ID")}
+                                  </span>
+                                </div>
 
-                            <div className="flex justify-between text-[11px] pt-0.5">
-                              <span className="text-slate-600 font-bold">Total Dana Dihimpun</span>
-                              <span className="font-black text-rose-700 font-mono text-sm">
-                                Rp {(effectiveBulkTargetStudents.length * Number(bulkAmount || 0)).toLocaleString("id-ID")}
-                              </span>
-                            </div>
+                                <div className="flex justify-between text-[11px] pt-0.5">
+                                  <span className="text-slate-600 font-bold">Total Dana Dihimpun</span>
+                                  <span className="font-black text-rose-700 font-mono text-sm">
+                                    Rp {(effectiveBulkTargetStudents.length * Number(bulkAmount || 0)).toLocaleString("id-ID")}
+                                  </span>
+                                </div>
+                              </>
+                            )}
                           </div>
 
                           <div className="bg-amber-50 border border-amber-200 p-2.5 rounded-lg flex gap-1.5 leading-relaxed text-[9px] text-amber-800 font-medium">
                             <span>💡</span>
                             <span>
-                              Tindakan ini akan langsung mendebet saldo tabungan seluruh siswa terpilih tanpa persetujuan bertahap. Mutasi kas dan pesan WhatsApp otomatis terkirim.
+                              {bulkWithdrawPurpose === "misc_bill"
+                                ? "Saldo tabungan siswa terpilih yang memiliki tagihan belum lunas akan dipotong sesuai nominal tagihan masing-masing, dan status tagihan otomatis berubah menjadi LUNAS."
+                                : "Tindakan ini akan langsung mendebet saldo tabungan seluruh siswa terpilih tanpa persetujuan bertahap. Mutasi kas dan pesan WhatsApp otomatis terkirim."}
                             </span>
                           </div>
                         </div>
 
-                        <button
-                          type="button"
-                          disabled={
-                            bulkProcessing ||
-                            !bulkAmount ||
-                            Number(bulkAmount) <= 0 ||
-                            !bulkNotes ||
-                            effectiveBulkTargetStudents.length === 0 ||
-                            !onBulkWithdrawSavings
-                          }
-                          onClick={async () => {
-                            if (!onBulkWithdrawSavings) return;
-                            const targetCount = effectiveBulkTargetStudents.length;
-                            if (targetCount === 0) {
-                              alert("Tidak ada siswa yang dipilih atau ditemukan untuk penarikan massal.");
-                              return;
+                        {bulkConfirmPending ? (
+                          <div className="bg-white border-2 border-rose-400 rounded-xl p-3 flex flex-col gap-2 shadow-sm">
+                            <p className="text-[11px] font-bold text-rose-900 leading-snug">
+                              {bulkWithdrawPurpose === "misc_bill"
+                                ? `Konfirmasi pelunasan "${bulkMiscBillTitle}" via potong tabungan untuk ${bulkMiscPreviewStats.eligibleCount} siswa (Total Rp ${bulkMiscPreviewStats.totalBillAmount.toLocaleString("id-ID")})?`
+                                : `Konfirmasi penarikan massal Rp ${Number(bulkAmount || 0).toLocaleString("id-ID")}/siswa untuk ${effectiveBulkTargetStudents.length} siswa (Total Rp ${(effectiveBulkTargetStudents.length * Number(bulkAmount || 0)).toLocaleString("id-ID")})?`}
+                            </p>
+                            <div className="grid grid-cols-2 gap-2">
+                              <button
+                                type="button"
+                                disabled={bulkProcessing}
+                                onClick={() => setBulkConfirmPending(false)}
+                                className="py-2 px-2 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-[10px] uppercase rounded-lg cursor-pointer"
+                              >
+                                Batal
+                              </button>
+                              <button
+                                type="button"
+                                disabled={bulkProcessing}
+                                onClick={async () => {
+                                  if (!onBulkWithdrawSavings) return;
+                                  setBulkProcessing(true);
+                                  const payload: any = {
+                                    withdrawalPurpose: bulkWithdrawPurpose,
+                                    miscBillTitle: bulkWithdrawPurpose === "misc_bill" ? bulkMiscBillTitle : undefined,
+                                    amount: bulkWithdrawPurpose === "general" ? Number(bulkAmount) : undefined,
+                                    notes: bulkNotes || (bulkWithdrawPurpose === "misc_bill" ? `Pembayaran Tagihan Lain-Lain: ${bulkMiscBillTitle}` : ""),
+                                    allowDebt: bulkAllowDebt,
+                                  };
+                                  if (bulkTargetMode === "checklist") {
+                                    payload.studentIds = selectedBulkStudentIds;
+                                  } else if (bulkTargetMode === "class") {
+                                    payload.targetClass = bulkTargetClass;
+                                    if (useClassCustomChecklist) {
+                                      payload.studentIds = selectedBulkStudentIds;
+                                    }
+                                  } else {
+                                    payload.grade = bulkGrade;
+                                  }
+
+                                  const res = await onBulkWithdrawSavings(payload);
+                                  setBulkProcessing(false);
+                                  setBulkConfirmPending(false);
+
+                                  if (res && res.success) {
+                                    setBulkFeedback({
+                                      success: true,
+                                      message: res.message,
+                                      successCount: res.successCount,
+                                      skippedCount: res.skippedCount,
+                                      skippedNoBillCount: res.skippedNoBillCount,
+                                      paidMiscCount: res.paidMiscCount,
+                                      miscBillTitle: res.miscBillTitle,
+                                      totalDeducted: res.totalDeducted,
+                                    });
+                                    onRefresh();
+                                  }
+                                }}
+                                className={`py-2 px-2 text-white font-extrabold text-[10px] uppercase rounded-lg cursor-pointer flex items-center justify-center gap-1 ${bulkWithdrawPurpose === "misc_bill" ? "bg-indigo-600 hover:bg-indigo-700" : "bg-rose-600 hover:bg-rose-700"}`}
+                              >
+                                {bulkProcessing ? (
+                                  <>
+                                    <RefreshCw size={12} className="animate-spin" />
+                                    <span>Proses...</span>
+                                  </>
+                                ) : (
+                                  <span>Ya, Proses</span>
+                                )}
+                              </button>
+                            </div>
+                          </div>
+                        ) : (
+                          <button
+                            type="button"
+                            disabled={
+                              bulkProcessing ||
+                              !onBulkWithdrawSavings ||
+                              effectiveBulkTargetStudents.length === 0 ||
+                              (bulkWithdrawPurpose === "misc_bill"
+                                ? (!bulkMiscBillTitle || bulkMiscPreviewStats.eligibleCount === 0)
+                                : (!bulkAmount || Number(bulkAmount) <= 0 || !bulkNotes))
                             }
-
-                            const scopeDescription =
-                              bulkTargetMode === "checklist"
-                                ? `${targetCount} siswa terpilih via ceklist`
-                                : bulkTargetMode === "class"
-                                  ? `Kelas ${bulkTargetClass}${useClassCustomChecklist ? ` (${targetCount} siswa terpilih)` : ` (${targetCount} siswa)`}`
-                                  : `Tingkat ${bulkGrade} (${targetCount} siswa)`;
-
-                            const totalNominal = targetCount * Number(bulkAmount);
-                            const confirmText = `Apakah Anda yakin ingin menarik tabungan secara MASSAL untuk ${scopeDescription}?\n\n• Jumlah Siswa: ${targetCount} siswa\n• Nominal per Siswa: Rp ${Number(bulkAmount).toLocaleString("id-ID")}\n• Total Dana Ditarik: Rp ${totalNominal.toLocaleString("id-ID")}\n• Keperluan: "${bulkNotes}"\n\nTindakan ini langsung mendebet buku tabungan siswa & mengirim notifikasi WhatsApp ke wali murid!`;
-
-                            if (!window.confirm(confirmText)) return;
-
-                            setBulkProcessing(true);
-                            let res: any = null;
-                            if (bulkTargetMode === "checklist") {
-                              res = await onBulkWithdrawSavings({
-                                studentIds: selectedBulkStudentIds,
-                                amount: Number(bulkAmount),
-                                notes: bulkNotes,
-                                allowDebt: bulkAllowDebt,
-                              });
-                            } else if (bulkTargetMode === "class") {
-                              res = await onBulkWithdrawSavings({
-                                targetClass: bulkTargetClass,
-                                studentIds: useClassCustomChecklist ? selectedBulkStudentIds : undefined,
-                                amount: Number(bulkAmount),
-                                notes: bulkNotes,
-                                allowDebt: bulkAllowDebt,
-                              });
-                            } else {
-                              res = await onBulkWithdrawSavings({
-                                grade: bulkGrade,
-                                amount: Number(bulkAmount),
-                                notes: bulkNotes,
-                                allowDebt: bulkAllowDebt,
-                              });
-                            }
-                            setBulkProcessing(false);
-
-                            if (res && res.success) {
-                              setBulkFeedback({
-                                success: true,
-                                message: res.message,
-                                successCount: res.successCount,
-                                skippedCount: res.skippedCount,
-                                totalDeducted: res.totalDeducted,
-                              });
-                              onRefresh();
-                            }
-                          }}
-                          className="w-full py-2.5 bg-rose-600 hover:bg-rose-700 disabled:bg-rose-300 text-white font-extrabold text-[11px] uppercase tracking-wider rounded-xl shadow-sm transition-all cursor-pointer flex items-center justify-center gap-1.5 leading-none"
-                        >
-                          {bulkProcessing ? (
-                            <>
-                              <RefreshCw size={13} className="animate-spin" />
-                              <span>Memproses Penarikan...</span>
-                            </>
-                          ) : (
-                            <>
-                              <ArrowDownLeft size={14} className="stroke-[2.5]" />
-                              <span>Tarik Tabungan ({effectiveBulkTargetStudents.length} Siswa)</span>
-                            </>
-                          )}
-                        </button>
+                            onClick={() => setBulkConfirmPending(true)}
+                            className={`w-full py-2.5 text-white font-extrabold text-[11px] uppercase tracking-wider rounded-xl shadow-sm transition-all cursor-pointer flex items-center justify-center gap-1.5 leading-none ${
+                              bulkWithdrawPurpose === "misc_bill"
+                                ? "bg-indigo-600 hover:bg-indigo-700 disabled:bg-indigo-300"
+                                : "bg-rose-600 hover:bg-rose-700 disabled:bg-rose-300"
+                            }`}
+                          >
+                            {bulkWithdrawPurpose === "misc_bill" ? (
+                              <>
+                                <FileCheck size={14} className="stroke-[2.5]" />
+                                <span>Potong & Lunasi ({bulkMiscPreviewStats.eligibleCount} Siswa)</span>
+                              </>
+                            ) : (
+                              <>
+                                <ArrowDownLeft size={14} className="stroke-[2.5]" />
+                                <span>Tarik Tabungan ({effectiveBulkTargetStudents.length} Siswa)</span>
+                              </>
+                            )}
+                          </button>
+                        )}
                       </div>
                     </div>
                   )}

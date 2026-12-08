@@ -12600,16 +12600,39 @@ async function startServer() {
     });
   });
 
-  // Admin Bulk Savings Withdrawal (per grade, per class, or specific student checklist)
-  app.post("/api/admin/savings-bulk-withdraw", (req, res) => {
-    const { grade, targetClass, studentIds, amount, notes, allowDebt } = req.body;
-    
+  // Admin Bulk Savings Withdrawal (per grade, per class, or specific student checklist — general or settling Misc Bills)
+  app.post("/api/admin/savings-bulk-withdraw", async (req, res) => {
+    const {
+      grade,
+      targetClass,
+      studentIds,
+      amount,
+      notes,
+      allowDebt,
+      withdrawalPurpose,
+      miscBillTitle
+    } = req.body || {};
+
+    const isMiscBillMode = withdrawalPurpose === "misc_bill" || Boolean(miscBillTitle && String(miscBillTitle).trim());
+    const normalizedMiscTitle = String(miscBillTitle || "").trim();
+
+    if (isMiscBillMode) {
+      if (!normalizedMiscTitle) {
+        return res.status(400).json({ error: "Silakan pilih jenis Tagihan Lain-Lain yang akan dilunasi." });
+      }
+      await ensureMysqlHydratedForRequest(12000, false);
+    }
+
     const valAmount = Number(amount);
-    if (isNaN(valAmount) || valAmount <= 0) {
+    if (!isMiscBillMode && (isNaN(valAmount) || valAmount <= 0)) {
       return res.status(400).json({ error: "Jumlah penarikan harus berupa angka positif." });
     }
 
-    const customNotes = notes || (targetClass ? `Penarikan massal kelas ${targetClass}` : (grade ? `Penarikan massal tingkat ${grade}` : "Penarikan tabungan massal"));
+    const customNotes = (notes && String(notes).trim())
+      ? String(notes).trim()
+      : isMiscBillMode
+        ? `Pembayaran Tagihan Lain-Lain: ${normalizedMiscTitle}`
+        : (targetClass ? `Penarikan massal kelas ${targetClass}` : (grade ? `Penarikan massal tingkat ${grade}` : "Penarikan tabungan massal"));
 
     // Determine target students
     let targetStudents: Student[] = [];
@@ -12649,20 +12672,125 @@ async function startServer() {
 
     let successCount = 0;
     let skippedCount = 0;
+    let skippedNoBillCount = 0;
     let totalDeducted = 0;
+    let paidMiscCount = 0;
     const bulkTxs: SavingsTransaction[] = [];
     const affectedStudents: Student[] = [];
+    const updatedMiscBills: MiscBill[] = [];
+    const nowISO = new Date().toISOString();
+    const batchTimestamp = Date.now();
+    const miscTitleLower = normalizedMiscTitle.toLowerCase();
 
-    for (const student of targetStudents) {
-      const currentBal = student.savingsBalance || 0;
+    for (let idx = 0; idx < targetStudents.length; idx++) {
+      const student = targetStudents[idx];
+      const currentBal = Number(student.savingsBalance) || 0;
 
-      // If debt is not allowed and balance is insufficient
+      if (isMiscBillMode) {
+        // Locate unpaid MiscBill matching the selected title for this student
+        const studentNisStr = String(student.nis || "").trim();
+        const targetBill = miscBills.find(b =>
+          b.status !== "paid" &&
+          String(b.title || "").trim().toLowerCase() === miscTitleLower &&
+          (b.studentId === student.id ||
+            (studentNisStr && String(b.studentId || "").trim() === studentNisStr) ||
+            (studentNisStr && String(b.studentId || "").trim() === `std-${studentNisStr}`))
+        );
+
+        if (!targetBill) {
+          skippedNoBillCount++;
+          continue;
+        }
+
+        const billAmount = Number(targetBill.amount) || 0;
+        if (billAmount <= 0) {
+          skippedNoBillCount++;
+          continue;
+        }
+
+        if (!allowDebt && currentBal < billAmount) {
+          skippedCount++;
+          continue;
+        }
+
+        const orderId = `MISC-SAV-BULK-${batchTimestamp}-${idx + 1}`;
+        student.savingsBalance = currentBal - billAmount;
+        totalDeducted += billAmount;
+        successCount++;
+        paidMiscCount++;
+        affectedStudents.push(student);
+
+        // Mark MiscBill as paid
+        targetBill.status = "paid";
+        targetBill.paidAt = nowISO;
+        targetBill.paymentMethod = "Potong Tabungan (Massal)";
+        targetBill.orderId = orderId;
+        targetBill.isVoidedByAdmin = false;
+        delete targetBill.voidedAt;
+        delete targetBill.voidReason;
+
+        // Clean up any voided registry entry for this bill
+        const vpIdx = voidedPayments.findIndex(v => v.billId === targetBill.id);
+        if (vpIdx !== -1) {
+          voidedPayments.splice(vpIdx, 1);
+        }
+
+        updatedMiscBills.push(targetBill);
+
+        // Create savings withdrawal record linked to the misc bill orderId
+        const transaction: SavingsTransaction = {
+          id: `sav-bulk-misc-${batchTimestamp}-${idx + 1}-${student.id}`,
+          studentId: student.id,
+          studentNis: student.nis,
+          type: "withdrawal",
+          amount: billAmount,
+          status: "success",
+          createdAt: nowISO,
+          paymentMethod: "Potong Tabungan (Massal)",
+          orderId,
+          notes: customNotes
+        };
+        savingsTransactions.push(transaction);
+        bulkTxs.push(transaction);
+
+        // Broadcast student notification
+        const studentNotification: RealtimeNotification = {
+          id: `notif-sav-bulk-misc-${batchTimestamp}-${idx + 1}-${student.id}`,
+          studentId: student.id,
+          title: `Pembayaran ${targetBill.title} Lunas (Potong Tabungan) ✅`,
+          message: `Tabungan Anda ditarik sebesar Rp ${billAmount.toLocaleString("id-ID")} untuk pelunasan tagihan "${targetBill.title}". Status tagihan kini LUNAS. Sisa saldo tabungan: Rp ${student.savingsBalance.toLocaleString("id-ID")}.`,
+          type: "payment",
+          category: "pembayaran",
+          createdAt: nowISO
+        };
+        broadcastNotification(studentNotification);
+
+        // Send automated WhatsApp notification (if enabled)
+        if (whatsappConfig.enabled && (whatsappConfig.notifyOnSavings || whatsappConfig.notifyOnPayment) && student.phone) {
+          const waMsg = `Yth. Orang Tua / Wali Siswa dari *${student.name}* (NIS: ${student.nis}, Kelas: ${student.class || '-'}).\n\n` +
+            `📝 *NOTIFIKASI PELUNASAN TAGIHAN VIA POTONG TABUNGAN*\n` +
+            `Telah diproses *PENARIKAN TABUNGAN MASSAL* untuk pembayaran tagihan sekolah:\n\n` +
+            `• Tagihan Dilunasi: *${targetBill.title}*\n` +
+            `• Nominal Dipotong: *Rp ${billAmount.toLocaleString("id-ID")}*\n` +
+            `• Status Tagihan: *LUNAS (PAID)*\n` +
+            `• No. Transaksi: *${orderId}*\n` +
+            `• Tanggal: ${new Date().toLocaleDateString('id-ID')} pukul ${new Date().toLocaleTimeString('id-ID')}\n` +
+            `• *SISA SALDO TABUNGAN*: *Rp ${student.savingsBalance.toLocaleString("id-ID")}*\n\n` +
+            `Terima kasih.\n` +
+            `-- SEKOLAH INSPIRATIF SMP MAARIF NU PANDAAN --`;
+          sendWhatsappNotification(student.phone, waMsg).catch(err => console.error(`Error sending bulk misc-savings WA for ${student.name}:`, err));
+        }
+
+        continue;
+      }
+
+      // General bulk savings withdrawal
       if (!allowDebt && currentBal < valAmount) {
         skippedCount++;
         continue;
       }
 
-      let deductVal = valAmount;
+      const deductVal = valAmount;
       student.savingsBalance = currentBal - deductVal;
       totalDeducted += deductVal;
       successCount++;
@@ -12670,12 +12798,13 @@ async function startServer() {
 
       // Create transaction record
       const transaction: SavingsTransaction = {
-        id: `sav-bulk-${Date.now()}-${Math.floor(Math.random() * 1000)}-${student.id}`,
+        id: `sav-bulk-${batchTimestamp}-${Math.floor(Math.random() * 1000)}-${student.id}`,
         studentId: student.id,
+        studentNis: student.nis,
         type: "withdrawal",
         amount: deductVal,
         status: "success",
-        createdAt: new Date().toISOString(),
+        createdAt: nowISO,
         paymentMethod: "Manual Teller (Massal)",
         notes: customNotes
       };
@@ -12684,12 +12813,12 @@ async function startServer() {
 
       // Create dynamic notification for this specific student/parents
       const studentNotification: RealtimeNotification = {
-        id: `notif-sav-bulk-st-${Date.now()}-${student.id}`,
+        id: `notif-sav-bulk-st-${batchTimestamp}-${idx + 1}-${student.id}`,
         studentId: student.id,
         title: "Penarikan Tabungan Massal",
         message: `Tabungan Anda ditarik massal sebesar Rp ${deductVal.toLocaleString("id-ID")} untuk: ${customNotes}. Saldo baru: Rp ${student.savingsBalance.toLocaleString("id-ID")}.`,
         type: "warning",
-        createdAt: new Date().toISOString()
+        createdAt: nowISO
       };
       broadcastNotification(studentNotification);
 
@@ -12709,38 +12838,67 @@ async function startServer() {
       }
     }
 
-    if (successCount === 0 && skippedCount > 0) {
-      return res.status(400).json({
-        error: `Semua siswa terpilih (${skippedCount} siswa) dilewati karena saldo tidak mencukupi (Rp ${valAmount.toLocaleString("id-ID")}) dan opsi saldo minus tidak dicentang.`
-      });
+    if (successCount === 0) {
+      if (isMiscBillMode) {
+        if (skippedCount > 0 && skippedNoBillCount === 0) {
+          return res.status(400).json({
+            error: `Semua siswa terpilih (${skippedCount} siswa) yang memiliki tagihan "${normalizedMiscTitle}" dilewati karena saldo tabungan tidak mencukupi dan opsi saldo minus tidak dicentang.`
+          });
+        }
+        return res.status(400).json({
+          error: `Tidak ada siswa terpilih yang dapat diproses untuk tagihan "${normalizedMiscTitle}" (${skippedNoBillCount} sudah lunas/tidak memiliki tagihan${skippedCount > 0 ? `, ${skippedCount} saldo tabungan kurang` : ''}).`
+        });
+      }
+      if (skippedCount > 0) {
+        return res.status(400).json({
+          error: `Semua siswa terpilih (${skippedCount} siswa) dilewati karena saldo tidak mencukupi (Rp ${valAmount.toLocaleString("id-ID")}) dan opsi saldo minus tidak dicentang.`
+        });
+      }
     }
 
     const scopeLabel = Array.isArray(studentIds) && studentIds.length > 0
       ? (targetClass ? `Kelas ${targetClass} (${studentIds.length} Siswa Terpilih)` : `${studentIds.length} Siswa Pilihan Ceklist`)
       : (targetClass ? `Kelas ${targetClass}` : (grade && grade !== "all" ? `Tingkat ${grade}` : "Pilihan Siswa"));
+
     const schoolNotification: RealtimeNotification = {
-      id: `notif-bulk-sav-sch-${Date.now()}`,
-      title: `Penarikan Tabungan Massal (${scopeLabel}) Berhasil`,
-      message: `Diproses penarikan tabungan massal (${scopeLabel}) sebesar Rp ${valAmount.toLocaleString("id-ID")} per siswa untuk "${customNotes}". Sebanyak ${successCount} siswa didebet${skippedCount > 0 ? `, ${skippedCount} dilewati (saldo kurang)` : ''}, total dana dihimpun: Rp ${totalDeducted.toLocaleString("id-ID")}.`,
+      id: `notif-bulk-sav-sch-${batchTimestamp}`,
+      title: isMiscBillMode
+        ? `Pelunasan Massal "${normalizedMiscTitle}" via Tabungan (${scopeLabel})`
+        : `Penarikan Tabungan Massal (${scopeLabel}) Berhasil`,
+      message: isMiscBillMode
+        ? `Diproses penarikan tabungan massal (${scopeLabel}) untuk pelunasan tagihan "${normalizedMiscTitle}". Sebanyak ${paidMiscCount} tagihan berhasil LUNAS${skippedCount > 0 ? `, ${skippedCount} dilewati (saldo kurang)` : ''}${skippedNoBillCount > 0 ? `, ${skippedNoBillCount} sudah lunas/tanpa tagihan` : ''}. Total dana: Rp ${totalDeducted.toLocaleString("id-ID")}.`
+        : `Diproses penarikan tabungan massal (${scopeLabel}) sebesar Rp ${valAmount.toLocaleString("id-ID")} per siswa untuk "${customNotes}". Sebanyak ${successCount} siswa didebet${skippedCount > 0 ? `, ${skippedCount} dilewati (saldo kurang)` : ''}, total dana dihimpun: Rp ${totalDeducted.toLocaleString("id-ID")}.`,
       type: "success",
-      createdAt: new Date().toISOString()
+      createdAt: nowISO
     };
     broadcastNotification(schoolNotification);
 
     saveState();
+    const persistPromises: Promise<any>[] = [];
     if (affectedStudents.length > 0) {
-      persistEntities("students", affectedStudents).catch(err => console.error("Error persisting bulk withdraw students to MySQL:", err));
+      persistPromises.push(persistEntities("students", affectedStudents).catch(err => console.error("Error persisting bulk withdraw students to MySQL:", err)));
     }
     if (bulkTxs.length > 0) {
-      persistEntities("savingsTransactions", bulkTxs).catch(err => console.error("Error persisting bulk withdraw txs to MySQL:", err));
+      persistPromises.push(persistEntities("savingsTransactions", bulkTxs).catch(err => console.error("Error persisting bulk withdraw txs to MySQL:", err)));
+    }
+    if (updatedMiscBills.length > 0) {
+      persistPromises.push(persistEntities("miscBills", updatedMiscBills).catch(err => console.error("Error persisting bulk paid miscBills to MySQL:", err)));
+    }
+    if (persistPromises.length > 0) {
+      await Promise.allSettled(persistPromises);
     }
 
     res.json({
       success: true,
       successCount,
       skippedCount,
+      skippedNoBillCount,
+      paidMiscCount,
+      miscBillTitle: isMiscBillMode ? normalizedMiscTitle : undefined,
       totalDeducted,
-      message: `Berhasil memproses penarikan tabungan massal untuk ${successCount} siswa${skippedCount > 0 ? ` (${skippedCount} siswa dilewati karena saldo tidak cukup)` : ''}. Keperluan: ${customNotes}.`
+      message: isMiscBillMode
+        ? `Berhasil melunasi tagihan "${normalizedMiscTitle}" via potong tabungan untuk ${paidMiscCount} siswa${skippedCount > 0 ? ` (${skippedCount} dilewati karena saldo kurang)` : ''}${skippedNoBillCount > 0 ? ` (${skippedNoBillCount} sudah lunas/tanpa tagihan)` : ''}.`
+        : `Berhasil memproses penarikan tabungan massal untuk ${successCount} siswa${skippedCount > 0 ? ` (${skippedCount} siswa dilewati karena saldo tidak cukup)` : ''}. Keperluan: ${customNotes}.`
     });
   });
 

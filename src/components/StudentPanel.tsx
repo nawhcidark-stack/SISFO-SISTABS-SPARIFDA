@@ -2406,30 +2406,6 @@ export default function StudentPanel({
                   )}
                 </button>
 
-                {/* Ujian Online (CBT) */}
-                <button
-                  id="mobile-menu-ujian-online"
-                  type="button"
-                  onClick={() => setActiveTab('ujian_online')}
-                  className="flex flex-col items-center justify-start text-center group cursor-pointer focus:outline-none transition-all active:scale-95"
-                >
-                  <div className={`relative w-12 h-12 rounded-2xl flex items-center justify-center transition-all shadow-xs ${
-                    activeTab === 'ujian_online'
-                      ? 'bg-gradient-to-br from-[#185abd] to-indigo-700 text-white ring-2 ring-blue-600 ring-offset-2 scale-105 shadow-md shadow-blue-500/25'
-                      : 'bg-blue-50 text-[#185abd] border border-blue-100/80 group-hover:bg-blue-100/70'
-                  }`}>
-                    <Award className="w-5 h-5 stroke-[2.2]" />
-                  </div>
-                  <span className={`text-[10px] leading-tight text-center mt-1.5 transition-colors line-clamp-1 max-w-[76px] ${
-                    activeTab === 'ujian_online' ? 'font-extrabold text-[#185abd]' : 'font-semibold text-slate-700'
-                  }`}>
-                    Ujian Online
-                  </span>
-                  {activeTab === 'ujian_online' && (
-                    <span className="w-3.5 h-0.5 bg-[#185abd] rounded-full mt-0.5 animate-fade-in" />
-                  )}
-                </button>
-
                 {/* 5. Jadwal Pelajaran */}
                 <button
                   id="mobile-menu-jadwal"
@@ -2538,6 +2514,28 @@ export default function StudentPanel({
                   <div>
                     <p className="text-xs font-bold text-slate-900 leading-tight">Sistem Kartu QR Siswa</p>
                     <p className="text-[10px] text-cyan-700">Dibuka dari Menu Lainnya</p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('spp')}
+                  className="text-[10px] font-bold px-2.5 py-1.5 bg-white border border-slate-200 text-slate-700 hover:text-indigo-600 rounded-xl shadow-3xs cursor-pointer"
+                >
+                  Ke Tagihan SPP
+                </button>
+              </div>
+            )}
+
+            {/* Banner Khusus jika Ujian Online (CBT) dibuka dari Menu Lainnya */}
+            {activeTab === 'ujian_online' && (
+              <div className="md:hidden mx-4 mt-3 p-3 bg-gradient-to-r from-blue-50 to-indigo-50 border border-blue-200 rounded-2xl flex items-center justify-between shadow-xs">
+                <div className="flex items-center gap-2.5">
+                  <div className="w-9 h-9 rounded-xl bg-[#185abd] text-white flex items-center justify-center shadow-xs">
+                    <Award size={18} />
+                  </div>
+                  <div>
+                    <p className="text-xs font-bold text-slate-900 leading-tight">Ujian Online (CBT)</p>
+                    <p className="text-[10px] text-[#185abd]">Dibuka dari Menu Lainnya</p>
                   </div>
                 </div>
                 <button
@@ -6315,7 +6313,26 @@ export default function StudentPanel({
 
               {/* 3 Horizontal Columns Android App Drawer Grid */}
               <div className="grid grid-cols-3 gap-y-4 gap-x-2 py-2">
-                {/* 1. Sistem Kartu QR (Dipindahkan dari Menu Utama Beranda) */}
+                {/* 1. Ujian Online (CBT) (Dipindahkan dari Menu Utama Beranda Mobile) */}
+                <button
+                  id="mobile-menu-ujian-online"
+                  type="button"
+                  onClick={() => {
+                    setMobileTab('beranda');
+                    setActiveTab('ujian_online');
+                    setShowMoreMenu(false);
+                  }}
+                  className="flex flex-col items-center justify-start text-center p-2 rounded-2xl active:scale-90 transition-transform cursor-pointer group"
+                >
+                  <div className="w-14 h-14 rounded-2xl bg-gradient-to-br from-[#185abd] to-indigo-700 shadow-md shadow-blue-500/20 flex items-center justify-center text-white text-2xl group-hover:scale-105 transition-transform">
+                    <Award className="w-7 h-7 text-white stroke-[2.2]" />
+                  </div>
+                  <span className="text-[11px] font-semibold text-slate-800 text-center leading-tight mt-1.5 line-clamp-2 max-w-[85px]">
+                    Ujian Online
+                  </span>
+                </button>
+
+                {/* 2. Sistem Kartu QR (Dipindahkan dari Menu Utama Beranda) */}
                 <button
                   type="button"
                   onClick={() => {

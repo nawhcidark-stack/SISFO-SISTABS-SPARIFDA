@@ -1107,14 +1107,14 @@ export function createMidtransRouter(deps: MidtransRouterDeps): Router {
     const affectedMiscBills: MiscBill[] = [];
     const affectedSavingsTxs: SavingsTransaction[] = [];
 
-    // Guard 1: If this orderId or transactionId has already paid bills for this student, DO NOT divert to other bills!
+    // Guard 1: If this orderId or transactionId has already paid/settled bills or savings for this student, DO NOT duplicate or divert!
     const cleanOrdLower = (orderId || "").trim().toLowerCase();
     const cleanTxLower = (transactionId || "").trim().toLowerCase();
     const alreadyPaidSppForThisOrder = sppBills.filter(
       b => (b.studentId === targetStudent.id || (targetStudent.nis && b.studentId === targetStudent.nis) || (targetStudent.nis && b.studentId === `std-${targetStudent.nis}`)) &&
            b.status === "paid" &&
-           ((cleanOrdLower && b.orderId && b.orderId.toLowerCase() === cleanOrdLower) ||
-            (cleanTxLower && b.transactionId && b.transactionId.toLowerCase() === cleanTxLower))
+           ((cleanOrdLower && b.orderId && b.orderId.trim().toLowerCase() === cleanOrdLower) ||
+            (cleanTxLower && b.transactionId && b.transactionId.trim().toLowerCase() === cleanTxLower))
     );
     if (alreadyPaidSppForThisOrder.length > 0) {
       return {
@@ -1126,6 +1126,48 @@ export function createMidtransRouter(deps: MidtransRouterDeps): Router {
         category: alreadyPaidSppForThisOrder.map(b => `SPP ${b.month} ${b.year}`).join(", "),
         itemsDetail: alreadyPaidSppForThisOrder.map(b => `SPP ${b.month} ${b.year} (Sudah Lunas)`),
         message: `Tagihan (${alreadyPaidSppForThisOrder.map(b => b.month + ' ' + b.year).join(', ')}) sebelumnya sudah berstatus LUNAS. Pembayaran tidak dialihkan ke bulan berikutnya.`,
+        affectedSppBills: [],
+        affectedMiscBills: [],
+        affectedSavingsTxs: []
+      };
+    }
+
+    const alreadyPaidMiscForThisOrder = miscBills.filter(
+      m => m.status === "paid" &&
+           ((cleanOrdLower && m.orderId && m.orderId.trim().toLowerCase() === cleanOrdLower) ||
+            (cleanTxLower && m.transactionId && m.transactionId.trim().toLowerCase() === cleanTxLower))
+    );
+    if (alreadyPaidMiscForThisOrder.length > 0) {
+      return {
+        reconciled: false,
+        amountReconciled: 0,
+        paidSppCount: 0,
+        paidMiscCount: 0,
+        savingsDeposited: 0,
+        category: alreadyPaidMiscForThisOrder.map(m => m.title).join(", "),
+        itemsDetail: alreadyPaidMiscForThisOrder.map(m => `${m.title} (Sudah Lunas)`),
+        message: `Tagihan Non-SPP (${alreadyPaidMiscForThisOrder.map(m => m.title).join(', ')}) untuk Order ini sebelumnya sudah berstatus LUNAS.`,
+        affectedSppBills: [],
+        affectedMiscBills: [],
+        affectedSavingsTxs: []
+      };
+    }
+
+    const alreadySettledSavingsForThisOrder = savingsTransactions.find(
+      t => t.status === "success" &&
+           ((cleanOrdLower && t.orderId && t.orderId.trim().toLowerCase() === cleanOrdLower) ||
+            (cleanTxLower && t.transactionId && t.transactionId.trim().toLowerCase() === cleanTxLower))
+    );
+    if (alreadySettledSavingsForThisOrder) {
+      return {
+        reconciled: false,
+        amountReconciled: 0,
+        paidSppCount: 0,
+        paidMiscCount: 0,
+        savingsDeposited: 0,
+        category: "Setoran Tabungan Siswa",
+        itemsDetail: [`Saldo Tabungan (Rp ${Number(alreadySettledSavingsForThisOrder.amount || 0).toLocaleString("id-ID")} - Sudah Tercatat)`],
+        message: `Setoran tabungan untuk Order ${orderId} sebelumnya sudah berstatus LUNAS dan masuk ke saldo siswa. Tidak dilakukan pencatatan ganda.`,
         affectedSppBills: [],
         affectedMiscBills: [],
         affectedSavingsTxs: []
@@ -1288,55 +1330,62 @@ export function createMidtransRouter(deps: MidtransRouterDeps): Router {
         affectedMiscBills.push(exactMisc);
       }
     }
-    // 2. Savings Explicit Allocation (Pastikan Biaya Admin Bank tidak ikut masuk ke saldo tabungan siswa)
+    // 2. Savings Explicit Allocation (Pastikan Biaya Admin Bank tidak ikut masuk ke saldo tabungan siswa & anti-duplikasi)
     else if (isExplicitSavOrder) {
       const existingSavTx = savingsTransactions.find(
-        t => (orderId && t.orderId === orderId) || (transactionId && t.transactionId === transactionId)
+        t => (cleanOrdLower && t.orderId && t.orderId.trim().toLowerCase() === cleanOrdLower) ||
+             (cleanTxLower && t.transactionId && t.transactionId.trim().toLowerCase() === cleanTxLower)
       );
-      const { netAmount: netSavingsAmt, adminFeeDeducted } = resolveNetSavingsDepositAmount(amountVal, {
-        paymentType,
-        configuredAdminFee: midtransConfig.adminFee,
-        existingPrincipalAmount: existingSavTx?.amount
-      });
 
-      if (existingSavTx && existingSavTx.status !== "success") {
-        existingSavTx.amount = netSavingsAmt;
-        existingSavTx.status = "success";
-        existingSavTx.paymentMethod = paymentType;
-        existingSavTx.orderId = orderId;
-        if (transactionId) existingSavTx.transactionId = transactionId;
-        if (adminFeeDeducted > 0 && (!existingSavTx.notes || !existingSavTx.notes.includes("Biaya Admin"))) {
-          existingSavTx.notes = `${existingSavTx.notes || `Setoran Tabungan Midtrans (${orderId})`} [Pokok: Rp ${netSavingsAmt.toLocaleString("id-ID")}, Biaya Admin Bank Rp ${adminFeeDeducted.toLocaleString("id-ID")} tidak masuk saldo]`;
-        }
-        targetStudent.savingsBalance = (Number(targetStudent.savingsBalance) || 0) + netSavingsAmt;
-        AUTHORITATIVE_SAVINGS_MAP[targetStudent.id] = targetStudent.savingsBalance;
-        savingsDeposited = netSavingsAmt;
+      // Idempotency guard: if already settled or voided by admin, NEVER duplicate or re-credit balance
+      if (existingSavTx && (existingSavTx.status === "success" || existingSavTx.isVoidedByAdmin || voidedPayments.some(v => v.billId === existingSavTx.id || (existingSavTx.orderId && v.orderId === existingSavTx.orderId)))) {
         remainingAmount = 0;
-        itemsDetail.push(`Saldo Tabungan (Rp ${netSavingsAmt.toLocaleString("id-ID")})`);
-        affectedSavingsTxs.push(existingSavTx);
       } else {
-        const newSavingsTx: SavingsTransaction = {
-          id: `sav-rep-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-          studentId: targetStudent.id,
-          studentNis: targetStudent.nis,
-          type: "deposit",
-          amount: netSavingsAmt,
-          status: "success",
-          createdAt: paidAt,
-          paymentMethod: paymentType,
-          orderId: orderId,
-          transactionId: transactionId,
-          notes: adminFeeDeducted > 0
-            ? `${options?.notes || `Setoran Tabungan Midtrans (${orderId})`} [Pokok: Rp ${netSavingsAmt.toLocaleString("id-ID")}, Biaya Admin Bank Rp ${adminFeeDeducted.toLocaleString("id-ID")} tidak masuk saldo]`
-            : (options?.notes || `Setoran Tabungan Midtrans (${orderId})`)
-        };
-        savingsTransactions.unshift(newSavingsTx);
-        targetStudent.savingsBalance = (Number(targetStudent.savingsBalance) || 0) + netSavingsAmt;
-        AUTHORITATIVE_SAVINGS_MAP[targetStudent.id] = targetStudent.savingsBalance;
-        savingsDeposited = netSavingsAmt;
-        remainingAmount = 0;
-        itemsDetail.push(`Saldo Tabungan (Rp ${netSavingsAmt.toLocaleString("id-ID")})`);
-        affectedSavingsTxs.push(newSavingsTx);
+        const { netAmount: netSavingsAmt, adminFeeDeducted } = resolveNetSavingsDepositAmount(amountVal, {
+          paymentType,
+          configuredAdminFee: midtransConfig.adminFee,
+          existingPrincipalAmount: existingSavTx?.amount
+        });
+
+        if (existingSavTx) {
+          existingSavTx.amount = netSavingsAmt;
+          existingSavTx.status = "success";
+          existingSavTx.paymentMethod = paymentType;
+          existingSavTx.orderId = orderId;
+          if (transactionId) existingSavTx.transactionId = transactionId;
+          if (adminFeeDeducted > 0 && (!existingSavTx.notes || !existingSavTx.notes.includes("Biaya Admin"))) {
+            existingSavTx.notes = `${existingSavTx.notes || `Setoran Tabungan Midtrans (${orderId})`} [Pokok: Rp ${netSavingsAmt.toLocaleString("id-ID")}, Biaya Admin Bank Rp ${adminFeeDeducted.toLocaleString("id-ID")} tidak masuk saldo]`;
+          }
+          targetStudent.savingsBalance = (Number(targetStudent.savingsBalance) || 0) + netSavingsAmt;
+          AUTHORITATIVE_SAVINGS_MAP[targetStudent.id] = targetStudent.savingsBalance;
+          savingsDeposited = netSavingsAmt;
+          remainingAmount = 0;
+          itemsDetail.push(`Saldo Tabungan (Rp ${netSavingsAmt.toLocaleString("id-ID")})`);
+          affectedSavingsTxs.push(existingSavTx);
+        } else {
+          const newSavingsTx: SavingsTransaction = {
+            id: `sav-rep-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+            studentId: targetStudent.id,
+            studentNis: targetStudent.nis,
+            type: "deposit",
+            amount: netSavingsAmt,
+            status: "success",
+            createdAt: paidAt,
+            paymentMethod: paymentType,
+            orderId: orderId,
+            transactionId: transactionId,
+            notes: adminFeeDeducted > 0
+              ? `${options?.notes || `Setoran Tabungan Midtrans (${orderId})`} [Pokok: Rp ${netSavingsAmt.toLocaleString("id-ID")}, Biaya Admin Bank Rp ${adminFeeDeducted.toLocaleString("id-ID")} tidak masuk saldo]`
+              : (options?.notes || `Setoran Tabungan Midtrans (${orderId})`)
+          };
+          savingsTransactions.unshift(newSavingsTx);
+          targetStudent.savingsBalance = (Number(targetStudent.savingsBalance) || 0) + netSavingsAmt;
+          AUTHORITATIVE_SAVINGS_MAP[targetStudent.id] = targetStudent.savingsBalance;
+          savingsDeposited = netSavingsAmt;
+          remainingAmount = 0;
+          itemsDetail.push(`Saldo Tabungan (Rp ${netSavingsAmt.toLocaleString("id-ID")})`);
+          affectedSavingsTxs.push(newSavingsTx);
+        }
       }
     }
     // 3. SPP Allocation: Chronological across unpaid SPP bills
@@ -1743,63 +1792,77 @@ export function createMidtransRouter(deps: MidtransRouterDeps): Router {
     // 3. SAVINGS DEPOSITS
     else if (upperTargetOrderId.startsWith("SAV-") || upperCleanOrderId.startsWith("SAV-")) {
       const activeOrderId = upperTargetOrderId.startsWith("SAV-") ? targetOrderId : cleanOrderId;
+      const activeOrderLower = activeOrderId.trim().toLowerCase();
+      const cleanOrderLower = cleanOrderId.trim().toLowerCase();
+      const targetTxLower = (targetTransactionId || "").trim().toLowerCase();
       const trans = (relatedSavingsIds.length > 0 ? savingsTransactions.find(t => relatedSavingsIds.includes(t.id)) : undefined) ||
-                    savingsTransactions.find(t => t.orderId === activeOrderId || t.orderId === cleanOrderId || t.id === cleanOrderId);
+                    savingsTransactions.find(t =>
+                      (t.orderId && (t.orderId.trim().toLowerCase() === activeOrderLower || t.orderId.trim().toLowerCase() === cleanOrderLower)) ||
+                      (targetTxLower && t.transactionId && t.transactionId.trim().toLowerCase() === targetTxLower) ||
+                      t.id === cleanOrderId
+                    );
       if (trans) {
         if (trans.isVoidedByAdmin || voidedPayments.some(v => v.billId === trans.id || (trans.orderId && v.orderId === trans.orderId))) {
           return { status: "settled", actionTaken: false, detailMessage: `Transaksi setoran tabungan ini telah dibatalkan / dikoreksi oleh Admin dan tidak boleh dipulihkan otomatis.`, midtransStatus: statusData };
         }
-        if (isSettled && trans.status !== "success") {
-          const { netAmount: cleanSavAmount } = resolveNetSavingsDepositAmount(Number(trans.amount) || 0, {
-            paymentType: actualPaymentType,
-            configuredAdminFee: midtransConfig.adminFee
-          });
-          trans.amount = cleanSavAmount;
-          trans.status = "success";
-          trans.paymentMethod = actualPaymentType;
-          if (targetTransactionId) trans.transactionId = targetTransactionId;
-          actionTaken = true;
-          const student = students.find(s => s.id === trans.studentId);
-          if (student) {
-            student.savingsBalance = (Number(student.savingsBalance) || 0) + Number(trans.amount);
-            AUTHORITATIVE_SAVINGS_MAP[student.id] = student.savingsBalance;
-          }
-          recordOrUpdateMidtransTransaction({
-            orderId: targetOrderId,
-            transactionId: targetTransactionId,
-            billType: "savings",
-            grossAmount: trans.amount,
-            studentName: student?.name,
-            studentNis: student?.nis,
-            description: "Setoran Tabungan",
-            transactionStatus: "settlement",
-            paymentType: actualPaymentType,
-            settlementTime: resolvedPaidAt
-          });
-
-          if (persistEntity) {
-            persistEntity("savingsTransactions", trans).catch(err => console.error("Error persisting settled Savings tx to MySQL:", err));
+        if (isSettled) {
+          if (trans.status !== "success") {
+            const { netAmount: cleanSavAmount } = resolveNetSavingsDepositAmount(Number(trans.amount) || 0, {
+              paymentType: actualPaymentType,
+              configuredAdminFee: midtransConfig.adminFee
+            });
+            trans.amount = cleanSavAmount;
+            trans.status = "success";
+            trans.paymentMethod = actualPaymentType;
+            if (targetTransactionId) trans.transactionId = targetTransactionId;
+            actionTaken = true;
+            const student = students.find(s => s.id === trans.studentId);
             if (student) {
-              persistEntity("students", student).catch(err => console.error("Error persisting student savings balance to MySQL:", err));
+              student.savingsBalance = (Number(student.savingsBalance) || 0) + Number(trans.amount);
+              AUTHORITATIVE_SAVINGS_MAP[student.id] = student.savingsBalance;
             }
+            recordOrUpdateMidtransTransaction({
+              orderId: targetOrderId,
+              transactionId: targetTransactionId,
+              billType: "savings",
+              grossAmount: trans.amount,
+              studentName: student?.name,
+              studentNis: student?.nis,
+              description: "Setoran Tabungan",
+              transactionStatus: "settlement",
+              paymentType: actualPaymentType,
+              settlementTime: resolvedPaidAt
+            });
+
+            if (persistEntity) {
+              persistTasks.push(persistEntity("savingsTransactions", trans).catch(err => console.error("Error persisting settled Savings tx to MySQL:", err)));
+              if (student) {
+                persistTasks.push(persistEntity("students", student).catch(err => console.error("Error persisting student savings balance to MySQL:", err)));
+              }
+            }
+
+            broadcastNotification({
+              id: `notif-sav-mt-${Date.now()}-${trans.studentId}`,
+              studentId: trans.studentId,
+              title: "Setoran Tabungan Lunas ✅",
+              message: `Setoran tabungan a.n. ${student?.name || "Siswa"} sebesar Rp ${trans.amount.toLocaleString("id-ID")} via ${actualPaymentType} telah LUNAS. Saldo tabungan: Rp ${(student?.savingsBalance || 0).toLocaleString("id-ID")}.`,
+              type: "payment",
+              category: "pembayaran",
+              createdAt: new Date().toISOString()
+            });
+
+            detailMessage = `Setoran tabungan sebesar Rp ${trans.amount.toLocaleString("id-ID")} berhasil masuk ke saldo siswa.`;
+          } else {
+            // Already settled: mark actionTaken so execution NEVER falls through to Fallback C (autoAllocateStudentPayment)
+            actionTaken = true;
+            const student = students.find(s => s.id === trans.studentId);
+            detailMessage = `Setoran tabungan a.n. ${student?.name || "Siswa"} sebesar Rp ${Number(trans.amount || 0).toLocaleString("id-ID")} sudah berstatus LUNAS.`;
           }
-
-          broadcastNotification({
-            id: `notif-sav-mt-${Date.now()}-${trans.studentId}`,
-            studentId: trans.studentId,
-            title: "Setoran Tabungan Lunas ✅",
-            message: `Setoran tabungan a.n. ${student?.name || "Siswa"} sebesar Rp ${trans.amount.toLocaleString("id-ID")} via ${actualPaymentType} telah LUNAS. Saldo tabungan: Rp ${(student?.savingsBalance || 0).toLocaleString("id-ID")}.`,
-            type: "payment",
-            category: "pembayaran",
-            createdAt: new Date().toISOString()
-          });
-
-          detailMessage = `Setoran tabungan sebesar Rp ${trans.amount.toLocaleString("id-ID")} berhasil masuk ke saldo siswa.`;
         } else if (isExpired && trans.status === "pending") {
           trans.status = "failed";
           actionTaken = true;
           if (persistEntity) {
-            persistEntity("savingsTransactions", trans).catch(err => console.error("Error persisting expired Savings tx to MySQL:", err));
+            persistTasks.push(persistEntity("savingsTransactions", trans).catch(err => console.error("Error persisting expired Savings tx to MySQL:", err)));
           }
           detailMessage = `Setoran tabungan dibatalkan karena expired.`;
         }
@@ -4877,12 +4940,26 @@ export function createMidtransRouter(deps: MidtransRouterDeps): Router {
 
         if (allocationType === "savings") {
           const cleanTxIdStr = transactionId ? String(transactionId).trim() : undefined;
+          const effOrdLower = (effectiveOrderId || "").trim().toLowerCase();
+          const cleanTxLower = (cleanTxIdStr || "").trim().toLowerCase();
           let existingSavTx = savingsTransactions.find(
             t =>
-              (effectiveOrderId && t.orderId === effectiveOrderId) ||
-              (cleanTxIdStr && t.transactionId === cleanTxIdStr) ||
+              (effOrdLower && t.orderId && t.orderId.trim().toLowerCase() === effOrdLower) ||
+              (cleanTxLower && t.transactionId && t.transactionId.trim().toLowerCase() === cleanTxLower) ||
               t.id === effectiveOrderId
           );
+
+          // Idempotency guard: if this Order ID / Transaction ID is already settled, NEVER duplicate or add balance again
+          if (existingSavTx && existingSavTx.status === "success") {
+            return res.json({
+              success: true,
+              actionTaken: false,
+              alreadyPaid: true,
+              message: `Setoran tabungan untuk Order ${effectiveOrderId} a.n ${targetStudent.name} sudah tercatat LUNAS sebelumnya. Tidak dilakukan pencatatan ganda.`,
+              allocationType: "savings"
+            });
+          }
+
           if (!existingSavTx) {
             existingSavTx = savingsTransactions.find(
               t => t.studentId === targetStudent!.id && t.status === "pending"
@@ -4898,7 +4975,7 @@ export function createMidtransRouter(deps: MidtransRouterDeps): Router {
           });
 
           let savedTx: SavingsTransaction;
-          if (existingSavTx && existingSavTx.status !== "success") {
+          if (existingSavTx) {
             existingSavTx.amount = netSavingsAmount;
             existingSavTx.status = "success";
             existingSavTx.paymentMethod = paymentType;
@@ -6263,7 +6340,13 @@ export function createMidtransRouter(deps: MidtransRouterDeps): Router {
         // 3. SAVINGS DEPOSITS (SAV- / TABUNGAN)
         // ----------------------------------------------------
         if (isExplicitSav || cleanOrderId.startsWith("SAV-") || cleanOrderId.startsWith("TAB-")) {
-          let savingsTx = savingsTransactions.find(t => t.orderId === cleanOrderId || (cleanTxId && t.transactionId === cleanTxId) || t.id === cleanOrderId);
+          const cleanOrdLowerBulk = (cleanOrderId || "").trim().toLowerCase();
+          const cleanTxLowerBulk = (cleanTxId || "").trim().toLowerCase();
+          let savingsTx = savingsTransactions.find(t =>
+            (cleanOrdLowerBulk && t.orderId && t.orderId.trim().toLowerCase() === cleanOrdLowerBulk) ||
+            (cleanTxLowerBulk && t.transactionId && t.transactionId.trim().toLowerCase() === cleanTxLowerBulk) ||
+            t.id === cleanOrderId
+          );
           if (!savingsTx && targetStudent) {
             savingsTx = savingsTransactions.find(t => t.studentId === targetStudent.id && t.status === "pending");
           }
@@ -7116,13 +7199,27 @@ export function createMidtransRouter(deps: MidtransRouterDeps): Router {
       }
 
       if (allocationType === "savings") {
-        // Pastikan biaya admin bank tidak ikut masuk ke dalam saldo tabungan siswa
+        // Pastikan biaya admin bank tidak ikut masuk ke dalam saldo tabungan siswa & anti-duplikasi
+        const cleanOrdLower = (cleanOrderId || "").trim().toLowerCase();
+        const cleanTxLower = (cleanTxId || "").trim().toLowerCase();
         let existingSavTx = savingsTransactions.find(
           t =>
-            (cleanOrderId && t.orderId === cleanOrderId) ||
-            (cleanTxId && t.transactionId === cleanTxId) ||
+            (cleanOrdLower && t.orderId && t.orderId.trim().toLowerCase() === cleanOrdLower) ||
+            (cleanTxLower && t.transactionId && t.transactionId.trim().toLowerCase() === cleanTxLower) ||
             t.id === cleanOrderId
         );
+
+        // Idempotency guard: if this Order ID / Transaction ID is already settled, NEVER duplicate or add balance again
+        if (existingSavTx && existingSavTx.status === "success") {
+          return res.json({
+            success: true,
+            actionTaken: false,
+            alreadyPaid: true,
+            message: `Setoran tabungan untuk Order ${cleanOrderId} a.n ${targetStudent.name} sudah tercatat LUNAS sebelumnya. Tidak dilakukan pencatatan ganda.`,
+            allocationType: "savings"
+          });
+        }
+
         if (!existingSavTx) {
           existingSavTx = savingsTransactions.find(
             t => t.studentId === targetStudent!.id && t.status === "pending"
@@ -7138,7 +7235,7 @@ export function createMidtransRouter(deps: MidtransRouterDeps): Router {
         });
 
         let savedTx: SavingsTransaction;
-        if (existingSavTx && existingSavTx.status !== "success") {
+        if (existingSavTx) {
           existingSavTx.amount = netSavingsAmount;
           existingSavTx.status = "success";
           existingSavTx.paymentMethod = paymentType;
@@ -7584,7 +7681,11 @@ export function createMidtransRouter(deps: MidtransRouterDeps): Router {
         if (isSettled) {
           const reconResult = await processMidtransOrderStatus(orderId, midtransStatus);
           const updatedTx = savingsTransactions.find(t => t.id === savingsTx.id) || savingsTx;
-          if (updatedTx.status !== "success" && !updatedTx.isVoidedByAdmin) {
+          const orderLower = (orderId || "").trim().toLowerCase();
+          const alreadySuccessForOrder = savingsTransactions.some(t =>
+            t.status === "success" && orderLower && t.orderId && t.orderId.trim().toLowerCase() === orderLower
+          );
+          if (updatedTx.status !== "success" && !updatedTx.isVoidedByAdmin && !alreadySuccessForOrder) {
             updatedTx.status = "success";
             if (targetStudent) {
               targetStudent.savingsBalance = (Number(targetStudent.savingsBalance) || 0) + Number(updatedTx.amount || 0);

@@ -1,10 +1,10 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { 
   Printer, X, FileText, CheckCircle, AlertTriangle, 
   Wallet, CreditCard, Sparkles, ExternalLink, Calendar, 
   ShieldCheck, UserCheck, Layers, AlertCircle
 } from 'lucide-react';
-import { Student, SppBill, MiscBill, SavingsTransaction, SchoolIdentity } from '../types';
+import { Student, SppBill, MiscBill, SavingsTransaction, SchoolIdentity, isSppBillOverdue, sortSppBills } from '../types';
 
 export interface StudentFinancialRecapModalProps {
   isOpen: boolean;
@@ -16,6 +16,11 @@ export interface StudentFinancialRecapModalProps {
   schoolIdentity?: SchoolIdentity;
   homeroomTeacherName?: string;
   className?: string;
+  defaultFilterMode?: 'all' | 'arrears_only';
+  onlyOverdueSpp?: boolean;
+  academicYearFilter?: string;
+  signerRoleLabel?: string;
+  signerName?: string;
 }
 
 export const StudentFinancialRecapModal: React.FC<StudentFinancialRecapModalProps> = ({
@@ -27,14 +32,27 @@ export const StudentFinancialRecapModal: React.FC<StudentFinancialRecapModalProp
   transactions = [],
   schoolIdentity,
   homeroomTeacherName,
-  className
+  className,
+  defaultFilterMode = 'all',
+  onlyOverdueSpp = false,
+  academicYearFilter = 'all',
+  signerRoleLabel,
+  signerName,
 }) => {
-  const [filterMode, setFilterMode] = useState<'all' | 'arrears_only' | 'summary'>('all');
+  const [filterMode, setFilterMode] = useState<'all' | 'arrears_only' | 'summary'>(defaultFilterMode);
+
+  useEffect(() => {
+    if (isOpen) {
+      setFilterMode(defaultFilterMode);
+    }
+  }, [isOpen, student?.id, defaultFilterMode]);
 
   if (!isOpen || !student) return null;
 
   const currentClass = className || student.class || '-';
   const teacherName = homeroomTeacherName || 'Wali Kelas';
+  const resolvedSignerRole = signerRoleLabel || `Wali Kelas ${currentClass}`;
+  const resolvedSignerName = signerName || teacherName;
   const schoolName = schoolIdentity?.name || "SMP MA'ARIF NU PANDAAN";
   const schoolSubheading = schoolIdentity?.subheading || "KABUPATEN PASURUAN";
   const schoolAddress = schoolIdentity?.address || "Jl. Dr. Sutomo No. 1, Pandaan, Pasuruan";
@@ -42,10 +60,32 @@ export const StudentFinancialRecapModal: React.FC<StudentFinancialRecapModalProp
   const schoolPrincipal = schoolIdentity?.principal || "H. Ahmad Fuad, S.Pd, M.PdI";
   const academicYear = schoolIdentity?.activeAcademicYear ? schoolIdentity.activeAcademicYear.replace('/', ' / ') : '2026 / 2027';
 
-  // Spp bills for student
-  const studentSppBills = bills.filter(b => b.studentId === student.id);
+  const getBillAcademicYear = (bill: SppBill) => {
+    if (bill.academicYear && bill.academicYear.trim()) return bill.academicYear.trim();
+    const startYear = ["Juli", "Agustus", "September", "Oktober", "November", "Desember"].includes(bill.month)
+      ? bill.year
+      : bill.year - 1;
+    return `${startYear}/${startYear + 1}`;
+  };
+
+  // Spp bills for student (sorted chronologically)
+  const studentSppBills = sortSppBills(
+    bills.filter((b) => {
+      if (b.studentId !== student.id) return false;
+      if (academicYearFilter && academicYearFilter !== 'all' && getBillAcademicYear(b) !== academicYearFilter) {
+        return false;
+      }
+      return true;
+    }),
+  );
   const paidSppBills = studentSppBills.filter(b => b.status === 'paid');
-  const unpaidSppBills = studentSppBills.filter(b => b.status === 'unpaid' || b.status === 'pending');
+  const unpaidSppBills = studentSppBills.filter(b => {
+    if (b.status !== 'unpaid' && b.status !== 'pending') return false;
+    if (onlyOverdueSpp) {
+      return isSppBillOverdue({ ...b, status: 'unpaid' });
+    }
+    return true;
+  });
   const waivedSppBills = studentSppBills.filter(b => b.status === 'waived');
 
   const totalSppBilled = studentSppBills.reduce((sum, b) => sum + (b.amount || 0), 0);
@@ -196,7 +236,7 @@ export const StudentFinancialRecapModal: React.FC<StudentFinancialRecapModalProp
             </div>
           `}
 
-          <div class="doc-title">LEMBAR REKAPITULASI KEUANGAN & ADMINISTRASI SISWA</div>
+          <div class="doc-title">${filterMode === 'arrears_only' ? 'SURAT PEMBERITAHUAN & RINCIAN TUNGGAKAN SISWA' : 'LEMBAR REKAPITULASI KEUANGAN & ADMINISTRASI SISWA'}</div>
 
           <table class="student-info">
             <tr>
@@ -281,7 +321,7 @@ export const StudentFinancialRecapModal: React.FC<StudentFinancialRecapModalProp
             </tbody>
           </table>
 
-          ${studentTxs.length > 0 ? `
+          ${filterMode !== 'arrears_only' && studentTxs.length > 0 ? `
             <!-- SECTION 3: Savings Mutations -->
             <div class="table-sec-title">III. Ringkasan Mutasi Tabungan Terakhir (Saldo Terkini: ${formatRupiah(currentSavings)})</div>
             <table class="data-table">
@@ -301,7 +341,7 @@ export const StudentFinancialRecapModal: React.FC<StudentFinancialRecapModalProp
           ` : ''}
 
           <div style="font-size: 10px; color: #475569; margin-top: 15px; border-top: 1px dashed #cbd5e1; padding-top: 8px;">
-            <em>* Catatan: Lembar rekapitulasi keuangan ini merupakan dokumen resmi administrasi wali kelas. Pembayaran tagihan dapat dilakukan melalui Kasir Bendahara Sekolah atau kanal daring resmi yang disediakan sekolah.</em>
+            <em>* Catatan: Lembar ini merupakan dokumen resmi administrasi sekolah. Pembayaran tagihan dapat dilakukan melalui Kasir Bendahara Sekolah atau kanal pembayaran resmi yang disediakan sekolah.</em>
           </div>
 
           <!-- Signatures -->
@@ -320,9 +360,9 @@ export const StudentFinancialRecapModal: React.FC<StudentFinancialRecapModalProp
               </td>
               <td>
                 Pandaan, ${currentDateStr}<br/>
-                Wali Kelas ${currentClass}
+                ${resolvedSignerRole}
                 <div class="sig-space"></div>
-                <strong><u>${teacherName}</u></strong>
+                <strong><u>${resolvedSignerName}</u></strong>
               </td>
             </tr>
           </table>
@@ -454,7 +494,9 @@ export const StudentFinancialRecapModal: React.FC<StudentFinancialRecapModalProp
             {/* Document Title */}
             <div className="text-center bg-slate-100 border border-slate-300 py-2 px-3 rounded-lg mb-4">
               <h3 className="text-xs sm:text-sm font-black text-slate-900 uppercase tracking-wider">
-                LEMBAR REKAPITULASI ADMINISTRASI & KEUANGAN SISWA
+                {filterMode === 'arrears_only'
+                  ? 'SURAT PEMBERITAHUAN & RINCIAN TUNGGAKAN SISWA'
+                  : 'LEMBAR REKAPITULASI ADMINISTRASI & KEUANGAN SISWA'}
               </h3>
             </div>
 
@@ -638,8 +680,8 @@ export const StudentFinancialRecapModal: React.FC<StudentFinancialRecapModalProp
               </div>
             </div>
 
-            {/* SECTION 3: Savings Mutations if any */}
-            {studentTxs.length > 0 && (
+            {/* SECTION 3: Savings Mutations if any (only in full mode) */}
+            {filterMode !== 'arrears_only' && studentTxs.length > 0 && (
               <div className="mb-5">
                 <div className="flex items-center justify-between mb-2">
                   <h4 className="text-xs font-black uppercase tracking-wider text-slate-800 flex items-center gap-1.5">
@@ -710,10 +752,10 @@ export const StudentFinancialRecapModal: React.FC<StudentFinancialRecapModalProp
               <div className="flex flex-col justify-between h-28">
                 <div>
                   <span className="font-medium text-slate-600 block">Pandaan, {currentDateStr}</span>
-                  <span className="font-bold text-slate-800">Wali Kelas {currentClass}</span>
+                  <span className="font-bold text-slate-800">{resolvedSignerRole}</span>
                 </div>
                 <div>
-                  <span className="font-bold text-slate-900 underline block">{teacherName}</span>
+                  <span className="font-bold text-slate-900 underline block">{resolvedSignerName}</span>
                   <span className="text-[10px] text-slate-400">NIP / PegID -</span>
                 </div>
               </div>

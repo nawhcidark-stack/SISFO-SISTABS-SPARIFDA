@@ -1717,5 +1717,248 @@ export function exportSpmbBasicFormToExcel(params: {
   XLSX.writeFile(wb, `Data_Formulir_Dasar_SPMB_${safeYear}_${dateTag}.xlsx`);
 }
 
+// 9. Export Rekap Tunggakan Per Siswa (SPP + Tagihan Lain-lain) to Excel
+export interface ArrearsStudentRecapRow {
+  student: any;
+  studentStatusLabel: string;
+  sppBills: any[];
+  sppCount: number;
+  sppTotal: number;
+  sppMonthsText: string;
+  miscBills: any[];
+  miscCount: number;
+  miscTotal: number;
+  miscItemsText: string;
+  totalArrears: number;
+}
+
+export interface ExportArrearsRecapOptions {
+  schoolName?: string;
+  gradeFilter: string;
+  classFilter: string;
+  statusFilterLabel: string;
+  yearFilterLabel: string;
+  sppModeLabel: string;
+  typeFilterLabel: string;
+  rows: ArrearsStudentRecapRow[];
+  totalSppArrears: number;
+  totalMiscArrears: number;
+  grandTotalArrears: number;
+  studentsWithArrearsCount: number;
+  totalStudentsChecked: number;
+}
+
+export function exportArrearsRecapToExcel(params: ExportArrearsRecapOptions) {
+  const {
+    schoolName = "SMP MAARIF NU PANDAAN",
+    gradeFilter,
+    classFilter,
+    statusFilterLabel,
+    yearFilterLabel,
+    sppModeLabel,
+    typeFilterLabel,
+    rows,
+    totalSppArrears,
+    totalMiscArrears,
+    grandTotalArrears,
+    studentsWithArrearsCount,
+    totalStudentsChecked,
+  } = params;
+
+  const wb = XLSX.utils.book_new();
+  const dateStamp = new Date().toISOString().split("T")[0];
+  const printedAt = new Date().toLocaleDateString("id-ID", {
+    weekday: "long",
+    day: "numeric",
+    month: "long",
+    year: "numeric",
+  });
+
+  // Sheet 1: Rekap Tunggakan Per Siswa
+  const headers = [
+    "No",
+    "NIS",
+    "Nama Siswa",
+    "Kelas",
+    "Status Siswa",
+    "Jml Bulan SPP",
+    "Rincian Bulan Tunggakan SPP",
+    "Tunggakan SPP (IDR)",
+    "Jml Tagihan Lain-lain",
+    "Rincian Tagihan Lain-lain Belum Lunas",
+    "Tunggakan Lain-lain (IDR)",
+    "Total Tunggakan (IDR)",
+    "Saldo Tabungan Siswa (IDR)",
+  ];
+
+  const dataRows = rows.map((row, idx) => [
+    idx + 1,
+    row.student.nis || "-",
+    row.student.name || "-",
+    row.student.class ? `Kelas ${row.student.class}` : "-",
+    row.studentStatusLabel,
+    row.sppCount,
+    row.sppMonthsText || "-",
+    row.sppTotal,
+    row.miscCount,
+    row.miscItemsText || "-",
+    row.miscTotal,
+    row.totalArrears,
+    Number(row.student.savingsBalance) || 0,
+  ]);
+
+  const totalSppMonths = rows.reduce((s, r) => s + r.sppCount, 0);
+  const totalMiscItems = rows.reduce((s, r) => s + r.miscCount, 0);
+  const totalSavingsFiltered = rows.reduce(
+    (s, r) => s + (Number(r.student.savingsBalance) || 0),
+    0,
+  );
+
+  const sheet1Data = [
+    ["REKAPITULASI TUNGGAKAN PEMBAYARAN PER SISWA"],
+    [schoolName.toUpperCase()],
+    [
+      `Tingkat: ${gradeFilter === "all" ? "Semua Tingkat" : `Tingkat ${gradeFilter}`} | Kelas: ${classFilter === "all" ? "Semua Kelas" : `Kelas ${classFilter}`} | Status: ${statusFilterLabel}`,
+    ],
+    [
+      `Tahun Ajaran SPP: ${yearFilterLabel} | Mode SPP: ${sppModeLabel} | Jenis: ${typeFilterLabel}`,
+    ],
+    [`Dicetak Pada: ${printedAt}`],
+    [],
+    ["RINGKASAN TUNGGAKAN TERFILTER"],
+    ["Total Tunggakan Keseluruhan (IDR)", grandTotalArrears],
+    ["Total Tunggakan SPP (IDR)", totalSppArrears],
+    ["Total Tunggakan Tagihan Lain-lain (IDR)", totalMiscArrears],
+    [
+      "Jumlah Siswa Memiliki Tunggakan",
+      `${studentsWithArrearsCount} dari ${totalStudentsChecked} Siswa (${totalStudentsChecked > 0 ? Math.round((studentsWithArrearsCount / totalStudentsChecked) * 100) : 0}%)`,
+    ],
+    [],
+    headers,
+    ...dataRows,
+    [],
+    [
+      "",
+      "",
+      "",
+      "TOTAL KESELURUHAN:",
+      `${rows.length} Siswa`,
+      totalSppMonths,
+      "",
+      totalSppArrears,
+      totalMiscItems,
+      "",
+      totalMiscArrears,
+      grandTotalArrears,
+      totalSavingsFiltered,
+    ],
+  ];
+
+  const ws1 = XLSX.utils.aoa_to_sheet(sheet1Data);
+  ws1["!cols"] = [
+    { wch: 6 },
+    { wch: 13 },
+    { wch: 30 },
+    { wch: 13 },
+    { wch: 14 },
+    { wch: 14 },
+    { wch: 38 },
+    { wch: 22 },
+    { wch: 18 },
+    { wch: 42 },
+    { wch: 24 },
+    { wch: 24 },
+    { wch: 24 },
+  ];
+  XLSX.utils.book_append_sheet(wb, ws1, "Rekap Tunggakan Per Siswa");
+
+  // Sheet 2: Rincian Item Tunggakan (Itemized Ledger)
+  const itemHeaders = [
+    "No",
+    "NIS",
+    "Nama Siswa",
+    "Kelas",
+    "Kategori",
+    "Nama Tagihan / Periode",
+    "Tahun Ajaran",
+    "Nominal Tunggakan (IDR)",
+    "Status",
+  ];
+  const itemRows: any[][] = [];
+  let itemIdx = 1;
+  rows.forEach((row) => {
+    row.sppBills.forEach((b) => {
+      itemRows.push([
+        itemIdx++,
+        row.student.nis || "-",
+        row.student.name || "-",
+        row.student.class ? `Kelas ${row.student.class}` : "-",
+        "SPP Bulanan",
+        `SPP ${b.month} ${b.year}`,
+        b.academicYear || "-",
+        Number(b.amount) || 0,
+        b.status === "pending" ? "Pending" : "Belum Lunas",
+      ]);
+    });
+    row.miscBills.forEach((m) => {
+      itemRows.push([
+        itemIdx++,
+        row.student.nis || "-",
+        row.student.name || "-",
+        row.student.class ? `Kelas ${row.student.class}` : "-",
+        "Tagihan Lain-lain",
+        m.title || "-",
+        m.academicYear || "-",
+        Number(m.amount) || 0,
+        m.status === "pending" ? "Pending" : "Belum Lunas",
+      ]);
+    });
+  });
+
+  const sheet2Data = [
+    ["RINCIAN ITEM TUNGGAKAN SISWA (SPP & LAIN-LAIN)"],
+    [schoolName.toUpperCase()],
+    [
+      `Tingkat: ${gradeFilter === "all" ? "Semua Tingkat" : `Tingkat ${gradeFilter}`} | Kelas: ${classFilter === "all" ? "Semua Kelas" : `Kelas ${classFilter}`} | Dicetak: ${printedAt}`,
+    ],
+    [],
+    itemHeaders,
+    ...itemRows,
+    [],
+    [
+      "",
+      "",
+      "",
+      "",
+      "",
+      "",
+      "TOTAL TUNGGAKAN:",
+      grandTotalArrears,
+      `${itemRows.length} Item`,
+    ],
+  ];
+
+  const ws2 = XLSX.utils.aoa_to_sheet(sheet2Data);
+  ws2["!cols"] = [
+    { wch: 6 },
+    { wch: 13 },
+    { wch: 30 },
+    { wch: 13 },
+    { wch: 20 },
+    { wch: 34 },
+    { wch: 14 },
+    { wch: 24 },
+    { wch: 16 },
+  ];
+  XLSX.utils.book_append_sheet(wb, ws2, "Rincian Item Tunggakan");
+
+  const gradeTag = gradeFilter === "all" ? "SemuaTingkat" : `Tingkat${gradeFilter}`;
+  const classTag = classFilter === "all" ? "SemuaKelas" : `Kelas${classFilter}`;
+  XLSX.writeFile(
+    wb,
+    `Rekap_Tunggakan_Per_Siswa_${gradeTag}_${classTag}_${dateStamp}.xlsx`,
+  );
+}
+
 
 

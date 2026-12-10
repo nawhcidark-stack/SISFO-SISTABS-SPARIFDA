@@ -9,12 +9,14 @@ import {
   AttendanceLog,
   StudentInfractionLog,
   isSppBillOverdue,
+  sortSppBills,
   MiscBill,
   ClassSchedule,
   CurriculumSubject,
 } from "../types";
 import ScheduleView from "./ScheduleView";
 import { SavingsPassbookModal } from "./SavingsPassbookModal";
+import { StudentFinancialRecapModal } from "./StudentFinancialRecapModal";
 import ReceiptFinancialFooter from "./ReceiptFinancialFooter";
 import { motion, AnimatePresence } from "motion/react";
 import {
@@ -26,6 +28,7 @@ import {
   exportMiscRecapToExcel,
   exportFilteredMiscBillsToExcel,
   exportStudentRecapToExcel,
+  exportArrearsRecapToExcel,
 } from "../utils/excelExport";
 import { MidtransBulkReportModal } from "./MidtransBulkReportModal";
 import { SingleMidtransReconcileModal } from "./SingleMidtransReconcileModal";
@@ -1940,6 +1943,18 @@ export default function AdminPanel({
   const [savingsExcelEndDate, setSavingsExcelEndDate] = useState("");
   const [rekapMiscClassFilter, setRekapMiscClassFilter] = useState<string>("all");
   const [rekapMiscGradeFilter, setRekapMiscGradeFilter] = useState<string>("all");
+  const [rekapTunggakanGradeFilter, setRekapTunggakanGradeFilter] = useState<string>("all");
+  const [rekapTunggakanClassFilter, setRekapTunggakanClassFilter] = useState<string>("all");
+  const [rekapTunggakanStatusFilter, setRekapTunggakanStatusFilter] = useState<"active" | "all" | "mutation" | "alumni">("active");
+  const [rekapTunggakanYearFilter, setRekapTunggakanYearFilter] = useState<string>("all");
+  const [rekapTunggakanSppMode, setRekapTunggakanSppMode] = useState<"overdue" | "all_unpaid">("overdue");
+  const [rekapTunggakanTypeFilter, setRekapTunggakanTypeFilter] = useState<"all" | "spp" | "misc">("all");
+  const [rekapTunggakanOnlyArrears, setRekapTunggakanOnlyArrears] = useState<boolean>(true);
+  const [rekapTunggakanSortBy, setRekapTunggakanSortBy] = useState<"class_name" | "highest_arrears">("class_name");
+  const [rekapTunggakanSearch, setRekapTunggakanSearch] = useState<string>("");
+  const [selectedArrearsStudentIds, setSelectedArrearsStudentIds] = useState<string[]>([]);
+  const [arrearsSlipPageMode, setArrearsSlipPageMode] = useState<"pagebreak" | "cutline">("pagebreak");
+  const [financialRecapModalStudent, setFinancialRecapModalStudent] = useState<Student | null>(null);
   const [alumniSearch, setAlumniSearch] = useState("");
   const [mutatedSearch, setMutatedSearch] = useState("");
   const [isQrScannerOpen, setIsQrScannerOpen] = useState(false);
@@ -3238,7 +3253,7 @@ export default function AdminPanel({
     "standard" | "thermal"
   >("standard");
   const [reportToPrint, setReportToPrint] = useState<
-    "harian" | "rekap-spp" | "rekap-tabungan" | "rekap-misc" | "rekap-siswa" | null
+    "harian" | "rekap-spp" | "rekap-tabungan" | "rekap-misc" | "rekap-tunggakan" | "rekap-tunggakan-per-siswa" | "rekap-siswa" | null
   >(null);
 
   // Student financial subtabs inside roster
@@ -3990,7 +4005,7 @@ export default function AdminPanel({
 
   // Laporan & Rekap states
   const [activeReportSubTab, setActiveReportSubTab] = useState<
-    "harian" | "rekap-spp" | "rekap-tabungan" | "rekap-absen" | "rekap-misc" | "rekap-siswa"
+    "harian" | "rekap-spp" | "rekap-tabungan" | "rekap-absen" | "rekap-misc" | "rekap-tunggakan" | "rekap-siswa"
   >("harian");
   const [rekapSiswaGradeFilter, setRekapSiswaGradeFilter] = useState<string>("all");
   const [rekapSiswaClassFilter, setRekapSiswaClassFilter] = useState<string>("all");
@@ -4244,6 +4259,278 @@ export default function AdminPanel({
       }
     }
   }, [rekapMiscGradeFilter]);
+
+  useEffect(() => {
+    if (rekapTunggakanGradeFilter !== "all" && rekapTunggakanClassFilter !== "all") {
+      if (!rekapTunggakanClassFilter.startsWith(rekapTunggakanGradeFilter)) {
+        setRekapTunggakanClassFilter("all");
+      }
+    }
+  }, [rekapTunggakanGradeFilter]);
+
+  // Rekap Tunggakan Per Siswa (SPP + Tagihan Lain-lain)
+  const arrearsRecapData = useMemo(() => {
+    const MONTH_SHORT: Record<string, string> = {
+      Januari: "Jan",
+      Februari: "Feb",
+      Maret: "Mar",
+      April: "Apr",
+      Mei: "Mei",
+      Juni: "Jun",
+      Juli: "Jul",
+      Agustus: "Agu",
+      September: "Sep",
+      Oktober: "Okt",
+      November: "Nov",
+      Desember: "Des",
+    };
+
+    const scopeStudents = students.filter((s) => {
+      const isMut =
+        (s.mutationDate && s.mutationDate.trim() !== "") ||
+        (s.class &&
+          (s.class.toLowerCase() === "mutasi" ||
+            s.class.toLowerCase() === "mutasi keluar"));
+      const isAlumni =
+        !isMut &&
+        Boolean(
+          s.class &&
+            (s.class.toLowerCase() === "lulus" ||
+              s.class.toLowerCase() === "lulusan"),
+        );
+
+      if (rekapTunggakanStatusFilter === "active" && (isMut || isAlumni)) {
+        return false;
+      }
+      if (rekapTunggakanStatusFilter === "mutation" && !isMut) {
+        return false;
+      }
+      if (rekapTunggakanStatusFilter === "alumni" && !isAlumni) {
+        return false;
+      }
+
+      if (
+        rekapTunggakanStatusFilter === "active" ||
+        rekapTunggakanStatusFilter === "all"
+      ) {
+        if (
+          rekapTunggakanGradeFilter !== "all" &&
+          (!s.class || !s.class.startsWith(rekapTunggakanGradeFilter))
+        ) {
+          return false;
+        }
+        if (
+          rekapTunggakanClassFilter !== "all" &&
+          s.class !== rekapTunggakanClassFilter
+        ) {
+          return false;
+        }
+      }
+      return true;
+    });
+
+    const computedRows = scopeStudents.map((student) => {
+      const isMut = isMutationStudent(student);
+      const isAlumni =
+        !isMut &&
+        Boolean(
+          student.class &&
+            (student.class.toLowerCase() === "lulus" ||
+              student.class.toLowerCase() === "lulusan"),
+        );
+      const studentStatusLabel = isMut
+        ? "Mutasi Keluar"
+        : isAlumni
+          ? "Alumni"
+          : "Aktif";
+
+      const rawSpp = billsByStudentId.get(student.id) || [];
+      const sppArrearsBills =
+        rekapTunggakanTypeFilter === "misc"
+          ? []
+          : sortSppBills(
+              rawSpp.filter((b) => {
+                if (b.status !== "unpaid" && b.status !== "pending") return false;
+                if (isMut && !checkIsBillActive(b, student.id)) return false;
+                if (
+                  rekapTunggakanYearFilter !== "all" &&
+                  getAcademicYearOfBill(b) !== rekapTunggakanYearFilter
+                ) {
+                  return false;
+                }
+                if (rekapTunggakanSppMode === "overdue") {
+                  return isSppBillOverdue({ ...b, status: "unpaid" });
+                }
+                return true;
+              }),
+            );
+
+      const rawMisc = miscBillsByStudentId.get(student.id) || [];
+      const miscArrearsBills =
+        rekapTunggakanTypeFilter === "spp"
+          ? []
+          : rawMisc
+              .filter((b) => b.status !== "paid")
+              .sort((a, b) => (a.title || "").localeCompare(b.title || "", "id"));
+
+      const sppTotal = sppArrearsBills.reduce(
+        (sum, b) => sum + (Number(b.amount) || 0),
+        0,
+      );
+      const miscTotal = miscArrearsBills.reduce(
+        (sum, b) => sum + (Number(b.amount) || 0),
+        0,
+      );
+      const totalArrears = sppTotal + miscTotal;
+
+      const sppMonthsText = sppArrearsBills
+        .map((b) => `${MONTH_SHORT[b.month] || b.month} ${b.year}`)
+        .join(", ");
+      const miscItemsText = miscArrearsBills
+        .map(
+          (m) =>
+            `${m.title} (Rp ${(Number(m.amount) || 0).toLocaleString("id-ID")})`,
+        )
+        .join(", ");
+
+      return {
+        student,
+        studentStatusLabel,
+        sppBills: sppArrearsBills,
+        sppCount: sppArrearsBills.length,
+        sppTotal,
+        sppMonthsText,
+        miscBills: miscArrearsBills,
+        miscCount: miscArrearsBills.length,
+        miscTotal,
+        miscItemsText,
+        totalArrears,
+      };
+    });
+
+    const query = rekapTunggakanSearch.trim().toLowerCase();
+    const searchedRows = query
+      ? computedRows.filter(
+          (row) =>
+            (row.student.name || "").toLowerCase().includes(query) ||
+            (row.student.nis || "").toLowerCase().includes(query) ||
+            (row.student.class || "").toLowerCase().includes(query) ||
+            row.sppMonthsText.toLowerCase().includes(query) ||
+            row.miscItemsText.toLowerCase().includes(query),
+        )
+      : computedRows;
+
+    const totalStudentsChecked = searchedRows.length;
+    const studentsWithArrearsCount = searchedRows.filter(
+      (r) => r.totalArrears > 0,
+    ).length;
+    const studentsWithSppArrearsCount = searchedRows.filter(
+      (r) => r.sppTotal > 0,
+    ).length;
+    const studentsWithMiscArrearsCount = searchedRows.filter(
+      (r) => r.miscTotal > 0,
+    ).length;
+
+    const visibleRows = (
+      rekapTunggakanOnlyArrears
+        ? searchedRows.filter((r) => r.totalArrears > 0)
+        : searchedRows
+    ).sort((a, b) => {
+      if (rekapTunggakanSortBy === "highest_arrears") {
+        if (b.totalArrears !== a.totalArrears) {
+          return b.totalArrears - a.totalArrears;
+        }
+      }
+      const classCompare = (a.student.class || "").localeCompare(
+        b.student.class || "",
+        undefined,
+        { numeric: true, sensitivity: "base" },
+      );
+      if (classCompare !== 0) return classCompare;
+      return (a.student.name || "").localeCompare(b.student.name || "", "id", {
+        sensitivity: "base",
+      });
+    });
+
+    const totalSppArrears = visibleRows.reduce((sum, r) => sum + r.sppTotal, 0);
+    const totalMiscArrears = visibleRows.reduce(
+      (sum, r) => sum + r.miscTotal,
+      0,
+    );
+    const grandTotalArrears = visibleRows.reduce(
+      (sum, r) => sum + r.totalArrears,
+      0,
+    );
+    const totalSppMonthsCount = visibleRows.reduce(
+      (sum, r) => sum + r.sppCount,
+      0,
+    );
+    const totalMiscItemsCount = visibleRows.reduce(
+      (sum, r) => sum + r.miscCount,
+      0,
+    );
+
+    return {
+      rows: visibleRows,
+      totalStudentsChecked,
+      studentsWithArrearsCount,
+      studentsWithSppArrearsCount,
+      studentsWithMiscArrearsCount,
+      totalSppArrears,
+      totalMiscArrears,
+      grandTotalArrears,
+      totalSppMonthsCount,
+      totalMiscItemsCount,
+    };
+  }, [
+    students,
+    billsByStudentId,
+    miscBillsByStudentId,
+    rekapTunggakanGradeFilter,
+    rekapTunggakanClassFilter,
+    rekapTunggakanStatusFilter,
+    rekapTunggakanYearFilter,
+    rekapTunggakanSppMode,
+    rekapTunggakanTypeFilter,
+    rekapTunggakanOnlyArrears,
+    rekapTunggakanSortBy,
+    rekapTunggakanSearch,
+  ]);
+
+  const handleExportArrearsRecapExcel = () => {
+    const statusLabelMap: Record<string, string> = {
+      active: "Siswa Aktif",
+      all: "Semua Status",
+      mutation: "Mutasi Keluar",
+      alumni: "Alumni",
+    };
+    const typeLabelMap: Record<string, string> = {
+      all: "Semua (SPP + Lain-lain)",
+      spp: "SPP Saja",
+      misc: "Tagihan Lain-lain Saja",
+    };
+    exportArrearsRecapToExcel({
+      schoolName: schoolIdentity?.name || "SMP MAARIF NU PANDAAN",
+      gradeFilter: rekapTunggakanGradeFilter,
+      classFilter: rekapTunggakanClassFilter,
+      statusFilterLabel: statusLabelMap[rekapTunggakanStatusFilter] || "Siswa Aktif",
+      yearFilterLabel:
+        rekapTunggakanYearFilter === "all"
+          ? "Semua Tahun Ajaran"
+          : `TA ${rekapTunggakanYearFilter}`,
+      sppModeLabel:
+        rekapTunggakanSppMode === "overdue"
+          ? "Jatuh Tempo (Menunggak)"
+          : "Semua SPP Belum Lunas",
+      typeFilterLabel: typeLabelMap[rekapTunggakanTypeFilter] || "Semua",
+      rows: arrearsRecapData.rows,
+      totalSppArrears: arrearsRecapData.totalSppArrears,
+      totalMiscArrears: arrearsRecapData.totalMiscArrears,
+      grandTotalArrears: arrearsRecapData.grandTotalArrears,
+      studentsWithArrearsCount: arrearsRecapData.studentsWithArrearsCount,
+      totalStudentsChecked: arrearsRecapData.totalStudentsChecked,
+    });
+  };
 
   // Listen to print completion to reset print state
   React.useEffect(() => {
@@ -17616,6 +17903,19 @@ export default function AdminPanel({
                 </button>
                 <button
                   type="button"
+                  onClick={() => setActiveReportSubTab("rekap-tunggakan")}
+                  className={`flex-1 sm:flex-initial px-4 py-2 text-center font-bold text-[11px] uppercase tracking-wider rounded-lg transition-all cursor-pointer ${
+                    activeReportSubTab === "rekap-tunggakan"
+                      ? "bg-rose-700 text-white shadow-sm"
+                      : "text-rose-700 hover:bg-rose-50"
+                  }`}
+                >
+                  <span className="flex items-center gap-1.5 justify-center">
+                    <AlertCircle size={12} /> Rekap Tunggakan
+                  </span>
+                </button>
+                <button
+                  type="button"
                   onClick={() => setActiveReportSubTab("rekap-absen")}
                   className={`flex-1 sm:flex-initial px-4 py-2 text-center font-bold text-[11px] uppercase tracking-wider rounded-lg transition-all cursor-pointer ${
                     activeReportSubTab === "rekap-absen"
@@ -20627,6 +20927,538 @@ export default function AdminPanel({
                 );
               })()}
 
+            {/* ======================= REPORT SUBTAB 5B: REKAP TUNGGAKAN PER SISWA ======================= */}
+            {activeReportSubTab === "rekap-tunggakan" && (
+              <div className="flex flex-col gap-6">
+                {/* Filter & Actions Bar */}
+                <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-sm flex flex-col gap-3.5 text-xs">
+                  <div className="flex flex-col lg:flex-row justify-between items-start lg:items-center gap-3 pb-3 border-b border-slate-100">
+                    <div>
+                      <h4 className="font-extrabold text-slate-900 text-xs sm:text-sm uppercase tracking-wider flex items-center gap-2">
+                        <AlertCircle className="text-rose-600" size={16} />
+                        Rekapitulasi Tunggakan Per Siswa (SPP & Tagihan Lain-lain)
+                      </h4>
+                      <p className="text-[11px] text-slate-500 mt-0.5">
+                        Menampilkan rincian tunggakan SPP dan tagihan lain-lain per siswa, diurutkan sesuai pilihan kelas dan abjad nama.
+                      </p>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        disabled={arrearsRecapData.rows.length === 0}
+                        onClick={() => {
+                          setReportToPrint("rekap-tunggakan-per-siswa");
+                          setPrintId("print-report-section");
+                        }}
+                        className="flex items-center gap-1.5 px-3.5 py-2 bg-rose-600 hover:bg-rose-700 disabled:bg-rose-300 text-white font-bold rounded-lg text-xs cursor-pointer transition-all uppercase tracking-wider shadow-xs whitespace-nowrap"
+                        title="Cetak Surat / Slip Tunggakan terpisah untuk masing-masing siswa"
+                      >
+                        <Printer size={12} />{" "}
+                        {selectedArrearsStudentIds.length > 0
+                          ? `Cetak Slip Terpilih (${arrearsRecapData.rows.filter((r) => selectedArrearsStudentIds.includes(r.student.id)).length})`
+                          : `Cetak Slip Per Siswa (${arrearsRecapData.rows.length})`}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setReportToPrint("rekap-tunggakan");
+                          setPrintId("print-report-section");
+                        }}
+                        className="flex items-center gap-1.5 px-3.5 py-2 bg-slate-900 hover:bg-slate-800 text-white font-bold rounded-lg text-xs cursor-pointer transition-all uppercase tracking-wider shadow-xs whitespace-nowrap"
+                        title="Cetak Tabel Ringkasan Rekap Tunggakan"
+                      >
+                        <Printer size={12} /> Cetak Tabel Rekap
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleExportArrearsRecapExcel}
+                        className="flex items-center gap-1.5 px-3.5 py-2 bg-emerald-600 hover:bg-emerald-700 text-white font-bold rounded-lg text-xs cursor-pointer transition-all uppercase tracking-wider shadow-xs whitespace-nowrap"
+                      >
+                        <FileSpreadsheet size={13} /> Export Excel
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Row 1 Filters */}
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-2.5">
+                    <div className="flex flex-col gap-1">
+                      <label className="text-[10px] font-bold text-slate-500 uppercase tracking-wider">
+                        Status Siswa
+                      </label>
+                      <select
+                        value={rekapTunggakanStatusFilter}
+                        onChange={(e) =>
+                          setRekapTunggakanStatusFilter(e.target.value as any)
+                        }
+                        className="px-2.5 py-1.5 bg-white border border-slate-200 rounded-lg text-xs font-bold text-slate-800 focus:outline-none focus:border-rose-500 cursor-pointer"
+                      >
+                        <option value="active">Siswa Aktif</option>
+                        <option value="all">Semua Status</option>
+                        <option value="mutation">Mutasi Keluar</option>
+                        <option value="alumni">Alumni</option>
+                      </select>
+                    </div>
+
+                    <div className="flex flex-col gap-1">
+                      <label className="text-[10px] font-bold text-slate-500 uppercase tracking-wider">
+                        Tingkat
+                      </label>
+                      <select
+                        value={rekapTunggakanGradeFilter}
+                        onChange={(e) =>
+                          setRekapTunggakanGradeFilter(e.target.value)
+                        }
+                        disabled={
+                          rekapTunggakanStatusFilter === "mutation" ||
+                          rekapTunggakanStatusFilter === "alumni"
+                        }
+                        className="px-2.5 py-1.5 bg-white border border-slate-200 rounded-lg text-xs font-bold text-slate-800 focus:outline-none focus:border-rose-500 cursor-pointer disabled:bg-slate-100 disabled:text-slate-400"
+                      >
+                        <option value="all">Semua Tingkat</option>
+                        <option value="7">Tingkat Kelas 7</option>
+                        <option value="8">Tingkat Kelas 8</option>
+                        <option value="9">Tingkat Kelas 9</option>
+                      </select>
+                    </div>
+
+                    <div className="flex flex-col gap-1">
+                      <label className="text-[10px] font-bold text-slate-500 uppercase tracking-wider">
+                        Kelas
+                      </label>
+                      <select
+                        value={rekapTunggakanClassFilter}
+                        onChange={(e) =>
+                          setRekapTunggakanClassFilter(e.target.value)
+                        }
+                        disabled={
+                          rekapTunggakanStatusFilter === "mutation" ||
+                          rekapTunggakanStatusFilter === "alumni"
+                        }
+                        className="px-2.5 py-1.5 bg-white border border-slate-200 rounded-lg text-xs font-bold text-slate-800 focus:outline-none focus:border-rose-500 cursor-pointer disabled:bg-slate-100 disabled:text-slate-400"
+                      >
+                        <option value="all">Semua Kelas</option>
+                        {uniqueClasses
+                          .filter(
+                            (cls) =>
+                              rekapTunggakanGradeFilter === "all" ||
+                              cls.startsWith(rekapTunggakanGradeFilter),
+                          )
+                          .map((cls) => (
+                            <option key={cls} value={cls}>
+                              Kelas {cls}
+                            </option>
+                          ))}
+                      </select>
+                    </div>
+
+                    <div className="flex flex-col gap-1">
+                      <label className="text-[10px] font-bold text-slate-500 uppercase tracking-wider">
+                        Tahun Ajaran SPP
+                      </label>
+                      <select
+                        value={rekapTunggakanYearFilter}
+                        onChange={(e) =>
+                          setRekapTunggakanYearFilter(e.target.value)
+                        }
+                        className="px-2.5 py-1.5 bg-white border border-slate-200 rounded-lg text-xs font-bold text-slate-800 focus:outline-none focus:border-rose-500 cursor-pointer"
+                      >
+                        <option value="all">Semua TA</option>
+                        {academicYears.map((yr) => (
+                          <option key={yr} value={yr}>
+                            TA {yr}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+
+                    <div className="flex flex-col gap-1">
+                      <label className="text-[10px] font-bold text-slate-500 uppercase tracking-wider">
+                        Mode Tunggakan SPP
+                      </label>
+                      <select
+                        value={rekapTunggakanSppMode}
+                        onChange={(e) =>
+                          setRekapTunggakanSppMode(e.target.value as any)
+                        }
+                        className="px-2.5 py-1.5 bg-white border border-slate-200 rounded-lg text-xs font-bold text-slate-800 focus:outline-none focus:border-rose-500 cursor-pointer"
+                      >
+                        <option value="overdue">Jatuh Tempo (Menunggak)</option>
+                        <option value="all_unpaid">Semua SPP Belum Lunas</option>
+                      </select>
+                    </div>
+
+                    <div className="flex flex-col gap-1">
+                      <label className="text-[10px] font-bold text-slate-500 uppercase tracking-wider">
+                        Jenis Tagihan
+                      </label>
+                      <select
+                        value={rekapTunggakanTypeFilter}
+                        onChange={(e) =>
+                          setRekapTunggakanTypeFilter(e.target.value as any)
+                        }
+                        className="px-2.5 py-1.5 bg-white border border-slate-200 rounded-lg text-xs font-bold text-slate-800 focus:outline-none focus:border-rose-500 cursor-pointer"
+                      >
+                        <option value="all">Semua (SPP + Lain-lain)</option>
+                        <option value="spp">SPP Saja</option>
+                        <option value="misc">Tagihan Lain-lain Saja</option>
+                      </select>
+                    </div>
+                  </div>
+
+                  {/* Row 2: Search, Sort & Toggle */}
+                  <div className="flex flex-col md:flex-row items-stretch md:items-center justify-between gap-3 pt-1">
+                    <div className="relative flex-1 max-w-md">
+                      <span className="absolute inset-y-0 left-0 flex items-center pl-3 pointer-events-none text-slate-400">
+                        <Search size={13} />
+                      </span>
+                      <input
+                        type="text"
+                        value={rekapTunggakanSearch}
+                        onChange={(e) =>
+                          setRekapTunggakanSearch(e.target.value)
+                        }
+                        placeholder="Cari nama siswa, NIS, kelas, atau nama tagihan..."
+                        className="w-full pl-8 pr-7 py-1.5 bg-slate-50 border border-slate-200 rounded-lg text-xs font-semibold text-slate-800 placeholder-slate-400 focus:outline-none focus:border-rose-500 focus:bg-white transition-all"
+                      />
+                      {rekapTunggakanSearch && (
+                        <button
+                          type="button"
+                          onClick={() => setRekapTunggakanSearch("")}
+                          className="absolute inset-y-0 right-0 flex items-center pr-2.5 text-slate-400 hover:text-slate-700 font-bold text-xs cursor-pointer"
+                        >
+                          ✕
+                        </button>
+                      )}
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-3">
+                      <div className="flex items-center gap-2">
+                        <span className="text-[10px] font-bold text-slate-500 uppercase tracking-wider">
+                          Urutkan:
+                        </span>
+                        <select
+                          value={rekapTunggakanSortBy}
+                          onChange={(e) =>
+                            setRekapTunggakanSortBy(e.target.value as any)
+                          }
+                          className="px-2.5 py-1.5 bg-white border border-slate-200 rounded-lg text-xs font-bold text-slate-800 focus:outline-none focus:border-rose-500 cursor-pointer"
+                        >
+                          <option value="class_name">Kelas & Abjad (A–Z)</option>
+                          <option value="highest_arrears">Tunggakan Tertinggi</option>
+                        </select>
+                      </div>
+
+                      <label className="inline-flex items-center gap-2 px-3 py-1.5 bg-rose-50/70 border border-rose-200 rounded-lg cursor-pointer select-none">
+                        <input
+                          type="checkbox"
+                          checked={rekapTunggakanOnlyArrears}
+                          onChange={(e) =>
+                            setRekapTunggakanOnlyArrears(e.target.checked)
+                          }
+                          className="w-3.5 h-3.5 rounded border-rose-300 text-rose-600 focus:ring-rose-500 cursor-pointer"
+                        />
+                        <span className="text-[11px] font-bold text-rose-800">
+                          Hanya Siswa Menunggak
+                        </span>
+                      </label>
+                    </div>
+                  </div>
+                </div>
+
+                {/* KPI Summary Cards */}
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+                  <div className="bg-white p-5 rounded-xl border border-rose-200 shadow-xs flex flex-col gap-1.5">
+                    <span className="text-[10px] font-bold text-rose-600 uppercase tracking-wider block">
+                      TOTAL TUNGGAKAN KESELURUHAN
+                    </span>
+                    <span className="text-lg font-extrabold font-mono text-rose-700">
+                      Rp {arrearsRecapData.grandTotalArrears.toLocaleString("id-ID")}
+                    </span>
+                    <span className="text-[10px] text-slate-500 block leading-tight">
+                      Gabungan SPP + Tagihan Lain-lain sesuai filter
+                    </span>
+                  </div>
+
+                  <div className="bg-white p-5 rounded-xl border border-slate-200 shadow-xs flex flex-col gap-1.5">
+                    <span className="text-[10px] font-bold text-slate-500 uppercase tracking-wider block">
+                      TUNGGAKAN SPP BULANAN
+                    </span>
+                    <span className="text-lg font-bold font-mono text-slate-900">
+                      Rp {arrearsRecapData.totalSppArrears.toLocaleString("id-ID")}
+                    </span>
+                    <span className="text-[10px] text-slate-500 block leading-tight">
+                      {arrearsRecapData.totalSppMonthsCount} bulan pada{" "}
+                      {arrearsRecapData.studentsWithSppArrearsCount} siswa
+                    </span>
+                  </div>
+
+                  <div className="bg-white p-5 rounded-xl border border-slate-200 shadow-xs flex flex-col gap-1.5">
+                    <span className="text-[10px] font-bold text-slate-500 uppercase tracking-wider block">
+                      TUNGGAKAN LAIN-LAIN
+                    </span>
+                    <span className="text-lg font-bold font-mono text-amber-700">
+                      Rp {arrearsRecapData.totalMiscArrears.toLocaleString("id-ID")}
+                    </span>
+                    <span className="text-[10px] text-slate-500 block leading-tight">
+                      {arrearsRecapData.totalMiscItemsCount} item pada{" "}
+                      {arrearsRecapData.studentsWithMiscArrearsCount} siswa
+                    </span>
+                  </div>
+
+                  <div className="bg-white p-5 rounded-xl border border-slate-200 shadow-xs flex flex-col gap-1.5">
+                    <span className="text-[10px] font-bold text-slate-500 uppercase tracking-wider block">
+                      SISWA MEMILIKI TUNGGAKAN
+                    </span>
+                    <span className="text-lg font-bold font-mono text-indigo-900">
+                      {arrearsRecapData.studentsWithArrearsCount} Siswa
+                    </span>
+                    <span className="text-[10px] text-slate-500 block leading-tight">
+                      Dari {arrearsRecapData.totalStudentsChecked} siswa terfilter (
+                      {arrearsRecapData.totalStudentsChecked > 0
+                        ? Math.round(
+                            (arrearsRecapData.studentsWithArrearsCount /
+                              arrearsRecapData.totalStudentsChecked) *
+                              100,
+                          )
+                        : 0}
+                      %)
+                    </span>
+                  </div>
+                </div>
+
+                {/* Main Per-Student Arrears Table */}
+                <div className="bg-white p-5 border border-slate-200 rounded-xl shadow-xs flex flex-col gap-4">
+                  <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-2">
+                    <div>
+                      <h4 className="font-bold text-slate-800 text-xs uppercase tracking-wider">
+                        Daftar Rincian Tunggakan Per Siswa ({arrearsRecapData.rows.length} Siswa)
+                      </h4>
+                      <p className="text-[10px] text-slate-400 mt-0.5">
+                        {rekapTunggakanSortBy === "class_name"
+                          ? "Diurutkan berdasarkan kelas dan abjad nama siswa"
+                          : "Diurutkan berdasarkan nominal tunggakan tertinggi"}
+                        {" "}&bull; Centang siswa tertentu untuk cetak slip pilihan, atau klik tombol <strong>Cetak</strong> di tiap baris.
+                      </p>
+                    </div>
+                    {selectedArrearsStudentIds.length > 0 && (
+                      <div className="flex items-center gap-2 text-[11px]">
+                        <span className="font-bold text-rose-700 bg-rose-50 border border-rose-200 px-2.5 py-1 rounded-lg">
+                          {arrearsRecapData.rows.filter((r) => selectedArrearsStudentIds.includes(r.student.id)).length} siswa dipilih
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => setSelectedArrearsStudentIds([])}
+                          className="text-slate-500 hover:text-slate-800 font-bold underline cursor-pointer"
+                        >
+                          Batal Pilih
+                        </button>
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left font-sans text-[11px] divide-y divide-slate-100">
+                      <thead>
+                        <tr className="text-slate-400 font-bold uppercase text-[9px] tracking-wider bg-slate-50/70">
+                          <th className="py-2.5 px-2 text-center w-8">
+                            <input
+                              type="checkbox"
+                              checked={
+                                arrearsRecapData.rows.length > 0 &&
+                                arrearsRecapData.rows.every((r) =>
+                                  selectedArrearsStudentIds.includes(r.student.id),
+                                )
+                              }
+                              onChange={(e) => {
+                                if (e.target.checked) {
+                                  setSelectedArrearsStudentIds(
+                                    arrearsRecapData.rows.map((r) => r.student.id),
+                                  );
+                                } else {
+                                  setSelectedArrearsStudentIds([]);
+                                }
+                              }}
+                              className="w-3.5 h-3.5 rounded border-slate-300 text-rose-600 focus:ring-rose-500 cursor-pointer"
+                              title="Pilih / Batal Pilih Semua Siswa di Daftar Ini"
+                            />
+                          </th>
+                          <th className="py-2.5 px-2 text-center w-9">No</th>
+                          <th className="py-2.5 px-2.5">NIS</th>
+                          <th className="py-2.5 px-2.5">Nama Siswa</th>
+                          <th className="py-2.5 px-2.5 text-center">Kelas</th>
+                          <th className="py-2.5 px-2.5">Tunggakan SPP</th>
+                          <th className="py-2.5 px-2.5">Tunggakan Lain-lain</th>
+                          <th className="py-2.5 px-2.5 text-right">Total Tunggakan</th>
+                          <th className="py-2.5 px-2.5 text-right">Saldo Tabungan</th>
+                          <th className="py-2.5 px-2.5 text-center">Aksi</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100">
+                        {arrearsRecapData.rows.length === 0 ? (
+                          <tr>
+                            <td
+                              colSpan={10}
+                              className="py-10 text-center text-slate-400 text-xs font-medium"
+                            >
+                              Tidak ada data tunggakan siswa untuk filter yang dipilih.
+                            </td>
+                          </tr>
+                        ) : (
+                          arrearsRecapData.rows.map((row, idx) => {
+                            const isSelected = selectedArrearsStudentIds.includes(row.student.id);
+                            return (
+                            <tr
+                              key={row.student.id}
+                              className={`transition-colors align-top ${
+                                isSelected ? "bg-rose-50/50 hover:bg-rose-50/80" : "hover:bg-slate-50/70"
+                              }`}
+                            >
+                              <td className="py-2.5 px-2 text-center">
+                                <input
+                                  type="checkbox"
+                                  checked={isSelected}
+                                  onChange={() => {
+                                    setSelectedArrearsStudentIds((prev) =>
+                                      prev.includes(row.student.id)
+                                        ? prev.filter((id) => id !== row.student.id)
+                                        : [...prev, row.student.id],
+                                    );
+                                  }}
+                                  className="w-3.5 h-3.5 rounded border-slate-300 text-rose-600 focus:ring-rose-500 cursor-pointer"
+                                />
+                              </td>
+                              <td className="py-2.5 px-2 text-center font-bold text-slate-400">
+                                {idx + 1}
+                              </td>
+                              <td className="py-2.5 px-2.5 font-mono text-slate-500 whitespace-nowrap">
+                                {row.student.nis}
+                              </td>
+                              <td className="py-2.5 px-2.5">
+                                <div className="font-bold text-slate-800">
+                                  {row.student.name}
+                                </div>
+                                {row.studentStatusLabel !== "Aktif" && (
+                                  <span className="inline-block mt-0.5 px-1.5 py-0.5 text-[9px] font-bold rounded bg-slate-100 text-slate-600">
+                                    {row.studentStatusLabel}
+                                  </span>
+                                )}
+                              </td>
+                              <td className="py-2.5 px-2.5 text-center font-bold text-slate-700 whitespace-nowrap">
+                                {row.student.class ? `Kelas ${row.student.class}` : "-"}
+                              </td>
+                              <td className="py-2.5 px-2.5 max-w-[230px]">
+                                {row.sppCount > 0 ? (
+                                  <div className="flex flex-col gap-0.5">
+                                    <span className="font-mono font-bold text-rose-700">
+                                      Rp {row.sppTotal.toLocaleString("id-ID")}{" "}
+                                      <span className="font-sans text-[10px] font-semibold text-rose-500">
+                                        ({row.sppCount} bln)
+                                      </span>
+                                    </span>
+                                    <span className="text-[10px] text-slate-500 leading-snug">
+                                      {row.sppMonthsText}
+                                    </span>
+                                  </div>
+                                ) : (
+                                  <span className="inline-flex px-2 py-0.5 rounded text-[9px] font-bold bg-emerald-50 text-emerald-700 border border-emerald-100">
+                                    Lunas SPP
+                                  </span>
+                                )}
+                              </td>
+                              <td className="py-2.5 px-2.5 max-w-[250px]">
+                                {row.miscCount > 0 ? (
+                                  <div className="flex flex-col gap-0.5">
+                                    <span className="font-mono font-bold text-amber-700">
+                                      Rp {row.miscTotal.toLocaleString("id-ID")}{" "}
+                                      <span className="font-sans text-[10px] font-semibold text-amber-600">
+                                        ({row.miscCount} item)
+                                      </span>
+                                    </span>
+                                    <span className="text-[10px] text-slate-500 leading-snug">
+                                      {row.miscItemsText}
+                                    </span>
+                                  </div>
+                                ) : (
+                                  <span className="text-[10px] text-slate-400">
+                                    -
+                                  </span>
+                                )}
+                              </td>
+                              <td className="py-2.5 px-2.5 text-right font-mono font-extrabold whitespace-nowrap">
+                                <span
+                                  className={
+                                    row.totalArrears > 0
+                                      ? "text-rose-700"
+                                      : "text-emerald-600"
+                                  }
+                                >
+                                  Rp {row.totalArrears.toLocaleString("id-ID")}
+                                </span>
+                              </td>
+                              <td className="py-2.5 px-2.5 text-right font-mono font-semibold text-slate-600 whitespace-nowrap">
+                                Rp{" "}
+                                {(
+                                  Number(row.student.savingsBalance) || 0
+                                ).toLocaleString("id-ID")}
+                              </td>
+                              <td className="py-2.5 px-2.5 text-center whitespace-nowrap">
+                                <div className="flex items-center justify-center gap-1.5">
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setFinancialRecapModalStudent(row.student)
+                                    }
+                                    className="inline-flex items-center gap-1 px-2 py-1 bg-rose-50 hover:bg-rose-100 text-rose-700 text-[10px] font-bold rounded border border-rose-200 transition-colors cursor-pointer"
+                                    title="Cetak Surat / Rincian Tunggakan untuk Siswa Ini"
+                                  >
+                                    <Printer size={11} /> Cetak
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setSelectedStudent(row.student);
+                                      setStudentDetailTab(
+                                        row.sppCount > 0 ? "spp" : "misc",
+                                      );
+                                      setAdminTab("roster");
+                                    }}
+                                    className="inline-flex items-center gap-1 px-2 py-1 bg-emerald-50 hover:bg-emerald-100 text-emerald-700 text-[10px] font-bold rounded border border-emerald-200 transition-colors cursor-pointer"
+                                    title="Buka Menu Kasir / Bayar untuk Siswa Ini"
+                                  >
+                                    <Banknote size={11} /> Bayar
+                                  </button>
+                                </div>
+                              </td>
+                            </tr>
+                            );
+                          })
+                        )}
+                      </tbody>
+                      {arrearsRecapData.rows.length > 0 && (
+                        <tfoot>
+                          <tr className="bg-slate-50 font-extrabold text-slate-900 border-t-2 border-slate-200">
+                            <td colSpan={5} className="py-3 px-2.5 text-right uppercase text-[10px] tracking-wider">
+                              Total Keseluruhan ({arrearsRecapData.rows.length} Siswa):
+                            </td>
+                            <td className="py-3 px-2.5 font-mono text-rose-700">
+                              Rp {arrearsRecapData.totalSppArrears.toLocaleString("id-ID")}
+                            </td>
+                            <td className="py-3 px-2.5 font-mono text-amber-700">
+                              Rp {arrearsRecapData.totalMiscArrears.toLocaleString("id-ID")}
+                            </td>
+                            <td className="py-3 px-2.5 text-right font-mono text-rose-800">
+                              Rp {arrearsRecapData.grandTotalArrears.toLocaleString("id-ID")}
+                            </td>
+                            <td colSpan={2} />
+                          </tr>
+                        </tfoot>
+                      )}
+                    </table>
+                  </div>
+                </div>
+              </div>
+            )}
+
             {/* ======================= REPORT SUBTAB 6: REKAPITULASI SISWA ======================= */}
             {activeReportSubTab === "rekap-siswa" &&
               (() => {
@@ -21875,6 +22707,61 @@ export default function AdminPanel({
                     </button>
                   </div>
                 )}
+                {(reportToPrint === "rekap-tunggakan" ||
+                  reportToPrint === "rekap-tunggakan-per-siswa") && (
+                  <div className="flex flex-wrap items-center gap-2">
+                    <div className="flex items-center gap-1 bg-slate-100 p-0.5 rounded-lg border border-slate-200">
+                      <button
+                        type="button"
+                        onClick={() => setReportToPrint("rekap-tunggakan")}
+                        className={`px-2.5 py-1 rounded text-[10.5px] font-bold cursor-pointer transition-all ${
+                          reportToPrint === "rekap-tunggakan"
+                            ? "bg-white text-slate-900 shadow-xs"
+                            : "text-slate-600 hover:text-slate-900"
+                        }`}
+                      >
+                        Tabel Rekap
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setReportToPrint("rekap-tunggakan-per-siswa")}
+                        className={`px-2.5 py-1 rounded text-[10.5px] font-bold cursor-pointer transition-all ${
+                          reportToPrint === "rekap-tunggakan-per-siswa"
+                            ? "bg-white text-rose-700 shadow-xs"
+                            : "text-slate-600 hover:text-slate-900"
+                        }`}
+                      >
+                        Slip Per Siswa
+                      </button>
+                    </div>
+                    {reportToPrint === "rekap-tunggakan-per-siswa" && (
+                      <div className="flex items-center gap-1 bg-amber-50 p-0.5 rounded-lg border border-amber-200">
+                        <button
+                          type="button"
+                          onClick={() => setArrearsSlipPageMode("pagebreak")}
+                          className={`px-2.5 py-1 rounded text-[10px] font-bold cursor-pointer transition-all ${
+                            arrearsSlipPageMode === "pagebreak"
+                              ? "bg-amber-600 text-white shadow-2xs"
+                              : "text-amber-800 hover:bg-amber-100"
+                          }`}
+                        >
+                          1 Halaman / Siswa
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setArrearsSlipPageMode("cutline")}
+                          className={`px-2.5 py-1 rounded text-[10px] font-bold cursor-pointer transition-all ${
+                            arrearsSlipPageMode === "cutline"
+                              ? "bg-amber-600 text-white shadow-2xs"
+                              : "text-amber-800 hover:bg-amber-100"
+                          }`}
+                        >
+                          Garis Potong (Hemat Kertas)
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                )}
                 {reportToPrint === "rekap-siswa" && (
                   <div className="flex items-center gap-2 bg-slate-100 p-1 px-2.5 rounded-lg border border-slate-200">
                     <label className="flex items-center gap-1.5 text-[10.5px] font-bold text-slate-700 cursor-pointer select-none">
@@ -21913,8 +22800,8 @@ export default function AdminPanel({
                 id="print-report-section"
                 className="bg-white text-slate-950 p-6 rounded-lg font-sans border border-slate-100 flex flex-col gap-6 text-[11px] leading-relaxed relative"
               >
-                {/* Official School Header - Kop Surat */}
-                {schoolIdentity?.letterhead ? (
+                {/* Official School Header - Kop Surat (hidden on multi-page per-student arrears slips because each slip renders its own kop) */}
+                {reportToPrint !== "rekap-tunggakan-per-siswa" && (schoolIdentity?.letterhead ? (
                   <div className="w-full border-b-4 border-double border-slate-900 pb-2 flex flex-col items-center text-left select-none">
                     <img
                       src={schoolIdentity.letterhead}
@@ -21988,9 +22875,10 @@ export default function AdminPanel({
                       </div>
                     </div>
                   </div>
-                )}
+                ))}
 
                 {/* Subtitle / Title Page */}
+                {reportToPrint !== "rekap-tunggakan-per-siswa" && (
                 <div className="text-center my-1 text-slate-900">
                   <h2 className="text-sm font-extrabold uppercase tracking-widest underline">
                     {reportToPrint === "harian" && `Laporan Kas Harian Teller`}
@@ -22002,6 +22890,8 @@ export default function AdminPanel({
                       `Laporan Rekap Buku Tabungan Siswa`}
                     {reportToPrint === "rekap-misc" &&
                       `Laporan Rekapitulasi Pembayaran Lain-lain`}
+                    {reportToPrint === "rekap-tunggakan" &&
+                      `Laporan Rekapitulasi Tunggakan Per Siswa`}
                     {reportToPrint === "rekap-siswa" &&
                       `Laporan Rekapitulasi Jumlah Siswa & Distribusi Rombel`}
                   </h2>
@@ -22014,10 +22904,13 @@ export default function AdminPanel({
                       `Jenjang Filter Tingkat: ${rekapTabunganGradeFilter === "all" ? "SEMUA TINGKAT KELAS 7, 8, & 9" : `KELAS TINGKAT ${rekapTabunganGradeFilter}`} | Filter Kelas: ${rekapTabunganClassFilter === "all" ? "SEMUA KELAS" : `KELAS ${rekapTabunganClassFilter}`}`}
                     {reportToPrint === "rekap-misc" &&
                       `Jenjang Filter Tingkat: ${rekapMiscGradeFilter === "all" ? "SEMUA TINGKAT KELAS 7, 8, & 9" : `KELAS TINGKAT ${rekapMiscGradeFilter}`} | Filter Kelas: ${rekapMiscClassFilter === "all" ? "SEMUA KELAS" : `KELAS ${rekapMiscClassFilter}`}`}
+                    {reportToPrint === "rekap-tunggakan" &&
+                      `Tingkat: ${rekapTunggakanGradeFilter === "all" ? "SEMUA TINGKAT" : `TINGKAT ${rekapTunggakanGradeFilter}`} | Kelas: ${rekapTunggakanClassFilter === "all" ? "SEMUA KELAS" : `KELAS ${rekapTunggakanClassFilter}`} | TA SPP: ${rekapTunggakanYearFilter === "all" ? "SEMUA TA" : rekapTunggakanYearFilter} | Mode: ${rekapTunggakanSppMode === "overdue" ? "JATUH TEMPO" : "SEMUA BELUM LUNAS"}`}
                     {reportToPrint === "rekap-siswa" &&
                       `Tingkat: ${rekapSiswaGradeFilter === "all" ? "SEMUA TINGKAT (7, 8, 9)" : `TINGKAT ${rekapSiswaGradeFilter}`} | Kelas: ${rekapSiswaClassFilter === "all" ? "SEMUA ROMBEL" : `KELAS ${rekapSiswaClassFilter}`} | Status: ${rekapSiswaStatusFilter === "active" ? "SISWA AKTIF" : rekapSiswaStatusFilter === "mutation" ? "MUTASI KELUAR" : rekapSiswaStatusFilter === "alumni" ? "ALUMNI" : "SEMUA DATA SISWA"} | TA: ${schoolIdentity?.activeAcademicYear || "2026/2027"} - Semester ${schoolIdentity?.activeSemester || "Ganjil"}`}
                   </p>
                 </div>
+                )}
 
                 {/* Report Table Material */}
                 {/* Report Table Material */}
@@ -23063,6 +23956,360 @@ export default function AdminPanel({
                     );
                   })()}
 
+                {/* ======================= REKAP TUNGGAKAN PER SISWA PRINT CANVAS ======================= */}
+                {reportToPrint === "rekap-tunggakan" && (
+                  <div className="flex flex-col gap-4 text-slate-900">
+                    {/* Executive Summary Box */}
+                    <div className="grid grid-cols-4 gap-2 border border-slate-400 p-2.5 rounded text-[9px] uppercase font-bold bg-slate-50">
+                      <div>
+                        <span className="text-slate-500">Total Tunggakan:</span>
+                        <span className="block font-mono text-xs font-black text-rose-700 mt-0.5">
+                          Rp {arrearsRecapData.grandTotalArrears.toLocaleString("id-ID")}
+                        </span>
+                      </div>
+                      <div className="border-l border-slate-300 pl-2.5">
+                        <span className="text-slate-500">Tunggakan SPP:</span>
+                        <span className="block font-mono text-xs font-black text-slate-900 mt-0.5">
+                          Rp {arrearsRecapData.totalSppArrears.toLocaleString("id-ID")}
+                        </span>
+                      </div>
+                      <div className="border-l border-slate-300 pl-2.5">
+                        <span className="text-slate-500">Tunggakan Lain-lain:</span>
+                        <span className="block font-mono text-xs font-black text-slate-900 mt-0.5">
+                          Rp {arrearsRecapData.totalMiscArrears.toLocaleString("id-ID")}
+                        </span>
+                      </div>
+                      <div className="border-l border-slate-300 pl-2.5">
+                        <span className="text-slate-500">Siswa Menunggak:</span>
+                        <span className="block font-mono text-xs font-black text-slate-900 mt-0.5">
+                          {arrearsRecapData.studentsWithArrearsCount} / {arrearsRecapData.totalStudentsChecked} Siswa
+                        </span>
+                      </div>
+                    </div>
+
+                    <table className="w-full text-left font-sans border-collapse text-[8.5px]">
+                      <thead>
+                        <tr className="bg-slate-200 border border-slate-400 text-slate-900 font-bold uppercase text-[7.5px]">
+                          <th className="p-1 px-1.5 border border-slate-400 text-center" style={{ width: "4%" }}>
+                            No
+                          </th>
+                          <th className="p-1 px-1.5 border border-slate-400" style={{ width: "8%" }}>
+                            NIS
+                          </th>
+                          <th className="p-1 px-1.5 border border-slate-400" style={{ width: "18%" }}>
+                            Nama Lengkap
+                          </th>
+                          <th className="p-1 px-1.5 border border-slate-400 text-center" style={{ width: "7%" }}>
+                            Kelas
+                          </th>
+                          <th className="p-1 px-1.5 border border-slate-400" style={{ width: "20%" }}>
+                            Rincian Tunggakan SPP
+                          </th>
+                          <th className="p-1 px-1.5 border border-slate-400 text-right" style={{ width: "10%" }}>
+                            Nominal SPP
+                          </th>
+                          <th className="p-1 px-1.5 border border-slate-400" style={{ width: "15%" }}>
+                            Rincian Lain-lain
+                          </th>
+                          <th className="p-1 px-1.5 border border-slate-400 text-right" style={{ width: "9%" }}>
+                            Nominal Lain
+                          </th>
+                          <th className="p-1 px-1.5 border border-slate-400 text-right" style={{ width: "9%" }}>
+                            Total Tunggakan
+                          </th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {arrearsRecapData.rows.length === 0 ? (
+                          <tr>
+                            <td colSpan={9} className="p-4 text-center border border-slate-300 text-slate-500">
+                              Tidak ada data tunggakan untuk filter ini.
+                            </td>
+                          </tr>
+                        ) : (
+                          arrearsRecapData.rows.map((row, idx) => (
+                            <tr key={row.student.id} className="border border-slate-300 align-top">
+                              <td className="p-1 px-1.5 border border-slate-300 text-center font-bold text-slate-500">
+                                {idx + 1}
+                              </td>
+                              <td className="p-1 px-1.5 border border-slate-300 font-mono text-[8px]">
+                                {row.student.nis}
+                              </td>
+                              <td className="p-1 px-1.5 border border-slate-300 font-bold">
+                                {row.student.name}
+                              </td>
+                              <td className="p-1 px-1.5 border border-slate-300 text-center font-semibold">
+                                {row.student.class || "-"}
+                              </td>
+                              <td className="p-1 px-1.5 border border-slate-300 text-[7.5px] leading-tight">
+                                {row.sppCount > 0 ? `${row.sppCount} bln: ${row.sppMonthsText}` : "-"}
+                              </td>
+                              <td className="p-1 px-1.5 border border-slate-300 text-right font-mono">
+                                Rp {row.sppTotal.toLocaleString("id-ID")}
+                              </td>
+                              <td className="p-1 px-1.5 border border-slate-300 text-[7.5px] leading-tight">
+                                {row.miscCount > 0 ? row.miscItemsText : "-"}
+                              </td>
+                              <td className="p-1 px-1.5 border border-slate-300 text-right font-mono">
+                                Rp {row.miscTotal.toLocaleString("id-ID")}
+                              </td>
+                              <td className="p-1 px-1.5 border border-slate-300 text-right font-mono font-black text-rose-700">
+                                Rp {row.totalArrears.toLocaleString("id-ID")}
+                              </td>
+                            </tr>
+                          ))
+                        )}
+                      </tbody>
+                      {arrearsRecapData.rows.length > 0 && (
+                        <tfoot>
+                          <tr className="bg-slate-100 border border-slate-400 font-black">
+                            <td colSpan={5} className="p-1.5 px-2 border border-slate-400 text-right uppercase">
+                              Total Tunggakan ({arrearsRecapData.rows.length} Siswa):
+                            </td>
+                            <td className="p-1.5 px-1.5 border border-slate-400 text-right font-mono">
+                              Rp {arrearsRecapData.totalSppArrears.toLocaleString("id-ID")}
+                            </td>
+                            <td className="p-1.5 px-1.5 border border-slate-400" />
+                            <td className="p-1.5 px-1.5 border border-slate-400 text-right font-mono">
+                              Rp {arrearsRecapData.totalMiscArrears.toLocaleString("id-ID")}
+                            </td>
+                            <td className="p-1.5 px-1.5 border border-slate-400 text-right font-mono text-rose-800">
+                              Rp {arrearsRecapData.grandTotalArrears.toLocaleString("id-ID")}
+                            </td>
+                          </tr>
+                        </tfoot>
+                      )}
+                    </table>
+                  </div>
+                )}
+
+                {/* ======================= SLIP TUNGGAKAN INDIVIDUAL PER SISWA (BULK PRINT) ======================= */}
+                {reportToPrint === "rekap-tunggakan-per-siswa" &&
+                  (() => {
+                    const targetSlipRows =
+                      selectedArrearsStudentIds.length > 0
+                        ? arrearsRecapData.rows.filter((r) =>
+                            selectedArrearsStudentIds.includes(r.student.id),
+                          )
+                        : arrearsRecapData.rows;
+                    const todayLabel = new Date().toLocaleDateString("id-ID", {
+                      day: "numeric",
+                      month: "long",
+                      year: "numeric",
+                    });
+
+                    if (targetSlipRows.length === 0) {
+                      return (
+                        <div className="py-12 text-center text-slate-500 text-xs">
+                          Tidak ada siswa dengan data tunggakan untuk dicetak.
+                        </div>
+                      );
+                    }
+
+                    return (
+                      <div className="flex flex-col gap-5">
+                        {targetSlipRows.map((row, idx) => {
+                          const isLast = idx === targetSlipRows.length - 1;
+                          const hrName =
+                            homerooms.find((h) => h.className === row.student.class)
+                              ?.name || "-";
+                          return (
+                            <div
+                              key={row.student.id}
+                              style={{
+                                pageBreakInside: "avoid",
+                                breakInside: "avoid",
+                                pageBreakAfter:
+                                  !isLast && arrearsSlipPageMode === "pagebreak"
+                                    ? "always"
+                                    : "auto",
+                              }}
+                              className="flex flex-col gap-3 border border-slate-300 rounded-lg p-5 bg-white text-slate-900 print:border-slate-400"
+                            >
+                              {/* Compact Kop Surat */}
+                              {schoolIdentity?.letterhead ? (
+                                <div className="w-full border-b-2 border-slate-900 pb-2 text-center">
+                                  <img
+                                    src={schoolIdentity.letterhead}
+                                    alt="Kop Surat"
+                                    className="w-full max-h-20 object-contain mx-auto"
+                                    referrerPolicy="no-referrer"
+                                  />
+                                </div>
+                              ) : (
+                                <div className="border-b-2 border-slate-900 pb-2 flex items-center justify-between gap-3">
+                                  <div className="flex items-center gap-2.5">
+                                    {schoolIdentity?.logo && (
+                                      <img
+                                        src={schoolIdentity.logo}
+                                        alt="Logo"
+                                        className="w-10 h-10 object-contain"
+                                        referrerPolicy="no-referrer"
+                                      />
+                                    )}
+                                    <div>
+                                      <div className="text-xs font-black uppercase tracking-wider text-slate-900">
+                                        {schoolIdentity?.name || "SMP MA'ARIF NU PANDAAN"}
+                                      </div>
+                                      <div className="text-[9px] text-slate-600 font-semibold">
+                                        {schoolIdentity?.subheading || "Lembaga Pendidikan Ma'arif NU"} &bull;{" "}
+                                        {schoolIdentity?.address || "Pandaan, Pasuruan"}
+                                      </div>
+                                    </div>
+                                  </div>
+                                  <div className="text-right font-mono text-[8.5px] text-slate-500">
+                                    <div>SLIP {idx + 1} / {targetSlipRows.length}</div>
+                                    <div>{todayLabel}</div>
+                                  </div>
+                                </div>
+                              )}
+
+                              {/* Document Title */}
+                              <div className="text-center bg-slate-100 border border-slate-300 py-1.5 px-3 rounded">
+                                <h3 className="text-[11px] font-black uppercase tracking-widest text-slate-900">
+                                  SURAT PEMBERITAHUAN &amp; RINCIAN TUNGGAKAN SISWA
+                                </h3>
+                              </div>
+
+                              {/* Student Info */}
+                              <div className="grid grid-cols-2 gap-x-4 gap-y-1 text-[10px] bg-slate-50/70 p-2.5 rounded border border-slate-200">
+                                <div className="flex">
+                                  <span className="w-24 text-slate-500 font-bold">Nama Siswa</span>
+                                  <span className="font-extrabold text-slate-900">: {row.student.name}</span>
+                                </div>
+                                <div className="flex">
+                                  <span className="w-24 text-slate-500 font-bold">Kelas / Rombel</span>
+                                  <span className="font-extrabold text-slate-900">: Kelas {row.student.class || "-"}</span>
+                                </div>
+                                <div className="flex">
+                                  <span className="w-24 text-slate-500 font-bold">NIS</span>
+                                  <span className="font-mono font-bold text-slate-900">: {row.student.nis}</span>
+                                </div>
+                                <div className="flex">
+                                  <span className="w-24 text-slate-500 font-bold">Wali Kelas</span>
+                                  <span className="font-semibold text-slate-800">: {hrName}</span>
+                                </div>
+                              </div>
+
+                              {/* Itemized Arrears Table */}
+                              <table className="w-full text-left border-collapse text-[9.5px]">
+                                <thead>
+                                  <tr className="bg-slate-200 text-slate-900 font-bold uppercase text-[8.5px]">
+                                    <th className="p-1.5 border border-slate-400 text-center w-8">No</th>
+                                    <th className="p-1.5 border border-slate-400 w-28">Jenis Tagihan</th>
+                                    <th className="p-1.5 border border-slate-400">Rincian / Periode</th>
+                                    <th className="p-1.5 border border-slate-400 text-right w-28">Nominal</th>
+                                  </tr>
+                                </thead>
+                                <tbody>
+                                  {row.sppBills.map((b, bIdx) => (
+                                    <tr key={`spp-${b.id}`}>
+                                      <td className="p-1 px-1.5 border border-slate-300 text-center text-slate-500 font-mono">
+                                        {bIdx + 1}
+                                      </td>
+                                      <td className="p-1 px-1.5 border border-slate-300 font-semibold">
+                                        SPP Bulanan
+                                      </td>
+                                      <td className="p-1 px-1.5 border border-slate-300 font-bold">
+                                        SPP {b.month} {b.year}
+                                        {b.status === "pending" ? " (Pending)" : ""}
+                                      </td>
+                                      <td className="p-1 px-1.5 border border-slate-300 text-right font-mono font-bold">
+                                        Rp {(Number(b.amount) || 0).toLocaleString("id-ID")}
+                                      </td>
+                                    </tr>
+                                  ))}
+                                  {row.miscBills.map((m, mIdx) => (
+                                    <tr key={`misc-${m.id}`}>
+                                      <td className="p-1 px-1.5 border border-slate-300 text-center text-slate-500 font-mono">
+                                        {row.sppBills.length + mIdx + 1}
+                                      </td>
+                                      <td className="p-1 px-1.5 border border-slate-300 font-semibold">
+                                        Tagihan Lain-lain
+                                      </td>
+                                      <td className="p-1 px-1.5 border border-slate-300 font-bold">
+                                        {m.title}
+                                      </td>
+                                      <td className="p-1 px-1.5 border border-slate-300 text-right font-mono font-bold">
+                                        Rp {(Number(m.amount) || 0).toLocaleString("id-ID")}
+                                      </td>
+                                    </tr>
+                                  ))}
+                                  {row.sppBills.length === 0 && row.miscBills.length === 0 && (
+                                    <tr>
+                                      <td colSpan={4} className="p-2 text-center border border-slate-300 text-emerald-700 font-bold">
+                                        Tidak ada tunggakan (Lunas).
+                                      </td>
+                                    </tr>
+                                  )}
+                                </tbody>
+                                <tfoot>
+                                  <tr className="bg-rose-50 font-black text-slate-900">
+                                    <td colSpan={3} className="p-1.5 border border-slate-400 text-right uppercase text-[9px]">
+                                      Total Tunggakan yang Harus Dilunasi:
+                                    </td>
+                                    <td className="p-1.5 border border-slate-400 text-right font-mono text-rose-700 text-[10.5px]">
+                                      Rp {row.totalArrears.toLocaleString("id-ID")}
+                                    </td>
+                                  </tr>
+                                </tfoot>
+                              </table>
+
+                              {/* Terbilang & Savings Info */}
+                              <div className="flex flex-col sm:flex-row justify-between gap-2 text-[9px] bg-slate-50 px-2.5 py-1.5 rounded border border-slate-200">
+                                <div>
+                                  <span className="font-bold text-slate-500 uppercase">Terbilang: </span>
+                                  <span className="italic font-bold text-slate-800">
+                                    {indonesianWordsForRupiah(row.totalArrears)}
+                                  </span>
+                                </div>
+                                <div className="font-mono font-bold text-emerald-700 whitespace-nowrap">
+                                  Saldo Tabungan Siswa: Rp {(Number(row.student.savingsBalance) || 0).toLocaleString("id-ID")}
+                                </div>
+                              </div>
+
+                              <p className="text-[8.5px] text-slate-600 leading-snug">
+                                Mohon kesediaan Bapak/Ibu Orang Tua/Wali Murid untuk segera menyelesaikan administrasi di atas melalui Loket Bendahara Sekolah atau kanal pembayaran resmi sekolah. Apabila sudah melunasi, harap menunjukkan bukti pembayaran kepada petugas tata usaha.
+                              </p>
+
+                              {/* Compact Signatures */}
+                              <div className="grid grid-cols-3 gap-3 text-center text-[9px] mt-1 pt-2 border-t border-slate-200">
+                                <div className="flex flex-col justify-between h-16">
+                                  <span className="text-slate-600">Orang Tua / Wali Murid,</span>
+                                  <span className="font-bold">( ................................. )</span>
+                                </div>
+                                <div className="flex flex-col justify-between h-16">
+                                  <span className="text-slate-600">Mengetahui, Kepala Sekolah</span>
+                                  <span className="font-bold underline">
+                                    {schoolIdentity?.principal || "H. Ahmad Fuad, S.Pd, M.PdI"}
+                                  </span>
+                                </div>
+                                <div className="flex flex-col justify-between h-16">
+                                  <span className="text-slate-600">
+                                    Pandaan, {todayLabel} &bull; Bendahara
+                                  </span>
+                                  <span className="font-bold underline">
+                                    {schoolIdentity?.treasurer || "Bendahara Sekolah"}
+                                  </span>
+                                </div>
+                              </div>
+
+                              {/* Cutline divider in cutline mode */}
+                              {!isLast && arrearsSlipPageMode === "cutline" && (
+                                <div className="pt-2 flex items-center gap-2 text-[8.5px] text-slate-400 select-none">
+                                  <span>✂</span>
+                                  <div className="flex-1 border-t border-dashed border-slate-400" />
+                                  <span className="uppercase tracking-widest font-mono">Gunting di sini</span>
+                                  <div className="flex-1 border-t border-dashed border-slate-400" />
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    );
+                  })()}
+
                 {/* ======================= REKAP SISWA PRINT CANVAS ======================= */}
                 {reportToPrint === "rekap-siswa" &&
                   (() => {
@@ -23224,41 +24471,45 @@ export default function AdminPanel({
                     );
                   })()}
 
-                {/* Sub signatures sign-off blocks */}
-                <div className="grid grid-cols-2 mt-8 pt-4 border-t border-slate-900 text-[10px] leading-relaxed text-slate-900">
-                  <div className="flex flex-col justify-between h-[85px]">
-                    <span className="text-[9px] font-bold text-slate-500 uppercase tracking-widest block">
-                      Mengetahui, Kepala Sekolah
-                    </span>
-                    <span className="font-bold text-slate-800 font-sans border-t-2 border-slate-900 w-44 pt-1 text-center">
-                      (
-                      {schoolIdentity?.principal ||
-                        "H. Ahmad Fuad, S.Pd, M.PdI"}
-                      )
-                    </span>
-                  </div>
-                  <div className="flex flex-col justify-between items-end h-[85px] text-right">
-                    <span className="text-[9px] font-bold text-slate-500 uppercase tracking-widest block">
-                      {reportToPrint === "rekap-siswa"
-                        ? "Diverifikasi & Dibuat Oleh"
-                        : "Diverifikasi & Pertanggungjawaban"}
-                    </span>
-                    <span className="font-bold text-slate-800 font-sans border-t-2 border-slate-900 w-44 pt-1 text-center">
-                      (
-                      {reportToPrint === "rekap-siswa"
-                        ? "Bagian Kesiswaan & Tata Usaha"
-                        : schoolIdentity?.treasurer || "Bendahara Sekolah"}
-                      )
-                    </span>
-                  </div>
-                </div>
+                {/* Sub signatures sign-off blocks (hidden on multi-page per-student arrears slips) */}
+                {reportToPrint !== "rekap-tunggakan-per-siswa" && (
+                  <>
+                    <div className="grid grid-cols-2 mt-8 pt-4 border-t border-slate-900 text-[10px] leading-relaxed text-slate-900">
+                      <div className="flex flex-col justify-between h-[85px]">
+                        <span className="text-[9px] font-bold text-slate-500 uppercase tracking-widest block">
+                          Mengetahui, Kepala Sekolah
+                        </span>
+                        <span className="font-bold text-slate-800 font-sans border-t-2 border-slate-900 w-44 pt-1 text-center">
+                          (
+                          {schoolIdentity?.principal ||
+                            "H. Ahmad Fuad, S.Pd, M.PdI"}
+                          )
+                        </span>
+                      </div>
+                      <div className="flex flex-col justify-between items-end h-[85px] text-right">
+                        <span className="text-[9px] font-bold text-slate-500 uppercase tracking-widest block">
+                          {reportToPrint === "rekap-siswa"
+                            ? "Diverifikasi & Dibuat Oleh"
+                            : "Diverifikasi & Pertanggungjawaban"}
+                        </span>
+                        <span className="font-bold text-slate-800 font-sans border-t-2 border-slate-900 w-44 pt-1 text-center">
+                          (
+                          {reportToPrint === "rekap-siswa"
+                            ? "Bagian Kesiswaan & Tata Usaha"
+                            : schoolIdentity?.treasurer || "Bendahara Sekolah"}
+                          )
+                        </span>
+                      </div>
+                    </div>
 
-                {/* Page number print guidelines footer */}
-                <div className="text-center text-[7px] text-slate-400 mt-4 italic">
-                  Laporan Rekapitulasi Otomatis & Sah &bull; Dicetak Menggunakan
-                  Layanan Sistem Administrasi Akademik Terpadu SMP Maarif NU
-                  Pandaan.
-                </div>
+                    {/* Page number print guidelines footer */}
+                    <div className="text-center text-[7px] text-slate-400 mt-4 italic">
+                      Laporan Rekapitulasi Otomatis & Sah &bull; Dicetak Menggunakan
+                      Layanan Sistem Administrasi Akademik Terpadu SMP Maarif NU
+                      Pandaan.
+                    </div>
+                  </>
+                )}
               </div>
             </div>
           </div>
@@ -24391,6 +25642,26 @@ export default function AdminPanel({
         student={passbookModalStudent}
         transactions={transactions}
         schoolIdentity={schoolIdentity}
+      />
+      <StudentFinancialRecapModal
+        isOpen={!!financialRecapModalStudent}
+        onClose={() => setFinancialRecapModalStudent(null)}
+        student={financialRecapModalStudent}
+        bills={bills}
+        miscBills={miscBills}
+        transactions={transactions}
+        schoolIdentity={schoolIdentity}
+        homeroomTeacherName={
+          financialRecapModalStudent
+            ? homerooms.find((h) => h.className === financialRecapModalStudent.class)?.name
+            : undefined
+        }
+        className={financialRecapModalStudent?.class}
+        defaultFilterMode="arrears_only"
+        onlyOverdueSpp={rekapTunggakanSppMode === "overdue"}
+        academicYearFilter={rekapTunggakanYearFilter}
+        signerRoleLabel="Bendahara Sekolah"
+        signerName={schoolIdentity?.treasurer || "Bendahara Sekolah"}
       />
       <TeacherRoleTransitionModal
         isOpen={isTeacherTransitionModalOpen}

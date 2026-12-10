@@ -1234,7 +1234,11 @@ export default function HomeroomPanel({
     const rekapTabunganGradeFilter = currentTeacher.className.substring(0, 1) || "all";
     const rekapTabunganClassFilter = currentTeacher.className;
 
-    const orderedStudentsBySavings = [...classStudents].sort((a, b) => (b.savingsBalance || 0) - (a.savingsBalance || 0));
+    const orderedStudentsBySavings = [...classStudents].sort((a, b) => {
+      const classCompare = (a.class || "").localeCompare(b.class || "", undefined, { numeric: true, sensitivity: "base" });
+      if (classCompare !== 0) return classCompare;
+      return (a.name || "").localeCompare(b.name || "", "id", { sensitivity: "base" });
+    });
     const totalGlobalSavings = orderedStudentsBySavings.reduce((sum, s) => sum + (s.savingsBalance || 0), 0);
     const countActiveAccounts = orderedStudentsBySavings.filter(s => (s.savingsBalance || 0) > 0).length;
     const filteredTabunganStudentsLength = orderedStudentsBySavings.length;

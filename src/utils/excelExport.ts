@@ -447,10 +447,22 @@ export function exportSavingsRecapToExcel(params: ExportSavingsRecapOptions) {
 
   const wb = XLSX.utils.book_new();
 
+  const sortedStudents = [...orderedStudentsBySavings].sort((a, b) => {
+    const classCompare = (a.class || "").localeCompare(
+      b.class || "",
+      undefined,
+      { numeric: true, sensitivity: "base" },
+    );
+    if (classCompare !== 0) return classCompare;
+    return (a.name || "").localeCompare(b.name || "", "id", {
+      sensitivity: "base",
+    });
+  });
+
   // Create fast lookup maps for students
   const studentMap = new Map<string, any>();
   const studentNisMap = new Map<string, any>();
-  orderedStudentsBySavings.forEach((s) => {
+  sortedStudents.forEach((s) => {
     if (s.id) studentMap.set(String(s.id), s);
     if (s.nis) studentNisMap.set(String(s.nis).trim(), s);
   });
@@ -460,7 +472,7 @@ export function exportSavingsRecapToExcel(params: ExportSavingsRecapOptions) {
     string,
     { deposits: number; withdrawals: number; count: number; lastDate: string }
   >();
-  orderedStudentsBySavings.forEach((s) => {
+  sortedStudents.forEach((s) => {
     studentStats.set(String(s.id), {
       deposits: 0,
       withdrawals: 0,
@@ -568,7 +580,7 @@ export function exportSavingsRecapToExcel(params: ExportSavingsRecapOptions) {
       "Transaksi Terakhir",
     ];
 
-    const rows = orderedStudentsBySavings.map((student, idx) => {
+    const rows = sortedStudents.map((student, idx) => {
       const stat = studentStats.get(String(student.id)) || {
         deposits: 0,
         withdrawals: 0,

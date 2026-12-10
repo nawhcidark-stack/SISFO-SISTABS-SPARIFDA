@@ -19090,7 +19090,17 @@ export default function AdminPanel({
                 });
 
                 const orderedStudentsBySavings = [...filteredTabunganStudents].sort(
-                  (a, b) => b.savingsBalance - a.savingsBalance,
+                  (a, b) => {
+                    const classCompare = (a.class || "").localeCompare(
+                      b.class || "",
+                      undefined,
+                      { numeric: true, sensitivity: "base" },
+                    );
+                    if (classCompare !== 0) return classCompare;
+                    return (a.name || "").localeCompare(b.name || "", "id", {
+                      sensitivity: "base",
+                    });
+                  },
                 );
                 const totalGlobalSavings = filteredTabunganStudents.reduce(
                   (acc, s) => acc + s.savingsBalance,
@@ -19421,11 +19431,11 @@ export default function AdminPanel({
                       <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4 w-full">
                         <div>
                           <h4 className="font-bold text-slate-800 text-xs uppercase tracking-wider">
-                            Peringkat & Buku Ledger Tabungan Siswa
+                            Rekap & Buku Ledger Tabungan Siswa
                           </h4>
                           <p className="text-[10px] text-slate-400 mt-0.5">
-                            Disusun berdasarkan kepemilikan saldo tabungan
-                            tertinggi di SMP Maarif NU Pandaan (Terfilter)
+                            Diurutkan berdasarkan kelas dan abjad nama siswa di{" "}
+                            {schoolIdentity?.name || "SMP Maarif NU Pandaan"} (Terfilter)
                           </p>
                         </div>
                       </div>
@@ -21989,7 +21999,7 @@ export default function AdminPanel({
                         ? `Laporan Rekapitulasi Ceklist Pembayaran SPP Bulanan`
                         : `Laporan Rekapitulasi Pembayaran SPP`)}
                     {reportToPrint === "rekap-tabungan" &&
-                      `Laporan Peringkat & Rekap Buku Tabungan`}
+                      `Laporan Rekap Buku Tabungan Siswa`}
                     {reportToPrint === "rekap-misc" &&
                       `Laporan Rekapitulasi Pembayaran Lain-lain`}
                     {reportToPrint === "rekap-siswa" &&
@@ -22749,13 +22759,37 @@ export default function AdminPanel({
                 {reportToPrint === "rekap-tabungan" &&
                   (() => {
                     const filteredTabunganStudents = students.filter((s) => {
-                      const matchesGrade = rekapTabunganGradeFilter === "all" || (s.class && s.class.startsWith(rekapTabunganGradeFilter));
-                      const matchesClass = rekapTabunganClassFilter === "all" || s.class === rekapTabunganClassFilter;
+                      const isMut =
+                        (s.mutationDate && s.mutationDate.trim() !== "") ||
+                        (s.class &&
+                          (s.class.toLowerCase() === "mutasi" ||
+                            s.class.toLowerCase() === "mutasi keluar"));
+                      const isLulus =
+                        s.class &&
+                        (s.class.toLowerCase() === "lulus" ||
+                          s.class.toLowerCase() === "lulusan");
+                      if (isMut || isLulus) return false;
+                      const matchesGrade =
+                        rekapTabunganGradeFilter === "all" ||
+                        (s.class && s.class.startsWith(rekapTabunganGradeFilter));
+                      const matchesClass =
+                        rekapTabunganClassFilter === "all" ||
+                        s.class === rekapTabunganClassFilter;
                       return matchesGrade && matchesClass;
                     });
 
                     const orderedStudentsBySavings = [...filteredTabunganStudents].sort(
-                      (a, b) => b.savingsBalance - a.savingsBalance,
+                      (a, b) => {
+                        const classCompare = (a.class || "").localeCompare(
+                          b.class || "",
+                          undefined,
+                          { numeric: true, sensitivity: "base" },
+                        );
+                        if (classCompare !== 0) return classCompare;
+                        return (a.name || "").localeCompare(b.name || "", "id", {
+                          sensitivity: "base",
+                        });
+                      },
                     );
                     const totalGlobalSavings = filteredTabunganStudents.reduce(
                       (acc, s) => acc + s.savingsBalance,

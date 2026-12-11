@@ -793,14 +793,60 @@ function checkAndAutoTransferExpiredCandidates(forceCheck: boolean = false) {
 }
 
 // Automatic Backup Configuration & Memory Store
-let backupConfig = {
+let backupConfig: {
+  enabled: boolean;
+  scheduleMode: "daily_time" | "interval";
+  scheduledTime: string; // HH:MM in WIB (UTC+7), e.g. "14:00"
+  lastScheduledDateKey: string; // YYYY-MM-DD in WIB
+  intervalHours: number;
+  maxBackups: number;
+  lastBackupTime: string;
+  nextBackupTime: string;
+  autoDownloadLocal: boolean;
+} = {
   enabled: true,
+  scheduleMode: "daily_time",
+  scheduledTime: "14:00",
+  lastScheduledDateKey: "",
   intervalHours: 12,
   maxBackups: 10,
   lastBackupTime: "",
   nextBackupTime: "",
   autoDownloadLocal: false
 };
+
+function sanitizeBackupScheduledTime(raw: unknown, fallback = "14:00"): string {
+  const str = String(raw || "").trim();
+  const match = str.match(/^([01]?\d|2[0-3]):([0-5]\d)$/);
+  if (!match) return fallback;
+  return `${match[1].padStart(2, "0")}:${match[2]}`;
+}
+
+function getCurrentWibParts(nowMs = Date.now()) {
+  const wibDate = new Date(nowMs + 7 * 60 * 60 * 1000);
+  const year = wibDate.getUTCFullYear();
+  const month = wibDate.getUTCMonth();
+  const day = wibDate.getUTCDate();
+  const hour = wibDate.getUTCHours();
+  const minute = wibDate.getUTCMinutes();
+  const dateKey = `${year}-${String(month + 1).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
+  return { year, month, day, hour, minute, dateKey, totalMinutes: hour * 60 + minute };
+}
+
+function computeNextBackupTimeIso(cfg: typeof backupConfig, nowMs = Date.now()): string {
+  if (!cfg.enabled) return "";
+  if (cfg.scheduleMode === "daily_time") {
+    const cleanTime = sanitizeBackupScheduledTime(cfg.scheduledTime, "14:00");
+    const [hh, mm] = cleanTime.split(":").map(Number);
+    const wib = getCurrentWibParts(nowMs);
+    let targetUtcMs = Date.UTC(wib.year, wib.month, wib.day, hh, mm, 0) - 7 * 60 * 60 * 1000;
+    if (targetUtcMs <= nowMs || cfg.lastScheduledDateKey === wib.dateKey) {
+      targetUtcMs += 24 * 60 * 60 * 1000;
+    }
+    return new Date(targetUtcMs).toISOString();
+  }
+  return new Date(nowMs + Math.max(1, Number(cfg.intervalHours) || 12) * 60 * 60 * 1000).toISOString();
+}
 
 const databaseBackups: any[] = [];
 
@@ -3792,6 +3838,11 @@ async function startServer() {
         collections: b.collections || {},
         protectedDaily: Boolean(b.protectedDaily || b.type === "daily" || String(b.id).startsWith("daily-"))
       }));
+      backupConfig.scheduleMode = backupConfig.scheduleMode === "interval" ? "interval" : "daily_time";
+      backupConfig.scheduledTime = sanitizeBackupScheduledTime(backupConfig.scheduledTime, "14:00");
+      if (backupConfig.enabled) {
+        backupConfig.nextBackupTime = computeNextBackupTimeIso(backupConfig);
+      }
       res.json({ success: true, backups: list, config: backupConfig });
     } catch (err: any) {
       console.error("Error retrieving backups:", err);
@@ -3802,13 +3853,28 @@ async function startServer() {
   // Database Backups - Update Configurations
   app.post("/api/admin/backups/config", async (req, res) => {
     try {
-      const { enabled, intervalHours, maxBackups, autoDownloadLocal } = req.body;
+      const { enabled, scheduleMode, scheduledTime, intervalHours, maxBackups, autoDownloadLocal } = req.body;
       if (enabled !== undefined) backupConfig.enabled = !!enabled;
-      if (intervalHours !== undefined) backupConfig.intervalHours = Number(intervalHours);
-      if (maxBackups !== undefined) backupConfig.maxBackups = Number(maxBackups);
+      if (scheduleMode === "daily_time" || scheduleMode === "interval") {
+        backupConfig.scheduleMode = scheduleMode;
+      }
+      if (scheduledTime !== undefined) {
+        const nextTimeStr = sanitizeBackupScheduledTime(scheduledTime, backupConfig.scheduledTime || "14:00");
+        // If admin changes scheduled time to a later time today, allow today's scheduled run to trigger at the new time
+        if (nextTimeStr !== backupConfig.scheduledTime) {
+          const wib = getCurrentWibParts();
+          const [hh, mm] = nextTimeStr.split(":").map(Number);
+          if (hh * 60 + mm > wib.totalMinutes && backupConfig.lastScheduledDateKey === wib.dateKey) {
+            backupConfig.lastScheduledDateKey = "";
+          }
+        }
+        backupConfig.scheduledTime = nextTimeStr;
+      }
+      if (intervalHours !== undefined) backupConfig.intervalHours = Math.max(1, Number(intervalHours) || 12);
+      if (maxBackups !== undefined) backupConfig.maxBackups = Math.max(2, Math.min(100, Number(maxBackups) || 10));
       if (autoDownloadLocal !== undefined) backupConfig.autoDownloadLocal = !!autoDownloadLocal;
 
-      backupConfig.nextBackupTime = new Date(Date.now() + backupConfig.intervalHours * 60 * 60 * 1000).toISOString();
+      backupConfig.nextBackupTime = computeNextBackupTimeIso(backupConfig);
 
       saveConfigToMysql("backupConfig", backupConfig).catch(() => {});
       saveState();
@@ -4334,7 +4400,7 @@ async function startServer() {
       databaseBackups.push(...updatedList);
 
       backupConfig.lastBackupTime = createdAt;
-      backupConfig.nextBackupTime = new Date(Date.now() + backupConfig.intervalHours * 60 * 60 * 1000).toISOString();
+      backupConfig.nextBackupTime = computeNextBackupTimeIso(backupConfig);
 
       saveConfigToMysql("backupConfig", backupConfig).catch(() => {});
       saveState();
@@ -17081,7 +17147,7 @@ Petunjuk Ekstraksi:
     } catch (_) {}
   }, 45000);
 
-  // Start background auto-backup engine checks (dual-tier: 14-day protected daily snapshots + periodic rotation)
+  // Start background auto-backup engine checks (dual-tier: 14-day protected daily snapshots + daily_time WIB or periodic interval)
   setInterval(async () => {
     if (!backupConfig.enabled) return;
     if (!isInitialSyncCompleted || students.length === 0) return;
@@ -17093,18 +17159,33 @@ Petunjuk Ekstraksi:
     }
 
     const now = Date.now();
-    const lastTime = backupConfig.lastBackupTime ? new Date(backupConfig.lastBackupTime).getTime() : 0;
-    const nextTime = backupConfig.nextBackupTime ? new Date(backupConfig.nextBackupTime).getTime() : 0;
-
-    // Ensure today's protected daily backup (daily-YYYY-MM-DD.json) exists
-    const todayKey = getTodayWibDateKey();
+    const wib = getCurrentWibParts(now);
+    const todayKey = wib.dateKey;
     const dailyId = `daily-${todayKey}`;
     const hasTodayDaily = databaseBackups.some(b => b.id === dailyId);
 
-    const isPeriodicDue = now >= nextTime || (lastTime === 0 && databaseBackups.length === 0);
+    const effectiveMode = backupConfig.scheduleMode === "interval" ? "interval" : "daily_time";
+    let isScheduledRunDue = false;
+    let runDescription = "Backup Otomatis Database (Siklus Periodik)";
 
-    if (isPeriodicDue || !hasTodayDaily) {
-      console.log("[AUTO-BACKUP ENGINE] Menjalankan pencadangan database otomatis...");
+    if (effectiveMode === "daily_time") {
+      const cleanTime = sanitizeBackupScheduledTime(backupConfig.scheduledTime, "14:00");
+      const [hh, mm] = cleanTime.split(":").map(Number);
+      const targetMinutes = hh * 60 + mm;
+      isScheduledRunDue = wib.totalMinutes >= targetMinutes && backupConfig.lastScheduledDateKey !== todayKey;
+      runDescription = `Backup Otomatis Terjadwal (${cleanTime} WIB)`;
+      // Ensure nextBackupTime stays accurate on startup/after restart
+      if (!backupConfig.nextBackupTime) {
+        backupConfig.nextBackupTime = computeNextBackupTimeIso(backupConfig, now);
+      }
+    } else {
+      const lastTime = backupConfig.lastBackupTime ? new Date(backupConfig.lastBackupTime).getTime() : 0;
+      const nextTime = backupConfig.nextBackupTime ? new Date(backupConfig.nextBackupTime).getTime() : 0;
+      isScheduledRunDue = now >= nextTime || (lastTime === 0 && databaseBackups.length === 0);
+    }
+
+    if (isScheduledRunDue || !hasTodayDaily) {
+      console.log(`[AUTO-BACKUP ENGINE] Menjalankan pencadangan database otomatis (mode: ${effectiveMode})...`);
       try {
         const { snapshot, counts } = await buildFullBackupSnapshot();
         const snapshotStr = JSON.stringify(snapshot);
@@ -17112,11 +17193,13 @@ Petunjuk Ekstraksi:
         const createdAt = new Date().toISOString();
 
         // 1. Always maintain 1 protected daily snapshot per WIB calendar day (kept 14 days, separate from periodic rotation)
-        if (!hasTodayDaily) {
+        if (!hasTodayDaily || (effectiveMode === "daily_time" && isScheduledRunDue)) {
           const dailyRes = persistBackupSnapshotToDisk({
             id: dailyId,
             type: "daily",
-            description: `Backup Harian Terproteksi (${todayKey} WIB)`,
+            description: effectiveMode === "daily_time" && isScheduledRunDue
+              ? `Backup Harian Terproteksi (${todayKey} • ${sanitizeBackupScheduledTime(backupConfig.scheduledTime)} WIB)`
+              : `Backup Harian Terproteksi (${todayKey} WIB)`,
             snapshotStr,
             sizeBytes,
             collections: counts,
@@ -17125,16 +17208,16 @@ Petunjuk Ekstraksi:
           });
           databaseBackups.length = 0;
           databaseBackups.push(...dailyRes.updatedList);
-          console.log(`[AUTO-BACKUP ENGINE] ✅ Backup harian terproteksi dibuat: ${dailyId}`);
+          console.log(`[AUTO-BACKUP ENGINE] ✅ Backup harian terproteksi dibuat/diperbarui: ${dailyId}`);
         }
 
-        // 2. Periodic backup snapshot
-        if (isPeriodicDue) {
+        // 2. Scheduled or Periodic backup snapshot
+        if (isScheduledRunDue) {
           const backupId = `bkp-${Date.now()}`;
           const periodicRes = persistBackupSnapshotToDisk({
             id: backupId,
             type: "auto",
-            description: "Backup Otomatis Database (Siklus Periodik)",
+            description: runDescription,
             snapshotStr,
             sizeBytes,
             collections: counts,
@@ -17144,11 +17227,14 @@ Petunjuk Ekstraksi:
           databaseBackups.length = 0;
           databaseBackups.push(...periodicRes.updatedList);
 
+          if (effectiveMode === "daily_time") {
+            backupConfig.lastScheduledDateKey = todayKey;
+          }
           backupConfig.lastBackupTime = createdAt;
-          backupConfig.nextBackupTime = new Date(Date.now() + Math.max(1, Number(backupConfig.intervalHours) || 12) * 60 * 60 * 1000).toISOString();
+          backupConfig.nextBackupTime = computeNextBackupTimeIso(backupConfig, Date.now());
           saveConfigToMysql("backupConfig", backupConfig).catch(() => {});
           saveState();
-          console.log(`[AUTO-BACKUP ENGINE] ✅ Backup periodik berhasil disimpan: ${backupId}`);
+          console.log(`[AUTO-BACKUP ENGINE] ✅ Backup otomatis berhasil disimpan: ${backupId} (${runDescription})`);
         }
 
         updateLiveDatabaseWatermark();
@@ -17156,7 +17242,7 @@ Petunjuk Ekstraksi:
         console.error("[AUTO-BACKUP ENGINE] Automated database backup failed:", err.message || err);
       }
     }
-  }, 10 * 60 * 1000); // Check every 10 minutes
+  }, 60 * 1000); // Check every 60 seconds so daily scheduled time (e.g. 14:00 WIB) runs on time
 }
 
 startServer();

@@ -2364,12 +2364,15 @@ export default function AdminPanel({
   const [backups, setBackups] = useState<any[]>([]);
   const [bConfig, setBConfig] = useState<any>({
     enabled: true,
+    scheduleMode: "daily_time",
+    scheduledTime: "14:00",
     intervalHours: 12,
     maxBackups: 10,
     lastBackupTime: "",
     nextBackupTime: "",
     autoDownloadLocal: false
   });
+  const [backupScheduledTimeDraft, setBackupScheduledTimeDraft] = useState<string>("14:00");
   const [isLoadingBackups, setIsLoadingBackups] = useState(false);
   const [isCreatingBackup, setIsCreatingBackup] = useState(false);
   const [isRestoringBackupId, setIsRestoringBackupId] = useState<string | null>(null);
@@ -2544,6 +2547,9 @@ export default function AdminPanel({
           setBackups(data.backups || []);
           if (data.config) {
             setBConfig(data.config);
+            if (data.config.scheduledTime) {
+              setBackupScheduledTimeDraft(data.config.scheduledTime);
+            }
           }
         }
       } else {
@@ -2587,18 +2593,38 @@ export default function AdminPanel({
     }
   };
 
-  const handleSaveBackupConfig = async (enabled: boolean, intervalHours: number, maxBackups: number, autoDownloadLocal: boolean) => {
+  const handleSaveBackupConfig = async (
+    enabled: boolean,
+    intervalHours: number,
+    maxBackups: number,
+    autoDownloadLocal: boolean,
+    scheduleMode?: "daily_time" | "interval",
+    scheduledTime?: string
+  ) => {
     setBackupSuccessMessage(null);
     setBackupErrorMessage(null);
+    const resolvedMode = scheduleMode || bConfig.scheduleMode || "daily_time";
+    const resolvedTime = scheduledTime || backupScheduledTimeDraft || bConfig.scheduledTime || "14:00";
     try {
       const res = await fetch("/api/admin/backups/config", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ enabled, intervalHours, maxBackups, autoDownloadLocal })
+        body: JSON.stringify({
+          enabled,
+          scheduleMode: resolvedMode,
+          scheduledTime: resolvedTime,
+          intervalHours,
+          maxBackups,
+          autoDownloadLocal
+        })
       });
       const data = await res.json();
       if (res.ok && data.success) {
-        setBackupSuccessMessage("✔️ Pengaturan backup otomatis berhasil disimpan!");
+        setBackupSuccessMessage(
+          resolvedMode === "daily_time"
+            ? `✔️ Pengaturan backup otomatis disimpan! Dijadwalkan setiap hari pukul ${data.config?.scheduledTime || resolvedTime} WIB.`
+            : "✔️ Pengaturan backup otomatis berhasil disimpan!"
+        );
         fetchBackups();
       } else {
         setBackupErrorMessage(data.error || "Gagal menyimpan konfigurasi.");
@@ -14707,23 +14733,103 @@ export default function AdminPanel({
                     </button>
                   </div>
 
+                  {/* Mode Jadwal Backup Otomatis */}
                   <div className="flex flex-col gap-1.5">
                     <label className="text-[10px] uppercase font-extrabold text-slate-400">
-                      Interval Pencadangan (Jam)
+                      Mode Jadwal Pencadangan
                     </label>
-                    <select
-                      value={bConfig.intervalHours}
-                      onChange={(e) => handleSaveBackupConfig(bConfig.enabled, Number(e.target.value), bConfig.maxBackups, !!bConfig.autoDownloadLocal)}
-                      className="w-full p-2.5 bg-white border border-slate-200 rounded-xl text-slate-800 font-bold focus:outline-none focus:border-indigo-600 cursor-pointer text-xs"
-                    >
-                      <option value="1">Setiap 1 Jam</option>
-                      <option value="6">Setiap 6 Jam</option>
-                      <option value="12">Setiap 12 Jam (Rekomendasi)</option>
-                      <option value="24">Setiap 24 Jam (Harian)</option>
-                      <option value="48">Setiap 48 Jam (2 Hari Sekali)</option>
-                      <option value="168">Setiap 168 Jam (Mingguan)</option>
-                    </select>
+                    <div className="grid grid-cols-2 gap-2">
+                      <button
+                        type="button"
+                        onClick={() => handleSaveBackupConfig(bConfig.enabled, bConfig.intervalHours, bConfig.maxBackups, !!bConfig.autoDownloadLocal, "daily_time", backupScheduledTimeDraft || bConfig.scheduledTime || "14:00")}
+                        className={`px-3 py-2 rounded-xl border text-[11px] font-bold transition-all cursor-pointer ${
+                          (bConfig.scheduleMode || "daily_time") === "daily_time"
+                            ? "bg-indigo-600 text-white border-indigo-600 shadow-2xs"
+                            : "bg-white text-slate-600 border-slate-200 hover:border-slate-300"
+                        }`}
+                      >
+                        ⏰ Jam Tetap Harian
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleSaveBackupConfig(bConfig.enabled, bConfig.intervalHours, bConfig.maxBackups, !!bConfig.autoDownloadLocal, "interval", backupScheduledTimeDraft || bConfig.scheduledTime || "14:00")}
+                        className={`px-3 py-2 rounded-xl border text-[11px] font-bold transition-all cursor-pointer ${
+                          bConfig.scheduleMode === "interval"
+                            ? "bg-indigo-600 text-white border-indigo-600 shadow-2xs"
+                            : "bg-white text-slate-600 border-slate-200 hover:border-slate-300"
+                        }`}
+                      >
+                        🔄 Interval Per Jam
+                      </button>
+                    </div>
                   </div>
+
+                  {(bConfig.scheduleMode || "daily_time") === "daily_time" ? (
+                    <div className="flex flex-col gap-2 p-3 bg-white border border-indigo-200 rounded-xl">
+                      <div className="flex items-center justify-between">
+                        <label className="text-[10px] uppercase font-extrabold text-indigo-700">
+                          Waktu Backup Harian (WIB)
+                        </label>
+                        <span className="text-[10px] font-bold text-slate-400">Zona Waktu: Asia/Jakarta</span>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <input
+                          type="time"
+                          value={backupScheduledTimeDraft}
+                          onChange={(e) => setBackupScheduledTimeDraft(e.target.value)}
+                          className="flex-1 p-2.5 bg-slate-50 border border-slate-200 rounded-xl text-slate-900 font-bold font-mono focus:outline-none focus:border-indigo-600 text-xs"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => handleSaveBackupConfig(bConfig.enabled, bConfig.intervalHours, bConfig.maxBackups, !!bConfig.autoDownloadLocal, "daily_time", backupScheduledTimeDraft || "14:00")}
+                          className="px-3.5 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white font-bold rounded-xl text-[11px] cursor-pointer transition-all shrink-0"
+                        >
+                          Simpan Jam
+                        </button>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-1.5 pt-1">
+                        <span className="text-[10px] text-slate-400 font-semibold mr-1">Cepat:</span>
+                        {["07:00", "12:00", "14:00", "17:00", "22:00"].map((preset) => (
+                          <button
+                            key={preset}
+                            type="button"
+                            onClick={() => {
+                              setBackupScheduledTimeDraft(preset);
+                              handleSaveBackupConfig(bConfig.enabled, bConfig.intervalHours, bConfig.maxBackups, !!bConfig.autoDownloadLocal, "daily_time", preset);
+                            }}
+                            className={`px-2 py-1 rounded-lg text-[10px] font-bold font-mono border cursor-pointer transition-all ${
+                              (bConfig.scheduledTime || "14:00") === preset
+                                ? "bg-indigo-100 border-indigo-400 text-indigo-800"
+                                : "bg-slate-50 border-slate-200 text-slate-600 hover:bg-slate-100"
+                            }`}
+                          >
+                            {preset}
+                          </button>
+                        ))}
+                      </div>
+                      <span className="text-[9.5px] text-slate-500 font-medium">
+                        *Backup otomatis dijalankan setiap hari tepat pada pukul <strong className="text-indigo-700">{bConfig.scheduledTime || "14:00"} WIB</strong> (termasuk memperbarui snapshot harian terproteksi 14 hari).
+                      </span>
+                    </div>
+                  ) : (
+                    <div className="flex flex-col gap-1.5">
+                      <label className="text-[10px] uppercase font-extrabold text-slate-400">
+                        Interval Pencadangan (Jam)
+                      </label>
+                      <select
+                        value={bConfig.intervalHours}
+                        onChange={(e) => handleSaveBackupConfig(bConfig.enabled, Number(e.target.value), bConfig.maxBackups, !!bConfig.autoDownloadLocal, "interval")}
+                        className="w-full p-2.5 bg-white border border-slate-200 rounded-xl text-slate-800 font-bold focus:outline-none focus:border-indigo-600 cursor-pointer text-xs"
+                      >
+                        <option value="1">Setiap 1 Jam</option>
+                        <option value="6">Setiap 6 Jam</option>
+                        <option value="12">Setiap 12 Jam (Rekomendasi)</option>
+                        <option value="24">Setiap 24 Jam (Harian)</option>
+                        <option value="48">Setiap 48 Jam (2 Hari Sekali)</option>
+                        <option value="168">Setiap 168 Jam (Mingguan)</option>
+                      </select>
+                    </div>
+                  )}
 
                   <div className="flex flex-col gap-1.5">
                     <label className="text-[10px] uppercase font-extrabold text-slate-400">
@@ -14762,13 +14868,17 @@ export default function AdminPanel({
                     <div className="flex justify-between items-center text-[11px] font-semibold">
                       <span className="text-slate-500">Pencadangan Terakhir:</span>
                       <span className="text-slate-800 font-bold font-mono">
-                        {bConfig.lastBackupTime ? new Date(bConfig.lastBackupTime).toLocaleString("id-ID") : "Belum Pernah"}
+                        {bConfig.lastBackupTime
+                          ? `${new Date(bConfig.lastBackupTime).toLocaleString("id-ID", { timeZone: "Asia/Jakarta" })} WIB`
+                          : "Belum Pernah"}
                       </span>
                     </div>
                     <div className="flex justify-between items-center text-[11px] font-semibold">
                       <span className="text-slate-500">Pencadangan Selanjutnya:</span>
                       <span className="text-slate-800 font-bold font-mono text-indigo-600">
-                        {bConfig.enabled && bConfig.nextBackupTime ? new Date(bConfig.nextBackupTime).toLocaleString("id-ID") : "-"}
+                        {bConfig.enabled && bConfig.nextBackupTime
+                          ? `${new Date(bConfig.nextBackupTime).toLocaleString("id-ID", { timeZone: "Asia/Jakarta" })} WIB`
+                          : "-"}
                       </span>
                     </div>
                   </div>

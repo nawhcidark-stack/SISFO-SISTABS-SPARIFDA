@@ -62,7 +62,9 @@ export interface PendingWriteExecutors {
   saveConfig: (key: string, data: any) => Promise<{ success: boolean; error?: string; message?: string }>;
 }
 
-const BACKUPS_DIR = path.resolve(process.cwd(), 'backups');
+const BACKUPS_DIR = process.env.BACKUP_DIR && process.env.BACKUP_DIR.trim()
+  ? path.resolve(process.env.BACKUP_DIR.trim())
+  : path.resolve(process.cwd(), 'backups');
 const QUEUE_FILE = path.join(BACKUPS_DIR, 'pending_mysql_queue.json');
 const WATERMARK_FILE = path.join(BACKUPS_DIR, 'db_watermark.json');
 const BACKUPS_INDEX_FILE = path.join(BACKUPS_DIR, 'backups_index.json');

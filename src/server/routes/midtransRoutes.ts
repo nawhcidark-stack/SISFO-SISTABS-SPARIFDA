@@ -6002,20 +6002,81 @@ export function createMidtransRouter(deps: MidtransRouterDeps): Router {
           const isTokenPayment = cleanOrderId.includes("TOKEN") || rawDesc.toLowerCase().includes("token") || cleanOrderId.startsWith("SPMB-TOKEN-");
           const isReregPayment = cleanOrderId.includes("REREG") || rawDesc.toLowerCase().includes("daftar ulang") || cleanOrderId.startsWith("SPMB-REREG-");
 
+          // Extract NISN and order timestamp from standard SPMB-TOKEN-<nisn>-<ts> / SPMB-REREG-<nisn>-<ts>
+          const spmbOrderMatch = cleanOrderId.match(/SPMB-(?:TOKEN|REREG)-([0-9]{6,15})(?:-([0-9]{10,13}))?/i);
+          const extractedNisn = spmbOrderMatch ? spmbOrderMatch[1].trim() : (rawNis || "");
+          const extractedTs = spmbOrderMatch && spmbOrderMatch[2] ? Number(spmbOrderMatch[2]) : 0;
+          const reportCustomerName = String(item.customerName || "").trim();
+          const hasRealReportName = Boolean(
+            reportCustomerName &&
+            !/^(calon siswa|calon murid|umum|belum teridentifikasi|-)$/i.test(reportCustomerName)
+          );
+          const reportCustomerPhone = String(item.customerPhone || "").trim();
+
           // Find candidate in spmbCandidates
           let matchedCandidate = spmbCandidates.find(c =>
             c.tokenPaymentOrderId === cleanOrderId ||
             c.reRegistrationOrderId === cleanOrderId ||
             (c.registrationNo && cleanOrderId.includes(c.registrationNo)) ||
-            (c.nisn && (cleanOrderId.includes(c.nisn) || rawNis === c.nisn)) ||
-            (c.phone && (cleanOrderId.includes(c.phone) || item.customerPhone === c.phone)) ||
+            (c.nisn && (cleanOrderId.includes(c.nisn) || (extractedNisn && c.nisn.trim() === extractedNisn) || rawNis === c.nisn)) ||
+            (c.phone && (cleanOrderId.includes(c.phone) || (reportCustomerPhone && reportCustomerPhone === c.phone))) ||
             (rawName && c.fullName && c.fullName.toLowerCase().trim() === rawName)
           );
 
+          // Helper to enrich placeholder name/phone on recovered SPMB candidate if report has real Customer Name/Phone
+          const enrichCandidateIdentityFromReport = (cand: any): boolean => {
+            let changed = false;
+            const isPlaceholderName = !cand.fullName || /^CALON (MURID|SISWA) SPMB/i.test(String(cand.fullName).trim());
+            if (hasRealReportName && isPlaceholderName) {
+              cand.fullName = reportCustomerName.toUpperCase();
+              changed = true;
+            }
+            if (reportCustomerPhone && (!cand.phone || String(cand.phone).trim() === "" || String(cand.phone).trim() === "-")) {
+              cand.phone = reportCustomerPhone;
+              changed = true;
+            }
+            return changed;
+          };
+
+          // Auto-create candidate record if missing in spmbCandidates (e.g., after DB rollback/migration)
+          if (!matchedCandidate && extractedNisn) {
+            const createdIso = extractedTs > 1e12 ? new Date(extractedTs).toISOString() : resolvedPaidAt;
+            const suffix = extractedNisn.slice(-4).padStart(4, "0");
+            const activeSession = (spmbConfig?.sessions || []).find((s: any) => s.isActive)?.id || "inden";
+            const academicDigits = String(spmbConfig?.academicYear || "2027/2028").replace(/[^0-9]/g, "") || "20272028";
+            const recoveredCandidate: any = {
+              id: `spmb-${extractedTs || Date.now()}-${extractedNisn.slice(-3)}`,
+              registrationNo: `SPMB-${academicDigits}-${suffix}`,
+              nisn: extractedNisn,
+              fullName: hasRealReportName ? reportCustomerName.toUpperCase() : `CALON MURID SPMB (NISN ${extractedNisn})`,
+              phone: reportCustomerPhone || "",
+              sessionId: activeSession,
+              registrationType: "online_individual",
+              createdAt: createdIso,
+              updatedAt: new Date().toISOString(),
+              tokenPaymentStatus: "unpaid",
+              tokenPaid: false,
+              reRegistrationStatus: "unpaid",
+              reRegistrationPaid: false,
+              status: "registered"
+            };
+            spmbCandidates.push(recoveredCandidate);
+            matchedCandidate = recoveredCandidate;
+            stateChanged = true;
+          }
+
           if (isTokenPayment) {
-            const tokenAmt = amountVal || matchedCandidate?.tokenAmount || 50000;
+            const rawTokenAmt = amountVal || matchedCandidate?.tokenAmount || 50000;
+            // Midtrans BNI/Mandiri VA often adds Rp 4.440 convenience fee (54.440 -> base token 50.000)
+            const tokenAmt = rawTokenAmt === 54440 ? 50000 : rawTokenAmt;
             if (matchedCandidate) {
+              const identityEnriched = enrichCandidateIdentityFromReport(matchedCandidate);
               if (matchedCandidate.tokenPaymentStatus === "paid") {
+                if (identityEnriched) {
+                  matchedCandidate.updatedAt = new Date().toISOString();
+                  stateChanged = true;
+                  if (persistEntity) persistEntity("spmbCandidates", matchedCandidate).catch(() => {});
+                }
                 alreadyPaidCount++;
                 results.push({
                   orderId: cleanOrderId,
@@ -6029,14 +6090,21 @@ export function createMidtransRouter(deps: MidtransRouterDeps): Router {
                   reportPaymentType: actualPaymentType,
                   reportTime: matchedCandidate.tokenPaidAt || resolvedPaidAt,
                   reconciliationStatus: "already_paid",
-                  message: `SUDAH LUNAS: Token Pendaftaran SPMB a.n ${matchedCandidate.fullName} (${matchedCandidate.registrationNo}) sebelumnya sudah tercatat LUNAS.`
+                  message: identityEnriched
+                    ? `SUDAH LUNAS & NAMA DILENGKAPI: Token Pendaftaran SPMB a.n ${matchedCandidate.fullName} (${matchedCandidate.registrationNo}) telah diperbarui dari file report.`
+                    : `SUDAH LUNAS: Token Pendaftaran SPMB a.n ${matchedCandidate.fullName} (${matchedCandidate.registrationNo}) sebelumnya sudah tercatat LUNAS.`
                 });
               } else {
+                matchedCandidate.tokenPaid = true;
                 matchedCandidate.tokenPaymentStatus = "paid";
                 matchedCandidate.tokenPaymentOrderId = cleanOrderId;
                 matchedCandidate.tokenPaidAt = resolvedPaidAt;
                 matchedCandidate.tokenPaymentMethod = actualPaymentType;
                 matchedCandidate.tokenAmount = tokenAmt;
+                if (!matchedCandidate.status || (matchedCandidate.status as string) === "pending") {
+                  matchedCandidate.status = "registered";
+                }
+                matchedCandidate.updatedAt = new Date().toISOString();
 
                 if (persistEntity) {
                   persistEntity("spmbCandidates", matchedCandidate).catch(() => {});
@@ -6050,7 +6118,7 @@ export function createMidtransRouter(deps: MidtransRouterDeps): Router {
                   orderId: cleanOrderId,
                   transactionId: cleanTxId,
                   billType: "spmb_token",
-                  grossAmount: tokenAmt,
+                  grossAmount: rawTokenAmt,
                   studentName: matchedCandidate.fullName,
                   studentNis: matchedCandidate.nisn || matchedCandidate.registrationNo,
                   description: `Token Formulir SPMB (${matchedCandidate.registrationNo})`,
@@ -6075,7 +6143,7 @@ export function createMidtransRouter(deps: MidtransRouterDeps): Router {
                 });
               }
             } else {
-              // Unregistered SPMB Candidate token purchase
+              // Unregistered SPMB Candidate token purchase without extractable NISN
               reconciledCount++;
               totalAmountReconciled += tokenAmt;
               stateChanged = true;
@@ -6084,7 +6152,7 @@ export function createMidtransRouter(deps: MidtransRouterDeps): Router {
                 orderId: cleanOrderId,
                 transactionId: cleanTxId,
                 billType: "spmb_token",
-                grossAmount: tokenAmt,
+                grossAmount: rawTokenAmt,
                 studentName: item.customerName || "Calon Siswa",
                 description: `Token Formulir SPMB`,
                 transactionStatus: "settlement",
@@ -6111,8 +6179,16 @@ export function createMidtransRouter(deps: MidtransRouterDeps): Router {
           }
 
           if (isReregPayment && matchedCandidate) {
-            const reregAmt = amountVal || matchedCandidate.reRegistrationAmount || 0;
+            const rawReregAmt = amountVal || matchedCandidate.reRegistrationAmount || 0;
+            // Strip Rp 4.440 VA convenience fee if gross amount ends in 4440
+            const reregAmt = rawReregAmt > 100000 && rawReregAmt % 10000 === 4440 ? rawReregAmt - 4440 : rawReregAmt;
+            const identityEnriched = enrichCandidateIdentityFromReport(matchedCandidate);
             if (matchedCandidate.reRegistrationStatus === "paid") {
+              if (identityEnriched) {
+                matchedCandidate.updatedAt = new Date().toISOString();
+                stateChanged = true;
+                if (persistEntity) persistEntity("spmbCandidates", matchedCandidate).catch(() => {});
+              }
               alreadyPaidCount++;
               results.push({
                 orderId: cleanOrderId,
@@ -6126,14 +6202,21 @@ export function createMidtransRouter(deps: MidtransRouterDeps): Router {
                 reportPaymentType: actualPaymentType,
                 reportTime: matchedCandidate.reRegistrationPaidAt || resolvedPaidAt,
                 reconciliationStatus: "already_paid",
-                message: `SUDAH LUNAS: Daftar Ulang SPMB a.n ${matchedCandidate.fullName} sebelumnya sudah tercatat LUNAS.`
+                message: identityEnriched
+                  ? `SUDAH LUNAS & NAMA DILENGKAPI: Daftar Ulang SPMB a.n ${matchedCandidate.fullName} telah diperbarui dari file report.`
+                  : `SUDAH LUNAS: Daftar Ulang SPMB a.n ${matchedCandidate.fullName} sebelumnya sudah tercatat LUNAS.`
               });
             } else {
+              matchedCandidate.reRegistrationPaid = true;
               matchedCandidate.reRegistrationStatus = "paid";
               matchedCandidate.reRegistrationOrderId = cleanOrderId;
               matchedCandidate.reRegistrationPaidAt = resolvedPaidAt;
               matchedCandidate.reRegistrationPaymentMethod = actualPaymentType;
+              matchedCandidate.reRegistrationMethod = actualPaymentType;
               matchedCandidate.reRegistrationAmount = reregAmt;
+              matchedCandidate.totalReRegistrationPaid = reregAmt;
+              matchedCandidate.status = "accepted";
+              matchedCandidate.updatedAt = new Date().toISOString();
 
               if (persistEntity) {
                 persistEntity("spmbCandidates", matchedCandidate).catch(() => {});
@@ -6147,7 +6230,7 @@ export function createMidtransRouter(deps: MidtransRouterDeps): Router {
                 orderId: cleanOrderId,
                 transactionId: cleanTxId,
                 billType: "spmb_reregistration",
-                grossAmount: reregAmt,
+                grossAmount: rawReregAmt,
                 studentName: matchedCandidate.fullName,
                 studentNis: matchedCandidate.nisn || matchedCandidate.registrationNo,
                 description: `Daftar Ulang SPMB (${matchedCandidate.registrationNo})`,

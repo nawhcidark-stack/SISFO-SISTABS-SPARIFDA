@@ -43,12 +43,12 @@ const DEFAULT_FALLBACK_HOSTS = sanitizeFallbackHosts(
 
 // Default initial configuration based on Hostinger Remote MySQL
 let currentConfig: MysqlDatabaseConfig = {
-  host: process.env.MYSQL_HOST || 'srv1521.hstgr.io',
+  host: process.env.MYSQL_HOST || process.env.DB_HOST || 'srv1521.hstgr.io',
   fallbackHosts: DEFAULT_FALLBACK_HOSTS,
-  port: parseInt(process.env.MYSQL_PORT || '3306', 10),
-  database: process.env.MYSQL_DATABASE || 'u604170242_spp_db',
-  user: process.env.MYSQL_USER || 'u604170242_spp_user',
-  password: process.env.MYSQL_PASSWORD || 'Sparifda@92',
+  port: parseInt(process.env.MYSQL_PORT || process.env.DB_PORT || '3306', 10),
+  database: process.env.MYSQL_DATABASE || process.env.DB_NAME || 'u604170242_spp_db',
+  user: process.env.MYSQL_USER || process.env.DB_USER || 'u604170242_spp_user',
+  password: process.env.MYSQL_PASSWORD || process.env.DB_PASS || 'Sparifda@92',
   hasPassword: true,
   ssl: false,
   phpmyadminUrl: process.env.MYSQL_PHPMYADMIN_URL || 'https://auth-db1521.hstgr.io/index.php?db=u604170242_spp_db',
@@ -82,16 +82,22 @@ export function loadMysqlConfig(): MysqlDatabaseConfig {
       currentConfig.hasPassword = true;
     }
 
-    // Environment variables take precedence if explicitly provided and non-empty
-    if (process.env.MYSQL_HOST) currentConfig.host = process.env.MYSQL_HOST;
+    // Environment variables take precedence if explicitly provided and non-empty (supports both MYSQL_* and DB_* aliases)
+    const envHost = process.env.MYSQL_HOST || process.env.DB_HOST;
+    const envPort = process.env.MYSQL_PORT || process.env.DB_PORT;
+    const envDatabase = process.env.MYSQL_DATABASE || process.env.DB_NAME;
+    const envUser = process.env.MYSQL_USER || process.env.DB_USER;
+    const envPassword = process.env.MYSQL_PASSWORD || process.env.DB_PASS;
+
+    if (envHost) currentConfig.host = envHost.trim();
     if (process.env.MYSQL_FALLBACK_HOSTS) {
       currentConfig.fallbackHosts = sanitizeFallbackHosts(process.env.MYSQL_FALLBACK_HOSTS);
     }
-    if (process.env.MYSQL_PORT) currentConfig.port = parseInt(process.env.MYSQL_PORT, 10);
-    if (process.env.MYSQL_DATABASE) currentConfig.database = process.env.MYSQL_DATABASE;
-    if (process.env.MYSQL_USER) currentConfig.user = process.env.MYSQL_USER;
-    if (process.env.MYSQL_PASSWORD) {
-      currentConfig.password = process.env.MYSQL_PASSWORD;
+    if (envPort) currentConfig.port = parseInt(envPort, 10);
+    if (envDatabase) currentConfig.database = envDatabase.trim();
+    if (envUser) currentConfig.user = envUser.trim();
+    if (envPassword) {
+      currentConfig.password = envPassword;
       currentConfig.hasPassword = true;
     }
     if (process.env.MYSQL_PHPMYADMIN_URL) currentConfig.phpmyadminUrl = process.env.MYSQL_PHPMYADMIN_URL;

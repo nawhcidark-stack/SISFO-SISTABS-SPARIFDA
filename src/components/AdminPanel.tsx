@@ -2378,6 +2378,11 @@ export default function AdminPanel({
   const [backupDescription, setBackupDescription] = useState("");
   const [backupSuccessMessage, setBackupSuccessMessage] = useState<string | null>(null);
   const [backupErrorMessage, setBackupErrorMessage] = useState<string | null>(null);
+  const [restoreMode, setRestoreMode] = useState<"merge" | "replace">("merge");
+  const [isFlushingQueue, setIsFlushingQueue] = useState(false);
+  const [isPullRefreshingMysql, setIsPullRefreshingMysql] = useState(false);
+  const [isAcknowledgingDrift, setIsAcknowledgingDrift] = useState(false);
+  const [resilienceFeedback, setResilienceFeedback] = useState<{ type: "success" | "error"; text: string } | null>(null);
 
   // File Upload states and hooks
   const [uploadedFiles, setUploadedFiles] = useState<any[]>([]);
@@ -2626,8 +2631,84 @@ export default function AdminPanel({
     return { error: text || `Terjadi kesalahan pada server (${res.status}).` };
   };
 
+  const handleFlushPendingQueue = async () => {
+    setIsFlushingQueue(true);
+    setResilienceFeedback(null);
+    try {
+      const res = await fetch("/api/admin/resilience/flush-queue", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" }
+      });
+      const data = await safeParseResponse(res);
+      if (res.ok && data.success) {
+        setResilienceFeedback({ type: "success", text: data.message || "Seluruh antrean berhasil dikirim ke MySQL." });
+      } else {
+        setResilienceFeedback({ type: "error", text: data.message || data.error || "Sebagian antrean belum bisa dikirim ke MySQL." });
+      }
+      await fetchSystemStatus();
+    } catch (err: any) {
+      setResilienceFeedback({ type: "error", text: err?.message || "Gagal menghubungi server saat mengirim antrean." });
+    } finally {
+      setIsFlushingQueue(false);
+    }
+  };
+
+  const handlePullRefreshFromMysql = async () => {
+    if (!window.confirm("Muat ulang memori server langsung dari database MySQL sekarang?\n\nGunakan tombol ini setelah Anda melakukan Restore Database di Hostinger hPanel atau jika data aplikasi terlihat tertinggal. Antrean tertunda akan dikirim lebih dulu sebelum memuat ulang data.")) {
+      return;
+    }
+    setIsPullRefreshingMysql(true);
+    setResilienceFeedback(null);
+    try {
+      const res = await fetch("/api/admin/resilience/pull-refresh", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" }
+      });
+      const data = await safeParseResponse(res);
+      if (res.ok && data.success) {
+        setResilienceFeedback({ type: "success", text: data.message || "Cache server berhasil dimuat ulang dari MySQL." });
+        await fetchSystemStatus();
+        if (onRefresh) onRefresh();
+      } else {
+        setResilienceFeedback({ type: "error", text: data.error || "Gagal memuat ulang cache dari MySQL." });
+      }
+    } catch (err: any) {
+      setResilienceFeedback({ type: "error", text: err?.message || "Koneksi terputus saat memuat ulang dari MySQL." });
+    } finally {
+      setIsPullRefreshingMysql(false);
+    }
+  };
+
+  const handleAcknowledgeDrift = async () => {
+    if (!window.confirm("Setujui kondisi database MySQL saat ini sebagai baseline normal baru?\n\nLakukan ini hanya jika Anda memang sengaja mengurangi data atau selesai melakukan pemulihan.")) {
+      return;
+    }
+    setIsAcknowledgingDrift(true);
+    setResilienceFeedback(null);
+    try {
+      const res = await fetch("/api/admin/resilience/acknowledge-drift", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" }
+      });
+      const data = await safeParseResponse(res);
+      if (res.ok && data.success) {
+        setResilienceFeedback({ type: "success", text: data.message || "Baseline database berhasil diperbarui." });
+        await fetchSystemStatus();
+      } else {
+        setResilienceFeedback({ type: "error", text: data.error || "Gagal memperbarui baseline database." });
+      }
+    } catch (err: any) {
+      setResilienceFeedback({ type: "error", text: err?.message || "Gagal menghubungi server." });
+    } finally {
+      setIsAcknowledgingDrift(false);
+    }
+  };
+
   const handleRestoreBackup = async (id: string) => {
-    if (!window.confirm("⚠️ PERINGATAN RESTORASI DATABASE:\n\nRestorasi ini HANYA akan memulihkan data database (Siswa, Tagihan, Transaksi, Absensi, Jurnal, Kesiswaan, Sarpras, dsb) dari file backup. Konfigurasi dan file sistem tidak akan diubah atau ditimpa.\n\nData database saat ini akan ditimpa dengan data dari backup ini. Apakah Anda yakin ingin melanjutkan?")) {
+    const modeLabel = restoreMode === "merge"
+      ? "GABUNGKAN CERDAS (SMART MERGE - AMAN):\n• Data yang hilang dari backup akan dikembalikan.\n• Data terbaru hari ini (misal nilai rapor/transaksi baru) TIDAK akan dihapus."
+      : "TIMPA PENUH (REPLACE):\n• Seluruh data database saat ini akan diganti total dengan isi snapshot ini.";
+    if (!window.confirm(`⚠️ KONFIRMASI RESTORASI DATABASE:\n\nMode terpilih: ${modeLabel}\n\nKonfigurasi sistem dan file aplikasi tidak akan diubah. Lanjutkan?`)) {
       return;
     }
     setIsRestoringBackupId(id);
@@ -2637,14 +2718,17 @@ export default function AdminPanel({
       const res = await fetch("/api/admin/backups/restore", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ id })
+        body: JSON.stringify({ id, mode: restoreMode })
       });
       const data = await safeParseResponse(res);
       if (res.ok && data.success) {
-        setBackupSuccessMessage("🎉 Sukses! Restorasi data database berhasil diselesaikan. Halaman akan dimuat ulang...");
+        const mergeSummary = data.mergeReport
+          ? ` (+${data.mergeReport.totalAdded} dipulihkan, ${data.mergeReport.totalUpdated} diperbarui, ${data.mergeReport.totalPreservedNewer} data terbaru tetap dijaga)`
+          : "";
+        setBackupSuccessMessage(`🎉 Sukses! Restorasi data database berhasil diselesaikan${mergeSummary}. Halaman akan dimuat ulang...`);
         setTimeout(() => {
           window.location.reload();
-        }, 2000);
+        }, 2500);
       } else {
         setBackupErrorMessage(data.error || "Gagal melakukan restorasi.");
       }
@@ -2660,7 +2744,10 @@ export default function AdminPanel({
     const file = e.target.files?.[0];
     if (!file) return;
 
-    if (!window.confirm("⚠️ PERINGATAN RESTORASI DATABASE LOKAL:\n\nRestorasi ini HANYA akan memulihkan data database dari file JSON lokal. Konfigurasi sistem dan file sistem tidak akan disentuh.\n\nApakah Anda yakin ingin melanjutkan memulihkan data database?")) {
+    const modeLabel = restoreMode === "merge"
+      ? "GABUNGKAN CERDAS (SMART MERGE - AMAN): mengembalikan data yang hilang tanpa menghapus data terbaru hari ini."
+      : "TIMPA PENUH (REPLACE): mengganti seluruh data database saat ini dengan isi file lokal.";
+    if (!window.confirm(`⚠️ KONFIRMASI RESTORASI DATABASE LOKAL:\n\nMode terpilih: ${modeLabel}\n\nKonfigurasi sistem tidak akan disentuh. Lanjutkan?`)) {
       e.target.value = "";
       return;
     }
@@ -2714,14 +2801,17 @@ export default function AdminPanel({
         const res = await fetch("/api/admin/backups/restore-upload", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ snapshot: actualSnapshot })
+          body: JSON.stringify({ snapshot: actualSnapshot, mode: restoreMode })
         });
         const data = await safeParseResponse(res);
         if (res.ok && data.success) {
-          setBackupSuccessMessage("🎉 Sukses! Restorasi data database dari komputer lokal berhasil diselesaikan. Halaman akan dimuat ulang...");
+          const mergeSummary = data.mergeReport
+            ? ` (+${data.mergeReport.totalAdded} dipulihkan, ${data.mergeReport.totalUpdated} diperbarui, ${data.mergeReport.totalPreservedNewer} data terbaru tetap dijaga)`
+            : "";
+          setBackupSuccessMessage(`🎉 Sukses! Restorasi data database dari komputer lokal berhasil diselesaikan${mergeSummary}. Halaman akan dimuat ulang...`);
           setTimeout(() => {
             window.location.reload();
-          }, 2000);
+          }, 2500);
         } else {
           setBackupErrorMessage(data.error || "Gagal melakukan restorasi dari file.");
         }
@@ -2768,6 +2858,20 @@ export default function AdminPanel({
       setIsDeletingBackupId(null);
     }
   };
+
+  // Monitor database health & Hostinger migration alerts across ALL admin tabs
+  useEffect(() => {
+    fetchSystemStatus();
+    const globalInterval = setInterval(fetchSystemStatus, 60000);
+    return () => clearInterval(globalInterval);
+  }, []);
+
+  // Monitor database health & Hostinger migration alerts across ALL admin tabs
+  useEffect(() => {
+    fetchSystemStatus();
+    const globalInterval = setInterval(fetchSystemStatus, 60000);
+    return () => clearInterval(globalInterval);
+  }, []);
 
   useEffect(() => {
     if (adminTab === "config") {
@@ -6642,6 +6746,72 @@ export default function AdminPanel({
 
       {/* Main Action Stage */}
       <div className="flex-1 min-w-0 w-full flex flex-col gap-6 transition-all duration-300 ease-in-out">
+        {/* Global Hostinger Migration / Database Health Alert Banner (hanya muncul jika ada masalah) */}
+        {(() => {
+          const isMysqlOffline = systemStatus?.mysql?.status === "OFFLINE";
+          const pendingCount = systemStatus?.resilience?.pendingWritesCount || 0;
+          const driftAlert = systemStatus?.resilience?.driftAlert;
+          const hasDrift = Boolean(driftAlert?.active);
+          if (!isMysqlOffline && pendingCount === 0 && !hasDrift) return null;
+
+          return (
+            <div className="bg-rose-50 border-2 border-rose-300 rounded-2xl p-4 shadow-sm flex flex-col lg:flex-row lg:items-center justify-between gap-3 text-left">
+              <div className="flex items-start gap-3">
+                <div className="p-2 rounded-xl bg-rose-100 text-rose-700 shrink-0 mt-0.5">
+                  <ShieldAlert size={20} />
+                </div>
+                <div className="flex flex-col gap-1">
+                  <span className="font-extrabold text-rose-900 text-xs uppercase tracking-wide">
+                    {hasDrift
+                      ? "Peringatan Migrasi / Rollback Database Terdeteksi!"
+                      : isMysqlOffline
+                        ? "Database MySQL Sedang Offline — Mode Penyelamat Aktif"
+                        : `${pendingCount} Perubahan Data Menunggu Dikirim ke MySQL`}
+                  </span>
+                  <p className="text-[11.5px] text-rose-800 leading-relaxed font-medium">
+                    {hasDrift
+                      ? driftAlert.summary
+                      : isMysqlOffline
+                        ? "Koneksi ke server MySQL terputus (kemungkinan perpindahan host Hostinger). Setiap input baru tetap diamankan di antrean disk agar tidak hilang."
+                        : `Ada ${pendingCount} perubahan yang tertahan saat MySQL sempat terputus dan siap dikirim ulang secara otomatis maupun manual.`}
+                  </p>
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                {pendingCount > 0 && (
+                  <button
+                    type="button"
+                    onClick={handleFlushPendingQueue}
+                    disabled={isFlushingQueue}
+                    className="px-3 py-2 bg-rose-700 hover:bg-rose-800 text-white text-[11px] font-bold rounded-xl cursor-pointer transition-all disabled:opacity-50 inline-flex items-center gap-1.5"
+                  >
+                    <RefreshCw size={12} className={isFlushingQueue ? "animate-spin" : ""} />
+                    <span>{isFlushingQueue ? "Mengirim..." : `Kirim Ulang Antrean (${pendingCount})`}</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={handlePullRefreshFromMysql}
+                  disabled={isPullRefreshingMysql}
+                  className="px-3 py-2 bg-white hover:bg-rose-100 text-rose-800 border border-rose-300 text-[11px] font-bold rounded-xl cursor-pointer transition-all disabled:opacity-50 inline-flex items-center gap-1.5"
+                >
+                  <Database size={12} className={isPullRefreshingMysql ? "animate-spin" : ""} />
+                  <span>{isPullRefreshingMysql ? "Memuat..." : "Muat Ulang dari MySQL"}</span>
+                </button>
+                {adminTab !== "config" && (
+                  <button
+                    type="button"
+                    onClick={() => setAdminTab("config")}
+                    className="px-3 py-2 bg-slate-900 hover:bg-slate-800 text-white text-[11px] font-bold rounded-xl cursor-pointer transition-all"
+                  >
+                    Buka Pusat Pemulihan
+                  </button>
+                )}
+              </div>
+            </div>
+          );
+        })()}
+
         {/* Tab Jadwal Pelajaran */}
         {adminTab === "jadwal" && (
           <div className="flex flex-col gap-6 animate-fade-in text-left">
@@ -11729,7 +11899,7 @@ export default function AdminPanel({
                     DATABASE & HOST
                   </span>
                   <span className="font-mono text-[11px] text-slate-200 truncate font-semibold">
-                    {systemStatus?.mysql?.database || "u604170242_spp_db"} @ {systemStatus?.mysql?.host || "srv1393.hstgr.io"}
+                    {systemStatus?.mysql?.database || "u604170242_spp_db"} @ {systemStatus?.mysql?.host || "srv1521.hstgr.io"}
                   </span>
                 </div>
                 <div className="p-3 bg-slate-950/60 border border-slate-800 rounded-lg flex flex-col gap-1">
@@ -14290,6 +14460,195 @@ export default function AdminPanel({
               </form>
             </motion.div>
 
+            {/* Proteksi Anti-Migrasi Server Hostinger & Pusat Pemulihan Data */}
+            <motion.div
+              initial={{ opacity: 0, y: 15 }}
+              animate={{ opacity: 1, y: 0 }}
+              className="bg-white p-6 rounded-xl border border-slate-200 shadow-sm flex flex-col gap-5 text-xs text-left text-slate-800"
+            >
+              <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-4">
+                <div className="flex items-start gap-3">
+                  <div className="p-2.5 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-700 shrink-0">
+                    <ShieldCheck size={20} />
+                  </div>
+                  <div>
+                    <h3 className="font-bold text-slate-900 text-sm">
+                      Proteksi Anti-Migrasi Server Hostinger &amp; Pusat Pemulihan Data
+                    </h3>
+                    <p className="text-[11.5px] text-slate-500 mt-1 leading-relaxed font-medium">
+                      Menjaga keamanan transaksi jika terjadi perpindahan server Hostinger, koneksi MySQL terputus sementara, atau pengembalian database lewat hPanel.
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={fetchSystemStatus}
+                  className="px-3 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-lg font-bold text-[11px] inline-flex items-center gap-1.5 cursor-pointer self-start shrink-0"
+                >
+                  <RefreshCw size={12} />
+                  <span>Cek Status Terbaru</span>
+                </button>
+              </div>
+
+              {resilienceFeedback && (
+                <div className={`p-3.5 rounded-xl border font-bold text-xs flex items-start justify-between gap-2 ${
+                  resilienceFeedback.type === "success"
+                    ? "bg-emerald-50 border-emerald-200 text-emerald-800"
+                    : "bg-rose-50 border-rose-200 text-rose-800"
+                }`}>
+                  <span>{resilienceFeedback.text}</span>
+                  <button
+                    type="button"
+                    onClick={() => setResilienceFeedback(null)}
+                    className="text-xs font-extrabold opacity-70 hover:opacity-100 cursor-pointer"
+                  >
+                    &times;
+                  </button>
+                </div>
+              )}
+
+              {/* 4 Status Cards */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+                {/* 1. Host & Auto-Failover */}
+                <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 flex flex-col gap-1">
+                  <span className="text-[10px] font-extrabold uppercase tracking-wider text-slate-400">
+                    Host MySQL &amp; Auto-Failover
+                  </span>
+                  <span className="font-mono font-bold text-slate-800 text-xs truncate" title={systemStatus?.mysql?.host || "srv1521.hstgr.io"}>
+                    {systemStatus?.mysql?.host || "srv1521.hstgr.io"}
+                  </span>
+                  <span className="text-[10px] text-slate-500 font-medium">
+                    Cadangan: {(systemStatus?.mysql?.fallbackHosts || ["localhost", "127.0.0.1"]).join(", ")}
+                  </span>
+                  {systemStatus?.resilience?.lastFailoverEvent && (
+                    <span className="text-[10px] text-amber-700 font-bold mt-0.5">
+                      Failover: {systemStatus.resilience.lastFailoverEvent.fromHost} &rarr; {systemStatus.resilience.lastFailoverEvent.toHost}
+                    </span>
+                  )}
+                </div>
+
+                {/* 2. Antrean Penyelamat (Write-Ahead Queue) */}
+                <div className={`p-3.5 rounded-xl border flex flex-col gap-1 ${
+                  (systemStatus?.resilience?.pendingWritesCount || 0) > 0
+                    ? "bg-amber-50 border-amber-300"
+                    : "bg-emerald-50/50 border-emerald-200"
+                }`}>
+                  <span className="text-[10px] font-extrabold uppercase tracking-wider text-slate-500">
+                    Antrean Penyelamat (WAL Disk)
+                  </span>
+                  <span className={`font-black text-base font-mono ${
+                    (systemStatus?.resilience?.pendingWritesCount || 0) > 0 ? "text-amber-700" : "text-emerald-700"
+                  }`}>
+                    {systemStatus?.resilience?.pendingWritesCount || 0} tertunda
+                  </span>
+                  <span className="text-[10px] text-slate-600 font-medium">
+                    {(systemStatus?.resilience?.pendingWritesCount || 0) > 0
+                      ? "Tersimpan aman di disk, dicoba ulang tiap 45 detik."
+                      : "Semua perubahan langsung tercatat di MySQL."}
+                  </span>
+                </div>
+
+                {/* 3. Detektor Rollback / Migrasi */}
+                <div className={`p-3.5 rounded-xl border flex flex-col gap-1 ${
+                  systemStatus?.resilience?.driftAlert?.active
+                    ? "bg-rose-50 border-rose-300"
+                    : "bg-slate-50 border-slate-200"
+                }`}>
+                  <span className="text-[10px] font-extrabold uppercase tracking-wider text-slate-500">
+                    Detektor Rollback Database
+                  </span>
+                  <span className={`font-extrabold text-xs ${
+                    systemStatus?.resilience?.driftAlert?.active ? "text-rose-700" : "text-emerald-700"
+                  }`}>
+                    {systemStatus?.resilience?.driftAlert?.active ? "TERDETEKSI MUNDUR / DRIFT" : "Normal & Konsisten"}
+                  </span>
+                  <span className="text-[10px] text-slate-500 font-mono">
+                    Siswa: {systemStatus?.resilience?.liveWatermark?.studentCount ?? students.length}
+                    {systemStatus?.resilience?.storedWatermark?.studentCount
+                      ? ` (Baseline: ${systemStatus.resilience.storedWatermark.studentCount})`
+                      : ""}
+                  </span>
+                  <span className="text-[10px] text-slate-500 font-mono truncate">
+                    Transaksi akhir: {systemStatus?.resilience?.liveWatermark?.maxTreasurerDate || (systemStatus?.resilience?.liveWatermark?.maxSavingsCreatedAt ? String(systemStatus.resilience.liveWatermark.maxSavingsCreatedAt).slice(0, 10) : "-")}
+                  </span>
+                </div>
+
+                {/* 4. Backup Harian Terproteksi */}
+                <div className="p-3.5 rounded-xl bg-indigo-50/60 border border-indigo-200 flex flex-col gap-1">
+                  <span className="text-[10px] font-extrabold uppercase tracking-wider text-indigo-700">
+                    Backup Harian Terproteksi
+                  </span>
+                  <span className="font-black text-base font-mono text-indigo-800">
+                    {systemStatus?.resilience?.dailyBackupsCount ?? 0} / 14 Hari
+                  </span>
+                  <span className="text-[10px] text-indigo-700/80 font-medium">
+                    1 snapshot/hari kebal terhapus backup otomatis rutin.
+                  </span>
+                </div>
+              </div>
+
+              {/* Detail Drift Alert jika aktif */}
+              {systemStatus?.resilience?.driftAlert?.active && (
+                <div className="p-4 rounded-xl bg-rose-50 border border-rose-200 flex flex-col gap-2">
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
+                    <span className="font-extrabold text-rose-900 text-xs flex items-center gap-1.5">
+                      <AlertTriangle size={15} className="text-rose-600" />
+                      Detail Anomali Database Terdeteksi
+                    </span>
+                    <button
+                      type="button"
+                      onClick={handleAcknowledgeDrift}
+                      disabled={isAcknowledgingDrift}
+                      className="px-3 py-1.5 bg-white hover:bg-rose-100 text-rose-800 border border-rose-300 rounded-lg font-bold text-[11px] cursor-pointer disabled:opacity-50"
+                    >
+                      {isAcknowledgingDrift ? "Menyimpan..." : "Setujui Sebagai Baseline Baru"}
+                    </button>
+                  </div>
+                  <p className="text-[11px] text-rose-800 font-medium leading-relaxed">
+                    {systemStatus.resilience.driftAlert.summary}
+                  </p>
+                  {Array.isArray(systemStatus.resilience.driftAlert.reasons) && (
+                    <ul className="list-disc pl-5 text-[11px] text-rose-800 space-y-0.5">
+                      {systemStatus.resilience.driftAlert.reasons.map((r: string, idx: number) => (
+                        <li key={idx}>{r}</li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+              )}
+
+              {/* Action Buttons Bar */}
+              <div className="flex flex-wrap items-center gap-2.5 pt-2 border-t border-slate-100">
+                <button
+                  type="button"
+                  onClick={handleFlushPendingQueue}
+                  disabled={isFlushingQueue}
+                  className="px-4 py-2.5 bg-amber-600 hover:bg-amber-700 disabled:opacity-50 text-white font-bold rounded-xl text-[11px] inline-flex items-center gap-2 cursor-pointer transition-all"
+                >
+                  <RefreshCw size={13} className={isFlushingQueue ? "animate-spin" : ""} />
+                  <span>
+                    {isFlushingQueue
+                      ? "Mengirim Ulang Antrean..."
+                      : `Kirim Ulang Antrean ke MySQL (${systemStatus?.resilience?.pendingWritesCount || 0})`}
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={handlePullRefreshFromMysql}
+                  disabled={isPullRefreshingMysql}
+                  className="px-4 py-2.5 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white font-bold rounded-xl text-[11px] inline-flex items-center gap-2 cursor-pointer transition-all"
+                >
+                  <Database size={13} className={isPullRefreshingMysql ? "animate-spin" : ""} />
+                  <span>
+                    {isPullRefreshingMysql
+                      ? "Memuat Ulang dari MySQL..."
+                      : "Muat Ulang Cache dari MySQL (Pasca-Restore hPanel)"}
+                  </span>
+                </button>
+              </div>
+            </motion.div>
+
             {/* Sistem Backup & Pemulihan Data Database Card */}
             <motion.div
               initial={{ opacity: 0, y: 15 }}
@@ -14414,13 +14773,54 @@ export default function AdminPanel({
                     </div>
                   </div>
 
+                  {/* Restore Mode Selector (Smart Merge vs Replace) */}
+                  <div className="mt-3 pt-4 border-t border-slate-200/80 flex flex-col gap-2">
+                    <span className="text-[10px] font-bold text-emerald-700 uppercase tracking-wider block">
+                      🛡️ Mode Pemulihan (Restore)
+                    </span>
+                    <div className="grid grid-cols-1 gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setRestoreMode("merge")}
+                        className={`p-2.5 rounded-xl border text-left transition-all cursor-pointer ${
+                          restoreMode === "merge"
+                            ? "bg-emerald-50 border-emerald-400 text-emerald-900 shadow-2xs"
+                            : "bg-white border-slate-200 text-slate-600 hover:border-slate-300"
+                        }`}
+                      >
+                        <div className="font-extrabold text-[11px]">
+                          Gabungkan Cerdas / Smart Merge (Disarankan)
+                        </div>
+                        <div className="text-[10px] opacity-80 mt-0.5 leading-snug">
+                          Mengembalikan siswa &amp; transaksi yang hilang tanpa menghapus nilai rapor/data terbaru hari ini.
+                        </div>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setRestoreMode("replace")}
+                        className={`p-2.5 rounded-xl border text-left transition-all cursor-pointer ${
+                          restoreMode === "replace"
+                            ? "bg-amber-50 border-amber-400 text-amber-900 shadow-2xs"
+                            : "bg-white border-slate-200 text-slate-600 hover:border-slate-300"
+                        }`}
+                      >
+                        <div className="font-extrabold text-[11px]">
+                          Timpa Penuh (Replace Total)
+                        </div>
+                        <div className="text-[10px] opacity-80 mt-0.5 leading-snug">
+                          Mengganti seluruh isi database persis seperti saat snapshot dibuat.
+                        </div>
+                      </button>
+                    </div>
+                  </div>
+
                   {/* Restore from Local File Section */}
                   <div className="mt-3 pt-4 border-t border-slate-200/80 flex flex-col gap-2">
                     <span className="text-[10px] font-bold text-indigo-700 uppercase tracking-wider block">
                       📥 Pemulihan Data Database (Restore) Lokal
                     </span>
                     <p className="text-[10px] text-slate-550 font-semibold leading-relaxed">
-                      Punya file backup database di komputer Anda? Pilih file backup JSON untuk memulihkan seluruh data database sekolah secara instan tanpa mempengaruhi konfigurasi sistem.
+                      Punya file backup database di komputer Anda? Pilih file backup JSON untuk memulihkan data dengan mode <strong>{restoreMode === "merge" ? "Gabungkan Cerdas" : "Timpa Penuh"}</strong> tanpa mempengaruhi konfigurasi sistem.
                     </p>
                     <label className="relative mt-1 flex flex-col items-center justify-center border-2 border-dashed border-slate-200 hover:border-indigo-450 bg-white hover:bg-indigo-50/10 py-4 px-3 rounded-xl cursor-pointer transition-all">
                       <div className="flex flex-col items-center gap-1.5 text-center">
@@ -14516,8 +14916,18 @@ export default function AdminPanel({
                                   <span className="font-mono font-bold text-slate-800 text-[11.5px] truncate max-w-[150px] sm:max-w-[200px]" title={bkp.id}>
                                     {bkp.id}
                                   </span>
-                                  <span className={`inline-flex items-center px-2 py-0.5 rounded-full text-[9px] font-extrabold uppercase ${bkp.type === "auto" ? "bg-indigo-50 border border-indigo-100 text-indigo-600" : "bg-emerald-50 border border-emerald-100 text-emerald-600"}`}>
-                                    {bkp.type === "auto" ? "Otomatis" : "Manual"}
+                                  <span className={`inline-flex items-center px-2 py-0.5 rounded-full text-[9px] font-extrabold uppercase ${
+                                    bkp.protectedDaily || bkp.type === "daily" || String(bkp.id).startsWith("daily-")
+                                      ? "bg-amber-50 border border-amber-200 text-amber-700"
+                                      : bkp.type === "auto"
+                                        ? "bg-indigo-50 border border-indigo-100 text-indigo-600"
+                                        : "bg-emerald-50 border border-emerald-100 text-emerald-600"
+                                  }`}>
+                                    {bkp.protectedDaily || bkp.type === "daily" || String(bkp.id).startsWith("daily-")
+                                      ? "Harian Terproteksi"
+                                      : bkp.type === "auto"
+                                        ? "Otomatis"
+                                        : "Manual"}
                                   </span>
                                   <span className="text-[10px] text-slate-400 font-medium">
                                     {(bkp.sizeBytes / 1024).toFixed(1)} KB

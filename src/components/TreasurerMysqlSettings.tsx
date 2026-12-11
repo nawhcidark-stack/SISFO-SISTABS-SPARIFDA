@@ -41,21 +41,23 @@ interface TreasurerMysqlSettingsProps {
 export default function TreasurerMysqlSettings({ schoolIdentity }: TreasurerMysqlSettingsProps) {
   // Config state
   const [config, setConfig] = useState<MysqlDatabaseConfig>({
-    host: 'srv1393.hstgr.io',
+    host: 'srv1521.hstgr.io',
     port: 3306,
     database: 'u604170242_spp_db',
     user: 'u604170242_spp_user',
     password: '',
     hasPassword: false,
     ssl: false,
-    phpmyadminUrl: 'https://portal.smpmaarifpdn.sch.id:8443',
+    phpmyadminUrl: 'https://auth-db1521.hstgr.io/index.php?db=u604170242_spp_db',
     charset: 'utf8mb4',
     connectionLimit: 10,
     connectTimeout: 10000,
     autoSyncEnabled: true,
+    fallbackHosts: ['localhost', '127.0.0.1', 'srv1521.hstgr.io'],
     status: 'disconnected'
   });
 
+  const [fallbackHostsInput, setFallbackHostsInput] = useState('localhost, 127.0.0.1, srv1521.hstgr.io');
   const [inputPassword, setInputPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [isLoadingConfig, setIsLoadingConfig] = useState(true);
@@ -87,6 +89,9 @@ export default function TreasurerMysqlSettings({ schoolIdentity }: TreasurerMysq
       if (res.ok) {
         const data = await res.json();
         setConfig(data);
+        if (Array.isArray(data.fallbackHosts) && data.fallbackHosts.length > 0) {
+          setFallbackHostsInput(data.fallbackHosts.join(', '));
+        }
       }
     } catch (err) {
       console.error('Gagal memuat konfigurasi MySQL:', err);
@@ -124,6 +129,11 @@ export default function TreasurerMysqlSettings({ schoolIdentity }: TreasurerMysq
     setNotification(null);
 
     try {
+      const parsedFallbacks = fallbackHostsInput
+        .split(/[,\n]+/)
+        .map((h) => h.trim())
+        .filter((h) => h.length > 0);
+
       const payload: Partial<MysqlDatabaseConfig> = {
         host: config.host.trim(),
         port: Number(config.port) || 3306,
@@ -133,7 +143,8 @@ export default function TreasurerMysqlSettings({ schoolIdentity }: TreasurerMysq
         phpmyadminUrl: config.phpmyadminUrl?.trim(),
         charset: config.charset || 'utf8mb4',
         connectionLimit: Number(config.connectionLimit) || 10,
-        connectTimeout: Number(config.connectTimeout) || 8000
+        connectTimeout: Number(config.connectTimeout) || 8000,
+        fallbackHosts: parsedFallbacks
       };
 
       if (inputPassword) {
@@ -149,6 +160,9 @@ export default function TreasurerMysqlSettings({ schoolIdentity }: TreasurerMysq
       const data = await res.json();
       if (res.ok) {
         setConfig(data.config);
+        if (Array.isArray(data.config?.fallbackHosts)) {
+          setFallbackHostsInput(data.config.fallbackHosts.join(', '));
+        }
         setInputPassword('');
         setNotification({
           type: 'success',
@@ -719,6 +733,24 @@ CREATE TABLE IF NOT EXISTS \`teacher_salaries\` (
                   className="p-3 bg-slate-50 border border-slate-250 rounded-xl text-xs font-sans text-slate-800 focus:bg-white focus:outline-none focus:border-indigo-500 focus:ring-1 focus:ring-indigo-500 transition-all"
                 />
                 <span className="text-[10px] text-slate-400">Tautan pintasan cepat untuk membuka antarmuka GUI phpMyAdmin di browser.</span>
+              </div>
+
+              {/* Host Cadangan Auto-Failover (Anti-Migrasi Hostinger) */}
+              <div className="flex flex-col gap-1.5 p-3.5 bg-emerald-50/50 border border-emerald-200 rounded-2xl">
+                <label className="text-xs font-extrabold text-emerald-900 flex items-center gap-1.5">
+                  <ShieldCheck size={14} className="text-emerald-600" />
+                  <span>Host Cadangan / Auto-Failover (Antisipasi Migrasi Server Hostinger)</span>
+                </label>
+                <input
+                  type="text"
+                  value={fallbackHostsInput}
+                  onChange={(e) => setFallbackHostsInput(e.target.value)}
+                  placeholder="localhost, 127.0.0.1, srv1521.hstgr.io"
+                  className="p-3 bg-white border border-emerald-200 rounded-xl text-xs font-mono font-bold text-slate-800 focus:outline-none focus:border-emerald-500 focus:ring-1 focus:ring-emerald-500 transition-all"
+                />
+                <span className="text-[10px] text-emerald-800 leading-relaxed">
+                  Pisahkan dengan koma. Jika server utama pindah (misal <code>srv1393</code> &rarr; <code>srv1521</code>), aplikasi otomatis mencoba daftar host ini. Di server produksi Hostinger, sertakan <code>localhost</code> agar otomatis mengikuti server baru tanpa putus.
+                </span>
               </div>
 
               {/* Advanced Options Toggles */}

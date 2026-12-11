@@ -13,19 +13,45 @@ import {
   MerdekaAssessment
 } from '../types';
 import { toProperCase, toUpperCase, toSentenceCase } from '../utils/textFormatters';
+import { recordFailoverEvent } from './resilienceService';
 
 const CONFIG_FILE = path.join(process.cwd(), 'mysql_config.json');
 
+function sanitizeFallbackHosts(raw: unknown): string[] {
+  const list = Array.isArray(raw)
+    ? raw
+    : typeof raw === 'string'
+      ? raw.split(',')
+      : [];
+  const seen = new Set<string>();
+  const clean: string[] = [];
+  for (const item of list) {
+    const h = String(item || '').trim();
+    if (!h || !/^[a-zA-Z0-9.-]+$/.test(h)) continue;
+    const key = h.toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      clean.push(h);
+    }
+  }
+  return clean;
+}
+
+const DEFAULT_FALLBACK_HOSTS = sanitizeFallbackHosts(
+  process.env.MYSQL_FALLBACK_HOSTS || 'localhost,127.0.0.1,srv1521.hstgr.io'
+);
+
 // Default initial configuration based on Hostinger Remote MySQL
 let currentConfig: MysqlDatabaseConfig = {
-  host: process.env.MYSQL_HOST || 'srv1393.hstgr.io',
+  host: process.env.MYSQL_HOST || 'srv1521.hstgr.io',
+  fallbackHosts: DEFAULT_FALLBACK_HOSTS,
   port: parseInt(process.env.MYSQL_PORT || '3306', 10),
   database: process.env.MYSQL_DATABASE || 'u604170242_spp_db',
   user: process.env.MYSQL_USER || 'u604170242_spp_user',
   password: process.env.MYSQL_PASSWORD || 'Sparifda@92',
   hasPassword: true,
   ssl: false,
-  phpmyadminUrl: process.env.MYSQL_PHPMYADMIN_URL || 'https://portal.smpmaarifpdn.sch.id:8443',
+  phpmyadminUrl: process.env.MYSQL_PHPMYADMIN_URL || 'https://auth-db1521.hstgr.io/index.php?db=u604170242_spp_db',
   charset: 'utf8mb4',
   connectionLimit: 10,
   connectTimeout: 10000,
@@ -44,6 +70,7 @@ export function loadMysqlConfig(): MysqlDatabaseConfig {
       currentConfig = {
         ...currentConfig,
         ...parsed,
+        fallbackHosts: sanitizeFallbackHosts(parsed.fallbackHosts && parsed.fallbackHosts.length > 0 ? parsed.fallbackHosts : currentConfig.fallbackHosts || DEFAULT_FALLBACK_HOSTS),
         password: effectivePassword,
         hasPassword: Boolean(effectivePassword && effectivePassword.length > 0),
         autoSyncEnabled: parsed.autoSyncEnabled !== undefined ? Boolean(parsed.autoSyncEnabled) : true,
@@ -57,6 +84,9 @@ export function loadMysqlConfig(): MysqlDatabaseConfig {
 
     // Environment variables take precedence if explicitly provided and non-empty
     if (process.env.MYSQL_HOST) currentConfig.host = process.env.MYSQL_HOST;
+    if (process.env.MYSQL_FALLBACK_HOSTS) {
+      currentConfig.fallbackHosts = sanitizeFallbackHosts(process.env.MYSQL_FALLBACK_HOSTS);
+    }
     if (process.env.MYSQL_PORT) currentConfig.port = parseInt(process.env.MYSQL_PORT, 10);
     if (process.env.MYSQL_DATABASE) currentConfig.database = process.env.MYSQL_DATABASE;
     if (process.env.MYSQL_USER) currentConfig.user = process.env.MYSQL_USER;
@@ -86,9 +116,14 @@ export function saveMysqlConfig(newConfig: Partial<MysqlDatabaseConfig>): MysqlD
     ? Boolean(newConfig.autoSyncEnabled) 
     : (currentConfig.autoSyncEnabled ?? true);
 
+  const nextFallbacks = newConfig.fallbackHosts !== undefined
+    ? sanitizeFallbackHosts(newConfig.fallbackHosts)
+    : (currentConfig.fallbackHosts || DEFAULT_FALLBACK_HOSTS);
+
   currentConfig = {
     ...currentConfig,
     ...newConfig,
+    fallbackHosts: nextFallbacks,
     port: Number(newConfig.port) || 3306,
     password,
     hasPassword: Boolean(password && password.length > 0),
@@ -112,6 +147,7 @@ export function saveMysqlConfig(newConfig: Partial<MysqlDatabaseConfig>): MysqlD
 export function getSanitizedConfig(): MysqlDatabaseConfig {
   return {
     host: currentConfig.host,
+    fallbackHosts: currentConfig.fallbackHosts || DEFAULT_FALLBACK_HOSTS,
     port: currentConfig.port,
     database: currentConfig.database,
     user: currentConfig.user,
@@ -589,6 +625,93 @@ export async function testMysqlConnection(customConfig?: Partial<MysqlDatabaseCo
     message: 'Gagal terhubung ke MySQL',
     error: 'Tidak dapat memperoleh koneksi database.',
     pingMs: Date.now() - startTime
+  };
+}
+
+// Smart Hostinger Migration Auto-Failover:
+// Jika host utama gagal (misal karena Hostinger memindahkan server srv1393 -> srv1521 -> srvXXXX),
+// otomatis coba daftar host cadangan (localhost, 127.0.0.1, dst.) tanpa memutus layanan.
+export async function connectWithHostingerFailover(): Promise<{
+  testRes: MysqlTestResult;
+  failoverUsed: boolean;
+  previousHost?: string;
+  activeHost: string;
+}> {
+  const primaryHost = currentConfig.host;
+  const primaryRes = await testMysqlConnection();
+  if (primaryRes.success) {
+    return {
+      testRes: primaryRes,
+      failoverUsed: false,
+      activeHost: primaryHost
+    };
+  }
+
+  // Do not attempt failover on hourly quota limit (host itself is valid)
+  if (isMysqlHourlyLimitCooldownActive() || /USER_LIMIT_REACHED|max_connections_per_hour/i.test(primaryRes.error || primaryRes.message || '')) {
+    return {
+      testRes: primaryRes,
+      failoverUsed: false,
+      activeHost: primaryHost
+    };
+  }
+
+  const candidates = sanitizeFallbackHosts([
+    ...(currentConfig.fallbackHosts || DEFAULT_FALLBACK_HOSTS),
+    'localhost',
+    '127.0.0.1'
+  ]).filter((h) => h.toLowerCase() !== String(primaryHost || '').toLowerCase());
+
+  for (const candidateHost of candidates) {
+    let probeConn: mysql.Connection | null = null;
+    try {
+      probeConn = await mysql.createConnection({
+        host: candidateHost,
+        port: Number(currentConfig.port) || 3306,
+        user: currentConfig.user,
+        password: currentConfig.password || '',
+        database: currentConfig.database,
+        connectTimeout: 5000,
+        ssl: currentConfig.ssl ? { rejectUnauthorized: false } : undefined
+      });
+
+      const [verRows]: any = await probeConn.query('SELECT VERSION() as version, DATABASE() as current_db, NOW() as server_time');
+      const [tableRows]: any = await probeConn.query('SHOW TABLES');
+      const tables: string[] = tableRows.map((r: any) => Object.values(r)[0] as string);
+
+      // Accept failover host if connection succeeds (prefer host with existing schema)
+      await probeConn.end().catch(() => {});
+      probeConn = null;
+
+      console.warn(`[MYSQL AUTO-FAILOVER] Host utama "${primaryHost}" gagal (${primaryRes.error || primaryRes.message}). Beralih otomatis ke host aktif "${candidateHost}" (${tables.length} tabel ditemukan).`);
+      saveMysqlConfig({ host: candidateHost });
+      recordFailoverEvent(primaryHost, candidateHost, primaryRes.error || primaryRes.message || 'Host utama tidak merespons');
+
+      return {
+        testRes: {
+          success: true,
+          message: `Auto-failover berhasil terhubung ke "${candidateHost}" (${verRows?.[0]?.current_db || currentConfig.database})`,
+          serverVersion: verRows?.[0]?.version || 'MySQL / MariaDB',
+          databaseName: verRows?.[0]?.current_db || currentConfig.database,
+          serverTime: verRows?.[0]?.server_time ? new Date(verRows[0].server_time).toLocaleString('id-ID') : new Date().toLocaleString('id-ID'),
+          tablesCount: tables.length,
+          tables
+        },
+        failoverUsed: true,
+        previousHost: primaryHost,
+        activeHost: candidateHost
+      };
+    } catch (_) {
+      if (probeConn) {
+        await probeConn.end().catch(() => {});
+      }
+    }
+  }
+
+  return {
+    testRes: primaryRes,
+    failoverUsed: false,
+    activeHost: primaryHost
   };
 }
 

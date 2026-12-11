@@ -1,0 +1,62 @@
+[
+  {
+    "id": "bkp-1796945940975",
+    "createdAt": "2026-12-10T23:39:00.981Z",
+    "type": "auto",
+    "description": "Snapshot Backup Ditemukan di Disk Server",
+    "sizeBytes": 119690,
+    "collections": {
+      "students": 0,
+      "sppBills": 0,
+      "miscBills": 0,
+      "savingsTransactions": 0,
+      "midtransTransactions": 0,
+      "treasurerTransactions": 0,
+      "attendanceLogs": 0,
+      "merdekaAssessments": 0,
+      "spmbCandidates": 6
+    },
+    "filePath": "/app/applet/backups/bkp-1796945940975.json",
+    "protectedDaily": false
+  },
+  {
+    "id": "bkp-1796945194630",
+    "createdAt": "2026-12-10T23:26:34.635Z",
+    "type": "auto",
+    "description": "Snapshot Backup Ditemukan di Disk Server",
+    "sizeBytes": 119690,
+    "collections": {
+      "students": 0,
+      "sppBills": 0,
+      "miscBills": 0,
+      "savingsTransactions": 0,
+      "midtransTransactions": 0,
+      "treasurerTransactions": 0,
+      "attendanceLogs": 0,
+      "merdekaAssessments": 0,
+      "spmbCandidates": 6
+    },
+    "filePath": "/app/applet/backups/bkp-1796945194630.json",
+    "protectedDaily": false
+  },
+  {
+    "id": "bkp-1796944118185",
+    "createdAt": "2026-12-10T23:08:38.191Z",
+    "type": "auto",
+    "description": "Snapshot Backup Ditemukan di Disk Server",
+    "sizeBytes": 119690,
+    "collections": {
+      "students": 0,
+      "sppBills": 0,
+      "miscBills": 0,
+      "savingsTransactions": 0,
+      "midtransTransactions": 0,
+      "treasurerTransactions": 0,
+      "attendanceLogs": 0,
+      "merdekaAssessments": 0,
+      "spmbCandidates": 6
+    },
+    "filePath": "/app/applet/backups/bkp-1796944118185.json",
+    "protectedDaily": false
+  }
+]

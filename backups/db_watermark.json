@@ -1,0 +1,17 @@
+{
+  "host": "srv1521.hstgr.io",
+  "database": "u604170242_spp_db",
+  "studentCount": 571,
+  "sppPaidCount": 2948,
+  "savingsCount": 2936,
+  "treasurerCount": 4990,
+  "attendanceCount": 58766,
+  "miscCount": 4623,
+  "spmbCount": 59,
+  "maxStudentCreatedAt": "2026-11-30T01:03:41.021Z",
+  "maxSppPaidAt": "2026-12-11T00:55:09.790Z",
+  "maxSavingsCreatedAt": "2026-12-11T00:55:13.951Z",
+  "maxTreasurerDate": "2026-12-11",
+  "maxAttendanceDate": "2026-12-01",
+  "recordedAt": "2026-12-11T00:55:29.965Z"
+}

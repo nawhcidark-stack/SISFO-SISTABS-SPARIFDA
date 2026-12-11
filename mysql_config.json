@@ -1,16 +1,21 @@
 {
-  "host": "srv1393.hstgr.io",
+  "host": "srv1521.hstgr.io",
   "port": 3306,
   "database": "u604170242_spp_db",
   "user": "u604170242_spp_user",
   "password": "Sparifda@92",
   "hasPassword": true,
   "ssl": false,
-  "phpmyadminUrl": "https://auth-db1393.hstgr.io/index.php?db=u604170242_spp_db",
+  "phpmyadminUrl": "https://auth-db1521.hstgr.io/index.php?db=u604170242_spp_db",
   "charset": "utf8mb4",
   "connectionLimit": 10,
   "connectTimeout": 10000,
   "autoSyncEnabled": true,
   "autoSyncDirection": "push",
-  "status": "connected"
+  "status": "error",
+  "fallbackHosts": [
+    "localhost",
+    "127.0.0.1",
+    "srv1521.hstgr.io"
+  ]
 }

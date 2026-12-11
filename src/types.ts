@@ -1002,6 +1002,7 @@ export interface SpmbCandidate {
 
 export interface MysqlDatabaseConfig {
   host: string;
+  fallbackHosts?: string[];
   port: number;
   database: string;
   user: string;

@@ -16,7 +16,28 @@ import { Student, SppBill, SavingsTransaction, RealtimeNotification, MidtransCon
 import { generateSeedSharedTps } from "./src/server/seedSharedTps";
 import { isSameSubject, isSameSemester, isSameAcademicYear, toMasterSubjectName } from "./src/utils/subjectMatcher";
 import { AUTHORITATIVE_SAVINGS_MAP } from "./src/savings_map";
-import { loadMysqlConfig, getSanitizedConfig, saveMysqlConfig, syncDataToMysql, pullDataFromMysql, saveConfigToMysql, saveConfigsBatchToMysql, seedMissingConfigsToMysql, getConfigFromMysql, getAllConfigsFromMysql, triggerDebouncedMysqlSync, ensureAllMysqlTablesExist, testMysqlConnection, isMysqlHourlyLimitCooldownActive, directSaveEntityToMysql, directDeleteEntityFromMysql, directSaveEntitiesBatchToMysql, directDeleteEntitiesBatchFromMysql, directClearTableInMysql, findSpmbCandidateInMysql, getAllCurriculumSubjectsFromMysql, getAllCurriculumTpFromMysql, getSharedPool, getAllGuestBooksFromMysql, saveGuestBookToMysql, deleteGuestBookFromMysql, getAllExtracurricularMasterFromMysql, saveExtracurricularMasterItemToMysql, replaceExtracurricularMasterListInMysql, deleteExtracurricularMasterFromMysql, getExtracurricularGradesFromMysql, saveExtracurricularGradesBatchToMysql, getAllInfractionRulesFromMysql, saveInfractionRulesBatchToMysql, sortInfractionRulesNaturally, getAllStudentInfractionLogsFromMysql, saveStudentInfractionLogsBatchToMysql, getAllCorrespondenceLogsFromMysql, saveCorrespondenceLogToMysql, deleteCorrespondenceLogFromMysql } from "./src/server/mysqlService";
+import { loadMysqlConfig, getSanitizedConfig, saveMysqlConfig, syncDataToMysql, pullDataFromMysql, saveConfigToMysql, saveConfigsBatchToMysql, seedMissingConfigsToMysql, getConfigFromMysql, getAllConfigsFromMysql, triggerDebouncedMysqlSync, ensureAllMysqlTablesExist, testMysqlConnection, connectWithHostingerFailover, isMysqlHourlyLimitCooldownActive, directSaveEntityToMysql, directDeleteEntityFromMysql, directSaveEntitiesBatchToMysql, directDeleteEntitiesBatchFromMysql, directClearTableInMysql, findSpmbCandidateInMysql, getAllCurriculumSubjectsFromMysql, getAllCurriculumTpFromMysql, getSharedPool, getAllGuestBooksFromMysql, saveGuestBookToMysql, deleteGuestBookFromMysql, getAllExtracurricularMasterFromMysql, saveExtracurricularMasterItemToMysql, replaceExtracurricularMasterListInMysql, deleteExtracurricularMasterFromMysql, getExtracurricularGradesFromMysql, saveExtracurricularGradesBatchToMysql, getAllInfractionRulesFromMysql, saveInfractionRulesBatchToMysql, sortInfractionRulesNaturally, getAllStudentInfractionLogsFromMysql, saveStudentInfractionLogsBatchToMysql, getAllCorrespondenceLogsFromMysql, saveCorrespondenceLogToMysql, deleteCorrespondenceLogFromMysql } from "./src/server/mysqlService";
+import {
+  enqueuePendingMysqlWrite,
+  flushPendingMysqlQueue,
+  getPendingQueueSummary,
+  getLastFailoverEvent,
+  computeDatabaseWatermark,
+  evaluateAndUpdateWatermark,
+  acknowledgeMigrationDrift,
+  getActiveDriftAlert,
+  loadStoredWatermark,
+  recordIntentionalStudentDeletion,
+  discoverDiskBackups,
+  persistBackupSnapshotToDisk,
+  removeDiskBackupFile,
+  readDiskBackupFileById,
+  getTodayWibDateKey,
+  mergeArrayCollection,
+  shouldUpgradeBill,
+  shouldUpgradeNewerTimestamp,
+  SmartMergeReport,
+} from "./src/server/resilienceService";
 import { createMysqlRouter } from "./src/server/routes/mysqlRoutes";
 import { createSpmbRouter, generateAuthenticDocumentSvg } from "./src/server/routes/spmbRoutes";
 import { createMidtransRouter, formatMidtransPaymentMethod, resolveNetSavingsDepositAmount } from "./src/server/routes/midtransRoutes";
@@ -1489,7 +1510,49 @@ let dbSyncError: string | null = null;
 let lastSyncTime: string | null = new Date().toISOString();
 let isInitialSyncCompleted = false;
 
-// Helper to write an entity directly to MySQL table (100% direct MySQL, no local storage fallback)
+function computeLiveWatermarkSnapshot() {
+  const cfg = getSanitizedConfig();
+  return computeDatabaseWatermark({
+    host: cfg.host,
+    database: cfg.database,
+    students,
+    sppBills,
+    savingsTransactions,
+    treasurerTransactions,
+    attendanceLogs,
+    miscBills,
+    spmbCandidates
+  });
+}
+
+function updateLiveDatabaseWatermark() {
+  return evaluateAndUpdateWatermark(computeLiveWatermarkSnapshot());
+}
+
+async function flushPendingWritesToMysql() {
+  const result = await flushPendingMysqlQueue({
+    saveOne: async (entityType, data) => directSaveEntityToMysql(entityType, data),
+    saveBatch: async (entityType, items) => directSaveEntitiesBatchToMysql(entityType, items),
+    deleteOne: async (entityType, id) => directDeleteEntityFromMysql(entityType, id),
+    deleteBatch: async (entityType, ids) => directDeleteEntitiesBatchFromMysql(entityType, ids),
+    saveConfig: async (key, data) => {
+      const ok = await saveConfigToMysql(key, data);
+      return { success: ok, message: ok ? "Config saved" : "Gagal menyimpan config ke MySQL" };
+    }
+  });
+  if (result.flushed > 0) {
+    mysqlDatabaseStatus = "ONLINE";
+    mysqlDatabaseError = null;
+    dbSyncStatus = "DATABASE MYSQL ONLINE (PRIMARY ENGINE)";
+    dbSyncError = null;
+    lastMysqlSyncTime = new Date().toISOString();
+    lastSyncTime = lastMysqlSyncTime;
+    updateLiveDatabaseWatermark();
+  }
+  return result;
+}
+
+// Helper to write an entity directly to MySQL table (with automatic Write-Ahead Queue safeguard on failure)
 async function persistEntity(type: string, data: any) {
   try {
     const res = await directSaveEntityToMysql(type, data);
@@ -1500,26 +1563,67 @@ async function persistEntity(type: string, data: any) {
       dbSyncError = null;
       lastMysqlSyncTime = new Date().toISOString();
       lastSyncTime = lastMysqlSyncTime;
+    } else {
+      const errMsg = res.error || res.message || "Gagal menyimpan entitas ke MySQL";
+      enqueuePendingMysqlWrite({
+        action: "upsert_one",
+        entityType: type,
+        entityId: data?.id ? String(data.id) : undefined,
+        payload: data,
+        error: errMsg
+      });
+      dbSyncError = `Antrean penyelamat aktif (${type}): ${errMsg}`;
+      console.error(`[MySQL Direct Write Queued - ${type}]:`, errMsg);
     }
     return res;
   } catch (err: any) {
-    console.error(`[MySQL Direct Write Error - ${type}]:`, err?.message || err);
-    return { success: false, message: err?.message || String(err) };
+    const errMsg = err?.message || String(err);
+    enqueuePendingMysqlWrite({
+      action: "upsert_one",
+      entityType: type,
+      entityId: data?.id ? String(data.id) : undefined,
+      payload: data,
+      error: errMsg
+    });
+    dbSyncError = `Antrean penyelamat aktif (${type}): ${errMsg}`;
+    console.error(`[MySQL Direct Write Error - ${type}]:`, errMsg);
+    return { success: false, message: errMsg };
   }
 }
 
-// Helper to delete an entity directly from MySQL table
+// Helper to delete an entity directly from MySQL table (with WAL queue safeguard on failure)
 async function removeEntity(type: string, id: string) {
   try {
-    return await directDeleteEntityFromMysql(type, id);
+    const res = await directDeleteEntityFromMysql(type, id);
+    if (!res.success) {
+      enqueuePendingMysqlWrite({
+        action: "delete_one",
+        entityType: type,
+        entityId: String(id),
+        payload: String(id),
+        error: res.error || res.message
+      });
+    }
+    return res;
   } catch (err: any) {
-    console.error(`[MySQL Direct Delete Error - ${type}]:`, err?.message || err);
-    return { success: false, message: err?.message || String(err) };
+    const errMsg = err?.message || String(err);
+    enqueuePendingMysqlWrite({
+      action: "delete_one",
+      entityType: type,
+      entityId: String(id),
+      payload: String(id),
+      error: errMsg
+    });
+    console.error(`[MySQL Direct Delete Error - ${type}]:`, errMsg);
+    return { success: false, message: errMsg };
   }
 }
 
-// Helper to write multiple entities in batch directly to MySQL table (100% direct MySQL)
+// Helper to write multiple entities in batch directly to MySQL table (with WAL queue safeguard on failure)
 async function persistEntities(type: string, items: any[]) {
+  if (!Array.isArray(items) || items.length === 0) {
+    return { success: true, count: 0 };
+  }
   try {
     const res = await directSaveEntitiesBatchToMysql(type, items);
     if (res.success) {
@@ -1529,21 +1633,58 @@ async function persistEntities(type: string, items: any[]) {
       dbSyncError = null;
       lastMysqlSyncTime = new Date().toISOString();
       lastSyncTime = lastMysqlSyncTime;
+    } else {
+      const errMsg = res.error || "Gagal menyimpan batch entitas ke MySQL";
+      enqueuePendingMysqlWrite({
+        action: "upsert_batch",
+        entityType: type,
+        payload: items,
+        error: errMsg
+      });
+      dbSyncError = `Antrean penyelamat aktif (${type} x${items.length}): ${errMsg}`;
+      console.error(`[MySQL Direct Batch Write Queued - ${type}]:`, errMsg);
     }
     return res;
   } catch (err: any) {
-    console.error(`[MySQL Direct Batch Write Error - ${type}]:`, err?.message || err);
-    return { success: false, count: 0, error: err?.message || String(err) };
+    const errMsg = err?.message || String(err);
+    enqueuePendingMysqlWrite({
+      action: "upsert_batch",
+      entityType: type,
+      payload: items,
+      error: errMsg
+    });
+    dbSyncError = `Antrean penyelamat aktif (${type} x${items.length}): ${errMsg}`;
+    console.error(`[MySQL Direct Batch Write Error - ${type}]:`, errMsg);
+    return { success: false, count: 0, error: errMsg };
   }
 }
 
-// Helper to delete multiple entities in batch directly from MySQL table
+// Helper to delete multiple entities in batch directly from MySQL table (with WAL queue safeguard)
 async function removeEntities(type: string, ids: string[]) {
+  if (!Array.isArray(ids) || ids.length === 0) {
+    return { success: true, count: 0 };
+  }
   try {
-    return await directDeleteEntitiesBatchFromMysql(type, ids);
+    const res = await directDeleteEntitiesBatchFromMysql(type, ids);
+    if (!res.success) {
+      enqueuePendingMysqlWrite({
+        action: "delete_batch",
+        entityType: type,
+        payload: ids,
+        error: res.error
+      });
+    }
+    return res;
   } catch (err: any) {
-    console.error(`[MySQL Direct Batch Delete Error - ${type}]:`, err?.message || err);
-    return { success: false, count: 0, error: err?.message || String(err) };
+    const errMsg = err?.message || String(err);
+    enqueuePendingMysqlWrite({
+      action: "delete_batch",
+      entityType: type,
+      payload: ids,
+      error: errMsg
+    });
+    console.error(`[MySQL Direct Batch Delete Error - ${type}]:`, errMsg);
+    return { success: false, count: 0, error: errMsg };
   }
 }
 
@@ -2236,7 +2377,63 @@ function applyDataFromMysql(pulledData: any) {
 
     if (Array.isArray(pulledData.savingsTransactions)) {
       savingsTransactions.length = 0;
-      savingsTransactions.push(...pulledData.savingsTransactions);
+      const byOrderKey = new Map<string, SavingsTransaction[]>();
+      const noOrderTxs: SavingsTransaction[] = [];
+
+      for (const rawTx of pulledData.savingsTransactions as SavingsTransaction[]) {
+        const tx = { ...rawTx };
+        if (tx.status === "success" && (tx.isVoidedByAdmin || String(tx.notes || "").includes("[DIBATALKAN ADMIN]"))) {
+          tx.status = "failed";
+          tx.isVoidedByAdmin = true;
+        }
+        const ord = String(tx.orderId || "").trim().toLowerCase();
+        if (ord) {
+          const key = `${tx.studentId}|${ord}`;
+          if (!byOrderKey.has(key)) byOrderKey.set(key, []);
+          byOrderKey.get(key)!.push(tx);
+        } else {
+          noOrderTxs.push(tx);
+        }
+      }
+
+      const dupSavingsIdsToDelete: string[] = [];
+      const dedupedWithOrder: SavingsTransaction[] = [];
+      const scoreSav = (x: SavingsTransaction) => {
+        let s = 0;
+        const cancelled = Boolean(x.isVoidedByAdmin) || String(x.notes || "").includes("[DIBATALKAN");
+        if (x.status === "success" && !cancelled) s += 100;
+        if ((Number(x.amount) || 0) > 0) s += 50;
+        if (String(x.id || "").startsWith("sav-pay-")) s += 10;
+        return s;
+      };
+
+      for (const group of byOrderKey.values()) {
+        if (group.length === 1) {
+          dedupedWithOrder.push(group[0]);
+          continue;
+        }
+        const sorted = [...group].sort((a, b) => {
+          const diff = scoreSav(b) - scoreSav(a);
+          if (diff !== 0) return diff;
+          return new Date(a.createdAt || 0).getTime() - new Date(b.createdAt || 0).getTime();
+        });
+        const keeper = sorted[0];
+        const extras = sorted.slice(1);
+        if (!keeper.transactionId) {
+          const donor = extras.find(e => e.transactionId);
+          if (donor?.transactionId) keeper.transactionId = donor.transactionId;
+        }
+        dedupedWithOrder.push(keeper);
+        for (const e of extras) {
+          if (e.id) dupSavingsIdsToDelete.push(e.id);
+        }
+      }
+
+      savingsTransactions.push(...noOrderTxs, ...dedupedWithOrder);
+      if (dupSavingsIdsToDelete.length > 0) {
+        console.log(`[SAVINGS-DEDUP] Menghapus ${dupSavingsIdsToDelete.length} duplikat transaksi tabungan berdasarkan Order ID.`);
+        directDeleteEntitiesBatchFromMysql("savingsTransactions", dupSavingsIdsToDelete).catch(() => {});
+      }
     }
 
     if (Array.isArray(pulledData.midtransTransactions) && pulledData.midtransTransactions.length > 0) {
@@ -2687,19 +2884,45 @@ async function startServer() {
   const mysqlInitPromise = (async () => {
     if (hasConfig) {
       try {
+        // Hydrate existing disk backups index so snapshots persist across Hostinger restarts/redeploys
+        try {
+          const discovered = discoverDiskBackups();
+          databaseBackups.length = 0;
+          databaseBackups.push(...discovered);
+          if (discovered.length > 0) {
+            console.log(`[STARTUP] ✅ Memuat ${discovered.length} arsip backup dari folder backups/ pada disk server.`);
+          }
+        } catch (bkpErr: any) {
+          console.warn("[STARTUP] Gagal memindai arsip backup disk:", bkpErr?.message || bkpErr);
+        }
+
         console.log(`[STARTUP] Menghubungkan ke MySQL database "${mysqlCfg.database}" di ${mysqlCfg.host}:${mysqlCfg.port}...`);
-        const testRes = await testMysqlConnection();
+        const failoverAttempt = await connectWithHostingerFailover();
+        const testRes = failoverAttempt.testRes;
+        if (failoverAttempt.failoverUsed) {
+          console.warn(`[STARTUP] ⚡ AUTO-FAILOVER AKTIF: Beralih otomatis dari "${failoverAttempt.previousHost}" ke "${failoverAttempt.activeHost}".`);
+        }
         
         if (testRes.success) {
           mysqlDatabaseStatus = "ONLINE";
           mysqlDatabaseError = null;
-          dbSyncStatus = "DATABASE MYSQL ONLINE (PRIMARY ENGINE)";
+          dbSyncStatus = failoverAttempt.failoverUsed
+            ? `DATABASE MYSQL ONLINE (AUTO-FAILOVER -> ${failoverAttempt.activeHost})`
+            : "DATABASE MYSQL ONLINE (PRIMARY ENGINE)";
           dbSyncError = null;
           lastMysqlSyncTime = new Date().toISOString();
           console.log(`[STARTUP] ✅ Test connection BERHASIL. MySQL Server: ${testRes.serverVersion}, Database: ${testRes.databaseName}`);
           
           // Pastikan struktur seluruh tabel MySQL siap
           await ensureAllMysqlTablesExist();
+
+          // Flush any pending Write-Ahead Queue operations BEFORE pulling so offline writes are never lost
+          const prePullPending = getPendingQueueSummary();
+          if (prePullPending.pendingWritesCount > 0) {
+            console.log(`[STARTUP] 🔄 Ditemukan ${prePullPending.pendingWritesCount} antrean perubahan tertunda di disk. Mengirim ulang ke MySQL terlebih dahulu...`);
+            const flushRes = await flushPendingWritesToMysql();
+            console.log(`[STARTUP] Hasil kirim ulang antrean: ${flushRes.flushed} berhasil, ${flushRes.remaining} tersisa.`);
+          }
 
           // Ambil data langsung dari MySQL (Primary Database)
           console.log("[STARTUP] Mengambil seluruh data resmi langsung dari MySQL (Primary Engine)...");
@@ -2727,6 +2950,12 @@ async function startServer() {
             console.log(`[STARTUP] ✅ Data berhasil dimuat langsung dari MySQL: ${mysqlPull.counts?.students || 0} siswa, ${mysqlPull.counts?.spmbCandidates || 0} calon SPMB, ${mysqlPull.counts?.treasurerTransactions || 0} transaksi kas, ${mysqlPull.counts?.sppBills || 0} tagihan SPP.`);
             applyAuthoritativeSavingsBalances(students);
             await reconcileExistingAlpaAttendanceToInfractions();
+
+            // Evaluate watermark to detect Hostinger server migration / database rollback immediately!
+            const wmEval = updateLiveDatabaseWatermark();
+            if (wmEval.driftAlert?.active) {
+              console.error("[STARTUP] 🚨 PERINGATAN ROLLBACK / MIGRASI SERVER TERDETEKSI:", wmEval.driftAlert.reasons.join(" | "));
+            }
           } else {
             console.warn("[STARTUP] ⚠️ Gagal menarik data dari MySQL:", mysqlPull.message);
           }
@@ -3548,16 +3777,20 @@ async function startServer() {
     });
   });
 
-  // Database Backups - Get Backups List and Config
+  // Database Backups - Get Backups List and Config (always discovers persistent disk snapshots)
   app.get("/api/admin/backups", (req, res) => {
     try {
+      const discovered = discoverDiskBackups();
+      databaseBackups.length = 0;
+      databaseBackups.push(...discovered);
       const list = databaseBackups.map(b => ({
         id: b.id,
         createdAt: b.createdAt,
         type: b.type,
         description: b.description,
         sizeBytes: b.sizeBytes || 0,
-        collections: b.collections || {}
+        collections: b.collections || {},
+        protectedDaily: Boolean(b.protectedDaily || b.type === "daily" || String(b.id).startsWith("daily-"))
       }));
       res.json({ success: true, backups: list, config: backupConfig });
     } catch (err: any) {
@@ -3898,7 +4131,184 @@ async function startServer() {
     triggerFirestoreSync();
   }
 
-  // Database Backups - Create a Backup Snapshot
+  // Non-Destructive Smart Merge Restore:
+  // Menggabungkan siswa & transaksi yang hilang dari snapshot backup TANPA menghapus data lebih baru (misal nilai rapor hari ini)
+  async function mergeFullBackupSnapshot(rawSnapshot: any): Promise<SmartMergeReport> {
+    let snapshot = rawSnapshot;
+    if (!snapshot) {
+      throw new Error("Konten backup (snapshot) kosong atau tidak terdefinisi.");
+    }
+    if (typeof snapshot === "string") {
+      snapshot = JSON.parse(snapshot);
+    }
+    if (snapshot && typeof snapshot === "object") {
+      if (snapshot.snapshot) {
+        snapshot = typeof snapshot.snapshot === "string" ? JSON.parse(snapshot.snapshot) : snapshot.snapshot;
+      } else if (snapshot.data) {
+        snapshot = typeof snapshot.data === "string" ? JSON.parse(snapshot.data) : snapshot.data;
+      }
+    }
+    if (!snapshot || typeof snapshot !== "object") {
+      throw new Error("Format file JSON snapshot tidak valid.");
+    }
+
+    const getArray = (possibleKeys: string[]): any[] | null => {
+      const candidates = [snapshot, snapshot.collections, snapshot.data, snapshot.snapshot, snapshot.db, snapshot.backup];
+      for (const cand of candidates) {
+        if (!cand || typeof cand !== "object") continue;
+        for (const key of possibleKeys) {
+          if (Array.isArray(cand[key])) return cand[key];
+        }
+      }
+      return null;
+    };
+
+    const report: SmartMergeReport = {
+      mode: "merge",
+      added: {},
+      updated: {},
+      totalAdded: 0,
+      totalUpdated: 0
+    };
+
+    const recordCounts = (name: string, res: { addedItems: any[]; updatedItems: any[] }) => {
+      if (res.addedItems.length > 0) {
+        report.added[name] = res.addedItems.length;
+        report.totalAdded += res.addedItems.length;
+      }
+      if (res.updatedItems.length > 0) {
+        report.updated[name] = res.updatedItems.length;
+        report.totalUpdated += res.updatedItems.length;
+      }
+    };
+
+    const persistPromises: Promise<any>[] = [];
+
+    // 1. Students (deduplicate by id OR trimmed NIS so no duplicate students are created)
+    const studentArr = getArray(["students", "studentList", "daftar_siswa", "siswa"]);
+    if (studentArr) {
+      const existingNis = new Set(students.map(s => String(s.nis || "").trim()).filter(Boolean));
+      const existingIds = new Set(students.map(s => String(s.id || "")));
+      const addedStudents: any[] = [];
+      for (const inc of studentArr) {
+        if (!inc || typeof inc !== "object" || !inc.id) continue;
+        const nisTrim = String(inc.nis || "").trim();
+        if (existingIds.has(String(inc.id)) || (nisTrim && existingNis.has(nisTrim))) continue;
+        students.push(inc);
+        existingIds.add(String(inc.id));
+        if (nisTrim) existingNis.add(nisTrim);
+        addedStudents.push(inc);
+      }
+      recordCounts("students", { addedItems: addedStudents, updatedItems: [] });
+      if (addedStudents.length > 0) {
+        persistPromises.push(persistEntities("students", addedStudents));
+      }
+    }
+
+    // 2. SPP Bills
+    const sppRes = mergeArrayCollection({
+      target: sppBills,
+      incoming: getArray(["sppBills", "spp_bills", "spp", "tagihan_spp"]),
+      shouldUpgradeExisting: shouldUpgradeBill
+    });
+    recordCounts("sppBills", sppRes);
+    const touchedSpp = [...sppRes.addedItems, ...sppRes.updatedItems];
+    if (touchedSpp.length > 0) persistPromises.push(persistEntities("sppBills", touchedSpp));
+
+    // 3. Misc Bills
+    const miscRes = mergeArrayCollection({
+      target: miscBills,
+      incoming: getArray(["miscBills", "misc_bills", "misc", "tagihan_lain"]),
+      shouldUpgradeExisting: shouldUpgradeBill
+    });
+    recordCounts("miscBills", miscRes);
+    const touchedMisc = [...miscRes.addedItems, ...miscRes.updatedItems];
+    if (touchedMisc.length > 0) persistPromises.push(persistEntities("miscBills", touchedMisc));
+
+    // 4. Savings Transactions
+    const savRes = mergeArrayCollection({
+      target: savingsTransactions,
+      incoming: getArray(["savingsTransactions", "savings_transactions", "savings", "tabungan"])
+    });
+    recordCounts("savingsTransactions", savRes);
+    if (savRes.addedItems.length > 0) persistPromises.push(persistEntities("savingsTransactions", savRes.addedItems));
+
+    // 5. Midtrans Transactions
+    const mtRes = mergeArrayCollection({
+      target: midtransTransactions,
+      incoming: getArray(["midtransTransactions", "midtrans_transactions", "midtrans"]),
+      shouldUpgradeExisting: shouldUpgradeNewerTimestamp
+    });
+    recordCounts("midtransTransactions", mtRes);
+    const touchedMt = [...mtRes.addedItems, ...mtRes.updatedItems];
+    if (touchedMt.length > 0) persistPromises.push(persistEntities("midtransTransactions", touchedMt));
+
+    // 6. Treasurer Transactions
+    const trxRes = mergeArrayCollection({
+      target: treasurerTransactions,
+      incoming: getArray(["treasurerTransactions", "treasurer_transactions", "kas_admin"])
+    });
+    recordCounts("treasurerTransactions", trxRes);
+    if (trxRes.addedItems.length > 0) persistPromises.push(persistEntities("treasurerTransactions", trxRes.addedItems));
+
+    // 7. Attendance Logs
+    const attRes = mergeArrayCollection({
+      target: attendanceLogs,
+      incoming: getArray(["attendanceLogs", "attendance"])
+    });
+    recordCounts("attendanceLogs", attRes);
+    if (attRes.addedItems.length > 0) persistPromises.push(persistEntities("attendance", attRes.addedItems));
+
+    // 8. Teaching Journals
+    const tjRes = mergeArrayCollection({
+      target: teachingJournals,
+      incoming: getArray(["teachingJournals", "teaching_journals"])
+    });
+    recordCounts("teachingJournals", tjRes);
+    if (tjRes.addedItems.length > 0) persistPromises.push(persistEntities("journal", tjRes.addedItems));
+
+    // 9. Merdeka Assessments (preserve newer updates)
+    const maRes = mergeArrayCollection({
+      target: merdekaAssessments,
+      incoming: getArray(["merdekaAssessments"]),
+      shouldUpgradeExisting: shouldUpgradeNewerTimestamp
+    });
+    recordCounts("merdekaAssessments", maRes);
+    const touchedMa = [...maRes.addedItems, ...maRes.updatedItems];
+    if (touchedMa.length > 0) persistPromises.push(persistEntities("merdekaAssessments", touchedMa));
+
+    // 10. SPMB Candidates
+    const spmbRes = mergeArrayCollection({
+      target: spmbCandidates,
+      incoming: getArray(["spmbCandidates"]),
+      shouldUpgradeExisting: shouldUpgradeNewerTimestamp
+    });
+    recordCounts("spmbCandidates", spmbRes);
+    const touchedSpmb = [...spmbRes.addedItems, ...spmbRes.updatedItems];
+    if (touchedSpmb.length > 0) persistPromises.push(persistEntities("spmbCandidates", touchedSpmb));
+
+    // 11. Other secondary collections (BK, counseling, notifications, salaries)
+    const infRes = mergeArrayCollection({ target: studentInfractionLogs, incoming: getArray(["studentInfractionLogs"]) });
+    recordCounts("studentInfractionLogs", infRes);
+    const counsRes = mergeArrayCollection({ target: studentCounselingLogs, incoming: getArray(["studentCounselingLogs"]) });
+    recordCounts("studentCounselingLogs", counsRes);
+    const salRes = mergeArrayCollection({ target: teacherSalaries, incoming: getArray(["teacherSalaries"]) });
+    recordCounts("teacherSalaries", salRes);
+    if (salRes.addedItems.length > 0) persistPromises.push(persistEntities("teacherSalaries", salRes.addedItems));
+
+    // Recalculate savings balances accurately after merging savings transactions & students
+    if ((report.added.students || 0) > 0 || (report.added.savingsTransactions || 0) > 0) {
+      applyAuthoritativeSavingsBalances(students);
+      persistPromises.push(persistEntities("students", students));
+    }
+
+    await Promise.allSettled(persistPromises);
+    saveState();
+    updateLiveDatabaseWatermark();
+    return report;
+  }
+
+  // Database Backups - Create a Backup Snapshot (also refreshes protected daily snapshot)
   app.post("/api/admin/backups/create", async (req, res) => {
     try {
       const { type, description } = req.body;
@@ -3909,43 +4319,19 @@ async function startServer() {
       const snapshotStr = JSON.stringify(snapshot);
       const sizeBytes = getUtf8ByteLength(snapshotStr);
 
-      const backupsDir = path.join(process.cwd(), "backups");
-      if (!fs.existsSync(backupsDir)) {
-        try { fs.mkdirSync(backupsDir, { recursive: true }); } catch (_) {}
-      }
-      const backupFilePath = path.join(backupsDir, `${backupId}.json`);
-      try {
-        fs.writeFileSync(backupFilePath, snapshotStr, "utf-8");
-      } catch (writeErr) {
-        console.warn("[Backup File Save Warning]:", writeErr);
-      }
-
-      const newBackup = {
+      const { entry, updatedList } = persistBackupSnapshotToDisk({
         id: backupId,
-        createdAt,
-        type: type || "manual",
+        type: type === "auto" ? "auto" : type === "daily" ? "daily" : "manual",
         description: description || (type === "auto" ? "Backup Otomatis Database" : "Backup Manual Admin"),
+        snapshotStr,
         sizeBytes,
         collections: counts,
-        filePath: backupFilePath
-      };
+        maxPeriodicBackups: backupConfig.maxBackups,
+        currentList: databaseBackups
+      });
 
-      databaseBackups.push(newBackup);
-
-      // Enforce max count
-      if (databaseBackups.length > backupConfig.maxBackups) {
-        const sorted = [...databaseBackups].sort((a, b) => a.createdAt.localeCompare(b.createdAt));
-        const toRemove = sorted.slice(0, databaseBackups.length - backupConfig.maxBackups);
-        for (const item of toRemove) {
-          const idx = databaseBackups.findIndex(b => b.id === item.id);
-          if (idx > -1) {
-            try {
-              if (item.filePath && fs.existsSync(item.filePath)) fs.unlinkSync(item.filePath);
-            } catch (_) {}
-            databaseBackups.splice(idx, 1);
-          }
-        }
-      }
+      databaseBackups.length = 0;
+      databaseBackups.push(...updatedList);
 
       backupConfig.lastBackupTime = createdAt;
       backupConfig.nextBackupTime = new Date(Date.now() + backupConfig.intervalHours * 60 * 60 * 1000).toISOString();
@@ -3953,29 +4339,26 @@ async function startServer() {
       saveConfigToMysql("backupConfig", backupConfig).catch(() => {});
       saveState();
 
-      res.json({ success: true, backup: { id: backupId, createdAt, sizeBytes, description: newBackup.description } });
+      res.json({ success: true, backup: { id: entry.id, createdAt: entry.createdAt, sizeBytes, description: entry.description } });
     } catch (err: any) {
       console.error("Error creating backup:", err);
       res.status(500).json({ error: "Gagal membuat backup data: " + err.message });
     }
   });
 
-  // Database Backups - Download Backup File
+  // Database Backups - Download Backup File (path-confined)
   app.get("/api/admin/backups/:id/download", (req, res) => {
     try {
       const { id } = req.params;
+      if (!/^[a-zA-Z0-9._-]+$/.test(id)) {
+        return res.status(400).send("ID backup tidak valid.");
+      }
       const backup = databaseBackups.find(b => b.id === id);
-      if (!backup) {
-        return res.status(404).send("Backup tidak ditemukan.");
-      }
-      let content = backup.data;
-      if (!content && backup.filePath && fs.existsSync(backup.filePath)) {
-        content = fs.readFileSync(backup.filePath, "utf-8");
-      }
+      let content = backup?.data || readDiskBackupFileById(id);
       if (!content) {
         return res.status(404).send("File arsip backup tidak ditemukan pada media penyimpanan.");
       }
-      res.setHeader("Content-Disposition", `attachment; filename=SIS_Backup_${backup.id}.json`);
+      res.setHeader("Content-Disposition", `attachment; filename=SIS_Backup_${id}.json`);
       res.setHeader("Content-Type", "application/json");
       res.send(content);
     } catch (err: any) {
@@ -3984,67 +4367,211 @@ async function startServer() {
     }
   });
 
-  // Database Backups - Restore Backup
+  // Database Backups - Restore Backup (supports mode: "merge" | "replace")
   app.post("/api/admin/backups/restore", async (req, res) => {
     try {
-      const { id } = req.body;
+      const { id, mode } = req.body;
+      if (!id || !/^[a-zA-Z0-9._-]+$/.test(String(id))) {
+        return res.status(400).json({ error: "ID backup tidak valid." });
+      }
       const backup = databaseBackups.find(b => b.id === id);
-      if (!backup) {
-        return res.status(404).json({ error: "Backup tidak ditemukan." });
-      }
-
-      let content = backup.data;
-      if (!content && backup.filePath && fs.existsSync(backup.filePath)) {
-        content = fs.readFileSync(backup.filePath, "utf-8");
-      }
+      const content = backup?.data || readDiskBackupFileById(String(id));
       if (!content) {
         return res.status(404).json({ error: "File arsip backup tidak ditemukan di media penyimpanan." });
       }
 
       const snapshot = JSON.parse(content);
-      await restoreFullBackupSnapshot(snapshot);
+      if (mode === "merge") {
+        const report = await mergeFullBackupSnapshot(snapshot);
+        return res.json({
+          success: true,
+          mode: "merge",
+          report,
+          message: `Smart Merge selesai: ${report.totalAdded} data baru dipulihkan dan ${report.totalUpdated} data diperbarui tanpa menghapus data terbaru lainnya.`
+        });
+      }
 
-      res.json({ success: true, message: "Restorasi data database berhasil diselesaikan." });
+      await restoreFullBackupSnapshot(snapshot);
+      // Persist restored data directly to MySQL so it survives restarts
+      const { snapshot: fullSnap } = await buildFullBackupSnapshot();
+      await syncDataToMysql(fullSnap).catch(err => console.error("[Restore MySQL Push Error]:", err));
+      acknowledgeMigrationDrift(computeLiveWatermarkSnapshot());
+
+      res.json({ success: true, mode: "replace", message: "Restorasi penuh data database berhasil diselesaikan dan disinkronkan ke MySQL." });
     } catch (err: any) {
       console.error("Error restoring backup:", err);
       res.status(500).json({ error: "Gagal merestorasi backup data: " + err.message });
     }
   });
 
-  // Database Backups - Restore Backup from Uploaded JSON file
+  // Database Backups - Restore Backup from Uploaded JSON file (supports mode: "merge" | "replace")
   app.post("/api/admin/backups/restore-upload", async (req, res) => {
     try {
-      const { snapshot } = req.body;
+      const { snapshot, mode } = req.body;
       if (!snapshot) {
         return res.status(400).json({ error: "Konten backup (snapshot) tidak ditemukan atau kosong." });
       }
 
-      await restoreFullBackupSnapshot(snapshot);
+      if (mode === "merge") {
+        const report = await mergeFullBackupSnapshot(snapshot);
+        return res.json({
+          success: true,
+          mode: "merge",
+          report,
+          message: `Smart Merge file lokal selesai: ${report.totalAdded} data baru dipulihkan dan ${report.totalUpdated} data diperbarui ke MySQL tanpa menimpa data terbaru.`
+        });
+      }
 
-      res.json({ success: true, message: "Restorasi data database dari file backup lokal berhasil diselesaikan." });
+      await restoreFullBackupSnapshot(snapshot);
+      const { snapshot: fullSnap } = await buildFullBackupSnapshot();
+      await syncDataToMysql(fullSnap).catch(err => console.error("[Restore Upload MySQL Push Error]:", err));
+      acknowledgeMigrationDrift(computeLiveWatermarkSnapshot());
+
+      res.json({ success: true, mode: "replace", message: "Restorasi data database dari file backup lokal berhasil diselesaikan dan disinkronkan ke MySQL." });
     } catch (err: any) {
       console.error("Error restoring uploaded backup:", err);
       res.status(500).json({ error: "Gagal merestorasi backup lokal: " + err.message });
     }
   });
 
-  // Database Backups - Delete Backup Record
+  // Database Backups - Delete Backup Record (path-confined)
   app.delete("/api/admin/backups/:id", async (req, res) => {
     try {
       const { id } = req.params;
-      const idx = databaseBackups.findIndex(b => b.id === id);
-      if (idx === -1) {
-        return res.status(404).json({ error: "Backup tidak ditemukan." });
+      if (!/^[a-zA-Z0-9._-]+$/.test(id)) {
+        return res.status(400).json({ error: "ID backup tidak valid." });
       }
-
-      databaseBackups.splice(idx, 1);
-
+      const updated = removeDiskBackupFile(id, databaseBackups);
+      databaseBackups.length = 0;
+      databaseBackups.push(...updated);
       saveState();
 
       res.json({ success: true, message: "Backup data berhasil dihapus." });
     } catch (err: any) {
       console.error("Error deleting backup:", err);
       res.status(500).json({ error: "Gagal menghapus backup: " + err.message });
+    }
+  });
+
+  // ==========================================================
+  // HOSTINGER MIGRATION RESILIENCE & DISASTER RECOVERY ROUTES
+  // ==========================================================
+  app.get("/api/admin/resilience/status", (req, res) => {
+    try {
+      const cfg = getSanitizedConfig();
+      const queue = getPendingQueueSummary();
+      const dailyBackups = databaseBackups.filter(
+        b => b.protectedDaily || b.type === "daily" || String(b.id).startsWith("daily-")
+      );
+      res.json({
+        success: true,
+        mysqlStatus: mysqlDatabaseStatus,
+        activeHost: cfg.host,
+        database: cfg.database,
+        fallbackHosts: cfg.fallbackHosts || [],
+        lastFailoverEvent: getLastFailoverEvent(),
+        queue,
+        driftAlert: getActiveDriftAlert(),
+        storedWatermark: loadStoredWatermark(),
+        liveWatermark: computeLiveWatermarkSnapshot(),
+        dailyBackupsCount: dailyBackups.length,
+        latestDailyBackup: dailyBackups[0] ? { id: dailyBackups[0].id, createdAt: dailyBackups[0].createdAt, sizeBytes: dailyBackups[0].sizeBytes } : null
+      });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err?.message || "Gagal memuat status proteksi data." });
+    }
+  });
+
+  app.post("/api/admin/resilience/flush-queue", async (req, res) => {
+    try {
+      if (mysqlDatabaseStatus !== "ONLINE") {
+        const failover = await connectWithHostingerFailover();
+        if (failover.testRes.success) {
+          mysqlDatabaseStatus = "ONLINE";
+          mysqlDatabaseError = null;
+          dbSyncStatus = failover.failoverUsed
+            ? `DATABASE MYSQL ONLINE (AUTO-FAILOVER -> ${failover.activeHost})`
+            : "DATABASE MYSQL ONLINE (PRIMARY ENGINE)";
+          dbSyncError = null;
+        }
+      }
+      const flushRes = await flushPendingWritesToMysql();
+      res.json({
+        success: flushRes.remaining === 0,
+        ...flushRes,
+        message: flushRes.flushed > 0
+          ? `Berhasil mengirim ulang ${flushRes.flushed} perubahan tertunda ke MySQL.${flushRes.remaining > 0 ? ` Sisa ${flushRes.remaining} antrean.` : ""}`
+          : flushRes.remaining === 0
+            ? "Tidak ada antrean tertunda. Semua data sudah tersinkron di MySQL."
+            : `Belum dapat mengirim ${flushRes.remaining} antrean ke MySQL (${flushRes.lastError || "koneksi offline"}).`
+      });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err?.message || "Gagal memproses antrean MySQL." });
+    }
+  });
+
+  app.post("/api/admin/resilience/pull-refresh", async (req, res) => {
+    try {
+      const failover = await connectWithHostingerFailover();
+      if (!failover.testRes.success) {
+        return res.status(503).json({
+          success: false,
+          error: failover.testRes.message || "Database MySQL tidak dapat dijangkau.",
+          hint: failover.testRes.hint
+        });
+      }
+
+      mysqlDatabaseStatus = "ONLINE";
+      mysqlDatabaseError = null;
+      dbSyncStatus = failover.failoverUsed
+        ? `DATABASE MYSQL ONLINE (AUTO-FAILOVER -> ${failover.activeHost})`
+        : "DATABASE MYSQL ONLINE (PRIMARY ENGINE)";
+      dbSyncError = null;
+
+      // Flush pending WAL writes first so nothing in queue is overwritten
+      const flushRes = await flushPendingWritesToMysql();
+
+      const pullRes = await pullDataFromMysql();
+      if (!pullRes.success || !pullRes.data) {
+        return res.status(500).json({
+          success: false,
+          error: pullRes.message || "Gagal memuat ulang data dari MySQL."
+        });
+      }
+
+      applyDataFromMysql(pullRes.data);
+      isMysqlHydrated = true;
+      lastMysqlSyncTime = new Date().toISOString();
+      lastSyncTime = lastMysqlSyncTime;
+      applyAuthoritativeSavingsBalances(students);
+
+      const wmEval = updateLiveDatabaseWatermark();
+
+      res.json({
+        success: true,
+        activeHost: failover.activeHost,
+        failoverUsed: failover.failoverUsed,
+        flushedPending: flushRes.flushed,
+        counts: pullRes.counts,
+        driftAlert: wmEval.driftAlert,
+        liveWatermark: computeLiveWatermarkSnapshot(),
+        message: `Cache memori server berhasil dimuat ulang langsung dari MySQL (${failover.activeHost}): ${pullRes.counts?.students || students.length} siswa, ${pullRes.counts?.savingsTransactions || savingsTransactions.length} tabungan, ${pullRes.counts?.treasurerTransactions || treasurerTransactions.length} kas.`
+      });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err?.message || "Gagal memuat ulang cache dari MySQL." });
+    }
+  });
+
+  app.post("/api/admin/resilience/acknowledge-drift", (req, res) => {
+    try {
+      const baseline = acknowledgeMigrationDrift(computeLiveWatermarkSnapshot());
+      res.json({
+        success: true,
+        watermark: baseline,
+        message: "Baseline pemeriksaan database diperbarui sesuai kondisi MySQL saat ini."
+      });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err?.message || "Gagal mereset peringatan drift." });
     }
   });
 
@@ -13174,6 +13701,7 @@ async function startServer() {
 
     // Filter out student
     students.splice(studentIndex, 1);
+    recordIntentionalStudentDeletion(1);
     await removeEntity("students", studentId).catch(err => console.error(err));
 
     // Cascading delete the student's bills & transactions
@@ -14978,19 +15506,23 @@ async function startServer() {
   // Integration validation status checker
   let lastAutoStatusCheck = 0;
   app.get("/api/system-status", async (req, res) => {
-    // If status is not ONLINE, auto-retry connection check (throttled to once every 60s and skipped during hourly limit cooldown)
+    // If status is not ONLINE, auto-retry connection check with Hostinger failover (throttled to once every 60s)
     const now = Date.now();
     if (mysqlDatabaseStatus !== "ONLINE" && !isMysqlHourlyLimitCooldownActive() && (now - lastAutoStatusCheck > 60000)) {
       lastAutoStatusCheck = now;
       try {
-        const testRes = await testMysqlConnection();
+        const failover = await connectWithHostingerFailover();
+        const testRes = failover.testRes;
         if (testRes.success) {
           mysqlDatabaseStatus = "ONLINE";
           mysqlDatabaseError = null;
-          dbSyncStatus = "DATABASE MYSQL ONLINE";
+          dbSyncStatus = failover.failoverUsed
+            ? `DATABASE MYSQL ONLINE (AUTO-FAILOVER -> ${failover.activeHost})`
+            : "DATABASE MYSQL ONLINE";
           dbSyncError = null;
           lastMysqlSyncTime = new Date().toISOString();
           lastSyncTime = lastMysqlSyncTime;
+          flushPendingWritesToMysql().catch(() => {});
         } else {
           mysqlDatabaseStatus = "OFFLINE";
           mysqlDatabaseError = testRes.message + (testRes.hint ? ` (${testRes.hint})` : "");
@@ -15006,6 +15538,11 @@ async function startServer() {
     }
 
     const cfg = getSanitizedConfig();
+    const queueSummary = getPendingQueueSummary();
+    const dailyBackupsCount = databaseBackups.filter(
+      b => b.protectedDaily || b.type === "daily" || String(b.id).startsWith("daily-")
+    ).length;
+
     res.json({
       status: "online",
       time: new Date().toISOString(),
@@ -15016,6 +15553,7 @@ async function startServer() {
       mysql: {
         status: mysqlDatabaseStatus,
         host: cfg.host,
+        fallbackHosts: cfg.fallbackHosts || [],
         database: cfg.database,
         port: cfg.port,
         lastSync: lastMysqlSyncTime || lastSyncTime
@@ -15024,6 +15562,18 @@ async function startServer() {
         status: dbSyncStatus,
         lastSync: lastMysqlSyncTime || lastSyncTime,
         error: dbSyncError
+      },
+      resilience: {
+        pendingWritesCount: queueSummary.pendingWritesCount,
+        pendingByType: queueSummary.pendingByType,
+        oldestPendingAt: queueSummary.oldestPendingAt,
+        lastFlushAt: queueSummary.lastFlushAt,
+        lastWriteError: queueSummary.lastWriteError,
+        driftAlert: getActiveDriftAlert(),
+        storedWatermark: loadStoredWatermark(),
+        liveWatermark: computeLiveWatermarkSnapshot(),
+        lastFailoverEvent: getLastFailoverEvent(),
+        dailyBackupsCount
       }
     });
   });
@@ -16507,70 +17057,101 @@ Petunjuk Ekstraksi:
     }
   }, 180000);
 
-  // Start background auto-backup engine checks
+  // Background Write-Ahead Queue Auto-Retry & Hostinger Failover Monitor (every 45s)
+  setInterval(async () => {
+    if (isMysqlHourlyLimitCooldownActive()) return;
+    const summary = getPendingQueueSummary();
+    if (summary.pendingWritesCount === 0) return;
+
+    try {
+      if (mysqlDatabaseStatus !== "ONLINE") {
+        const failover = await connectWithHostingerFailover();
+        if (!failover.testRes.success) return;
+        mysqlDatabaseStatus = "ONLINE";
+        mysqlDatabaseError = null;
+        dbSyncStatus = failover.failoverUsed
+          ? `DATABASE MYSQL ONLINE (AUTO-FAILOVER -> ${failover.activeHost})`
+          : "DATABASE MYSQL ONLINE (PRIMARY ENGINE)";
+        dbSyncError = null;
+      }
+      const flushRes = await flushPendingWritesToMysql();
+      if (flushRes.flushed > 0) {
+        console.log(`[RESILIENCE WAL] ✅ Otomatis mengirim ulang ${flushRes.flushed} data tertunda ke MySQL (sisa: ${flushRes.remaining}).`);
+      }
+    } catch (_) {}
+  }, 45000);
+
+  // Start background auto-backup engine checks (dual-tier: 14-day protected daily snapshots + periodic rotation)
   setInterval(async () => {
     if (!backupConfig.enabled) return;
-    
+    if (!isInitialSyncCompleted || students.length === 0) return;
+
+    // CRITICAL SAFETY GUARD: Never overwrite daily/periodic backups if rollback/migration drift is detected!
+    if (getActiveDriftAlert()?.active) {
+      console.warn("[AUTO-BACKUP GUARD] Melewati auto-backup karena terdeteksi peringatan rollback/migrasi database. Lindungi snapshot lama!");
+      return;
+    }
+
     const now = Date.now();
     const lastTime = backupConfig.lastBackupTime ? new Date(backupConfig.lastBackupTime).getTime() : 0;
     const nextTime = backupConfig.nextBackupTime ? new Date(backupConfig.nextBackupTime).getTime() : 0;
-    
-    // Check if backup is due
-    const isDue = now >= nextTime || (lastTime === 0 && isInitialSyncCompleted && databaseBackups.length === 0);
-    
-    if (isDue) {
-      console.log("[AUTO-BACKUP ENGINE] Automated database backup is due. Starting backup snapshot creation...");
-      try {
-        const backupId = `bkp-${Date.now()}`;
-        const createdAt = new Date().toISOString();
 
+    // Ensure today's protected daily backup (daily-YYYY-MM-DD.json) exists
+    const todayKey = getTodayWibDateKey();
+    const dailyId = `daily-${todayKey}`;
+    const hasTodayDaily = databaseBackups.some(b => b.id === dailyId);
+
+    const isPeriodicDue = now >= nextTime || (lastTime === 0 && databaseBackups.length === 0);
+
+    if (isPeriodicDue || !hasTodayDaily) {
+      console.log("[AUTO-BACKUP ENGINE] Menjalankan pencadangan database otomatis...");
+      try {
         const { snapshot, counts } = await buildFullBackupSnapshot();
         const snapshotStr = JSON.stringify(snapshot);
         const sizeBytes = getUtf8ByteLength(snapshotStr);
+        const createdAt = new Date().toISOString();
 
-        const backupsDir = path.join(process.cwd(), "backups");
-        if (!fs.existsSync(backupsDir)) {
-          try { fs.mkdirSync(backupsDir, { recursive: true }); } catch (_) {}
-        }
-        const backupFilePath = path.join(backupsDir, `${backupId}.json`);
-        try {
-          fs.writeFileSync(backupFilePath, snapshotStr, "utf-8");
-        } catch (writeErr) {
-          console.warn("[Auto-Backup File Save Warning]:", writeErr);
-        }
-
-        const newBackup = {
-          id: backupId,
-          createdAt,
-          type: "auto",
-          description: "Backup Otomatis Database (Siklus Periodik)",
-          sizeBytes,
-          collections: counts,
-          filePath: backupFilePath
-        };
-
-        databaseBackups.push(newBackup);
-
-        // Enforce max count
-        if (databaseBackups.length > backupConfig.maxBackups) {
-          const sorted = [...databaseBackups].sort((a, b) => a.createdAt.localeCompare(b.createdAt));
-          const toRemove = sorted.slice(0, databaseBackups.length - backupConfig.maxBackups);
-          for (const item of toRemove) {
-            const idx = databaseBackups.findIndex(b => b.id === item.id);
-            if (idx > -1) {
-              try {
-                if (item.filePath && fs.existsSync(item.filePath)) fs.unlinkSync(item.filePath);
-              } catch (_) {}
-              databaseBackups.splice(idx, 1);
-            }
-          }
+        // 1. Always maintain 1 protected daily snapshot per WIB calendar day (kept 14 days, separate from periodic rotation)
+        if (!hasTodayDaily) {
+          const dailyRes = persistBackupSnapshotToDisk({
+            id: dailyId,
+            type: "daily",
+            description: `Backup Harian Terproteksi (${todayKey} WIB)`,
+            snapshotStr,
+            sizeBytes,
+            collections: counts,
+            maxPeriodicBackups: backupConfig.maxBackups,
+            currentList: databaseBackups
+          });
+          databaseBackups.length = 0;
+          databaseBackups.push(...dailyRes.updatedList);
+          console.log(`[AUTO-BACKUP ENGINE] ✅ Backup harian terproteksi dibuat: ${dailyId}`);
         }
 
-        backupConfig.lastBackupTime = createdAt;
-        backupConfig.nextBackupTime = new Date(Date.now() + backupConfig.intervalHours * 60 * 60 * 1000).toISOString();
+        // 2. Periodic backup snapshot
+        if (isPeriodicDue) {
+          const backupId = `bkp-${Date.now()}`;
+          const periodicRes = persistBackupSnapshotToDisk({
+            id: backupId,
+            type: "auto",
+            description: "Backup Otomatis Database (Siklus Periodik)",
+            snapshotStr,
+            sizeBytes,
+            collections: counts,
+            maxPeriodicBackups: backupConfig.maxBackups,
+            currentList: databaseBackups
+          });
+          databaseBackups.length = 0;
+          databaseBackups.push(...periodicRes.updatedList);
 
-        saveState();
-        console.log(`[AUTO-BACKUP ENGINE] Automated database backup successful: ${backupId}`);
+          backupConfig.lastBackupTime = createdAt;
+          backupConfig.nextBackupTime = new Date(Date.now() + Math.max(1, Number(backupConfig.intervalHours) || 12) * 60 * 60 * 1000).toISOString();
+          saveConfigToMysql("backupConfig", backupConfig).catch(() => {});
+          saveState();
+          console.log(`[AUTO-BACKUP ENGINE] ✅ Backup periodik berhasil disimpan: ${backupId}`);
+        }
+
+        updateLiveDatabaseWatermark();
       } catch (err: any) {
         console.error("[AUTO-BACKUP ENGINE] Automated database backup failed:", err.message || err);
       }

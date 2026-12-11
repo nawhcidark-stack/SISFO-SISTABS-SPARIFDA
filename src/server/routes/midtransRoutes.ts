@@ -1036,6 +1036,61 @@ export function createMidtransRouter(deps: MidtransRouterDeps): Router {
     return null;
   }
 
+  // Strict multi-signal matcher to detect any existing savings transaction for a Midtrans Order/Transaction ID
+  // (checks exact orderId, transactionId, id, notes substring, and ±5s epoch match on sav-pay-<ts> for the same student)
+  function findExistingSavingsTxByOrderOrTx(
+    orderId?: string,
+    transactionId?: string,
+    studentId?: string
+  ): SavingsTransaction | undefined {
+    const cleanOrd = (orderId || "").trim().toLowerCase();
+    const cleanTx = (transactionId || "").trim().toLowerCase();
+    const ordTsMatch = cleanOrd.match(/(\d{13})$/);
+    const ordEpoch = ordTsMatch ? Number(ordTsMatch[1]) : 0;
+
+    const matches = savingsTransactions.filter(t => {
+      const tOrd = (t.orderId || "").trim().toLowerCase();
+      const tTx = (t.transactionId || "").trim().toLowerCase();
+      const tId = (t.id || "").trim().toLowerCase();
+      const tNotes = (t.notes || "").toLowerCase();
+
+      if (cleanOrd && (tOrd === cleanOrd || tId === cleanOrd || (cleanOrd.length >= 10 && tNotes.includes(cleanOrd)))) {
+        return true;
+      }
+      if (cleanTx && cleanTx.length >= 8 && tTx === cleanTx) {
+        return true;
+      }
+      if (ordEpoch > 0 && studentId && t.studentId === studentId && t.type === "deposit") {
+        const idTsMatch = t.id.match(/^sav-pay-(\d{13})/);
+        if (idTsMatch && Math.abs(Number(idTsMatch[1]) - ordEpoch) <= 5000) {
+          return true;
+        }
+      }
+      return false;
+    });
+
+    if (matches.length === 0) return undefined;
+    // Prefer an already settled or admin-voided record so idempotency guards ALWAYS block duplicate credits
+    return (
+      matches.find(t => t.status === "success" && !t.isVoidedByAdmin) ||
+      matches.find(t => t.isVoidedByAdmin || (t.notes || "").includes("[DIBATALKAN")) ||
+      matches.find(t => t.status === "success") ||
+      matches[0]
+    );
+  }
+
+  function isOrderVoidedByAdmin(orderId?: string, transactionId?: string): boolean {
+    const cleanOrd = (orderId || "").trim().toLowerCase();
+    const cleanTx = (transactionId || "").trim().toLowerCase();
+    if (!cleanOrd && !cleanTx) return false;
+    return voidedPayments.some(v => {
+      const vOrd = (v.orderId || "").trim().toLowerCase();
+      const vBill = (v.billId || "").trim().toLowerCase();
+      return (cleanOrd && (vOrd === cleanOrd || vBill === cleanOrd)) ||
+             (cleanTx && vOrd === cleanTx);
+    });
+  }
+
   // Per-order concurrency lock so concurrent Webhook + Active Watcher + Client verification
   // NEVER race, double-credit savings, or create duplicate BKU Kas rows.
   const inFlightOrderLocks = new Map<string, Promise<{
@@ -1332,13 +1387,13 @@ export function createMidtransRouter(deps: MidtransRouterDeps): Router {
     }
     // 2. Savings Explicit Allocation (Pastikan Biaya Admin Bank tidak ikut masuk ke saldo tabungan siswa & anti-duplikasi)
     else if (isExplicitSavOrder) {
-      const existingSavTx = savingsTransactions.find(
-        t => (cleanOrdLower && t.orderId && t.orderId.trim().toLowerCase() === cleanOrdLower) ||
-             (cleanTxLower && t.transactionId && t.transactionId.trim().toLowerCase() === cleanTxLower)
-      );
+      const existingSavTx = findExistingSavingsTxByOrderOrTx(orderId, transactionId, targetStudent.id);
 
       // Idempotency guard: if already settled or voided by admin, NEVER duplicate or re-credit balance
-      if (existingSavTx && (existingSavTx.status === "success" || existingSavTx.isVoidedByAdmin || voidedPayments.some(v => v.billId === existingSavTx.id || (existingSavTx.orderId && v.orderId === existingSavTx.orderId)))) {
+      if (
+        isOrderVoidedByAdmin(orderId, transactionId) ||
+        (existingSavTx && (existingSavTx.status === "success" || existingSavTx.isVoidedByAdmin || (existingSavTx.notes || "").includes("[DIBATALKAN") || voidedPayments.some(v => v.billId === existingSavTx.id || (existingSavTx.orderId && v.orderId === existingSavTx.orderId))))
+      ) {
         remainingAmount = 0;
       } else {
         const { netAmount: netSavingsAmt, adminFeeDeducted } = resolveNetSavingsDepositAmount(amountVal, {
@@ -4940,22 +4995,15 @@ export function createMidtransRouter(deps: MidtransRouterDeps): Router {
 
         if (allocationType === "savings") {
           const cleanTxIdStr = transactionId ? String(transactionId).trim() : undefined;
-          const effOrdLower = (effectiveOrderId || "").trim().toLowerCase();
-          const cleanTxLower = (cleanTxIdStr || "").trim().toLowerCase();
-          let existingSavTx = savingsTransactions.find(
-            t =>
-              (effOrdLower && t.orderId && t.orderId.trim().toLowerCase() === effOrdLower) ||
-              (cleanTxLower && t.transactionId && t.transactionId.trim().toLowerCase() === cleanTxLower) ||
-              t.id === effectiveOrderId
-          );
+          let existingSavTx = findExistingSavingsTxByOrderOrTx(effectiveOrderId, cleanTxIdStr, targetStudent.id);
 
-          // Idempotency guard: if this Order ID / Transaction ID is already settled, NEVER duplicate or add balance again
-          if (existingSavTx && existingSavTx.status === "success") {
+          // Idempotency guard: if this Order ID / Transaction ID is already settled or voided, NEVER duplicate or add balance again
+          if (existingSavTx && (existingSavTx.status === "success" || existingSavTx.isVoidedByAdmin || (existingSavTx.notes || "").includes("[DIBATALKAN"))) {
             return res.json({
               success: true,
               actionTaken: false,
               alreadyPaid: true,
-              message: `Setoran tabungan untuk Order ${effectiveOrderId} a.n ${targetStudent.name} sudah tercatat LUNAS sebelumnya. Tidak dilakukan pencatatan ganda.`,
+              message: `Setoran tabungan untuk Order ${effectiveOrderId} a.n ${targetStudent.name} sudah tercatat sebelumnya. Tidak dilakukan pencatatan ganda.`,
               allocationType: "savings"
             });
           }
@@ -5833,11 +5881,24 @@ export function createMidtransRouter(deps: MidtransRouterDeps): Router {
         message: string;
       }[] = [];
 
+      const seenBulkOrderKeys = new Set<string>();
+      const seenBulkTxKeys = new Set<string>();
+
       for (const item of parsedItems) {
         const cleanOrderId = String(item.orderId || item.order_id || item["Order ID"] || "").trim();
         const cleanTxId = String(item.transactionId || item.transaction_id || item["Transaction ID"] || "").trim();
         
         if (!cleanOrderId && !cleanTxId) continue;
+
+        // Deduplicate repeated rows inside the SAME uploaded CSV/Excel report file
+        const bulkOrdKey = cleanOrderId.toLowerCase();
+        const bulkTxKey = cleanTxId.toLowerCase();
+        if ((bulkOrdKey && seenBulkOrderKeys.has(bulkOrdKey)) || (bulkTxKey && bulkTxKey.length >= 8 && seenBulkTxKeys.has(bulkTxKey))) {
+          alreadyPaidCount++;
+          continue;
+        }
+        if (bulkOrdKey) seenBulkOrderKeys.add(bulkOrdKey);
+        if (bulkTxKey && bulkTxKey.length >= 8) seenBulkTxKeys.add(bulkTxKey);
 
         const amountVal = Number(item.grossAmount || item.amount || item.gross_amount || 0);
         const itemReportFee = Number(item.adminFee || item.admin_fee || item.fee || item.transaction_fee || item.biaya_admin || 0);
@@ -6340,13 +6401,27 @@ export function createMidtransRouter(deps: MidtransRouterDeps): Router {
         // 3. SAVINGS DEPOSITS (SAV- / TABUNGAN)
         // ----------------------------------------------------
         if (isExplicitSav || cleanOrderId.startsWith("SAV-") || cleanOrderId.startsWith("TAB-")) {
-          const cleanOrdLowerBulk = (cleanOrderId || "").trim().toLowerCase();
-          const cleanTxLowerBulk = (cleanTxId || "").trim().toLowerCase();
-          let savingsTx = savingsTransactions.find(t =>
-            (cleanOrdLowerBulk && t.orderId && t.orderId.trim().toLowerCase() === cleanOrdLowerBulk) ||
-            (cleanTxLowerBulk && t.transactionId && t.transactionId.trim().toLowerCase() === cleanTxLowerBulk) ||
-            t.id === cleanOrderId
-          );
+          // Block re-creating a savings transaction if Admin explicitly voided this Order ID
+          if (isOrderVoidedByAdmin(cleanOrderId, cleanTxId)) {
+            voidedByAdminCount++;
+            results.push({
+              orderId: cleanOrderId || cleanTxId,
+              transactionId: cleanTxId,
+              studentName: targetStudent?.name || item.customerName || "-",
+              studentNis: targetStudent?.nis || item.studentNis || "-",
+              studentClass: targetStudent?.class || "-",
+              category: "Setoran Tabungan",
+              amount: amountVal,
+              reportStatus: rawStatus,
+              reportPaymentType: actualPaymentType,
+              reportTime,
+              reconciliationStatus: "voided_by_admin",
+              message: `DIBATALKAN ADMIN: Order ${cleanOrderId} sebelumnya sudah dibatalkan oleh Admin, tidak dicatat ulang.`
+            });
+            continue;
+          }
+
+          let savingsTx = findExistingSavingsTxByOrderOrTx(cleanOrderId, cleanTxId, targetStudent?.id);
           if (!savingsTx && targetStudent) {
             savingsTx = savingsTransactions.find(t => t.studentId === targetStudent.id && t.status === "pending");
           }
@@ -6354,23 +6429,7 @@ export function createMidtransRouter(deps: MidtransRouterDeps): Router {
           if (savingsTx) {
             const student = students.find(s => s.id === savingsTx.studentId) || targetStudent;
 
-            if (savingsTx.status === "success") {
-              alreadyPaidCount++;
-              results.push({
-                orderId: savingsTx.orderId || cleanOrderId,
-                transactionId: cleanTxId || savingsTx.transactionId,
-                studentName: student?.name || "Siswa",
-                studentNis: student?.nis || "-",
-                studentClass: student?.class || "-",
-                category: "Setoran Tabungan",
-                amount: savingsTx.amount,
-                reportStatus: rawStatus,
-                reportPaymentType: actualPaymentType,
-                reportTime,
-                reconciliationStatus: "already_paid",
-                message: `SUDAH LUNAS: Setoran Tabungan a.n ${student?.name || 'Siswa'} sudah dikonfirmasi LUNAS.`
-              });
-            } else if (savingsTx.isVoidedByAdmin || voidedPayments.some(v => v.billId === savingsTx.id)) {
+            if (savingsTx.isVoidedByAdmin || (savingsTx.notes || "").includes("[DIBATALKAN") || voidedPayments.some(v => v.billId === savingsTx.id)) {
               voidedByAdminCount++;
               results.push({
                 orderId: cleanOrderId || cleanTxId,
@@ -6385,6 +6444,22 @@ export function createMidtransRouter(deps: MidtransRouterDeps): Router {
                 reportTime,
                 reconciliationStatus: "voided_by_admin",
                 message: `DIBATALKAN ADMIN: Transaksi setoran tabungan a.n ${student?.name || 'Siswa'} telah dibatalkan / dikoreksi oleh Admin sekolah.`
+              });
+            } else if (savingsTx.status === "success") {
+              alreadyPaidCount++;
+              results.push({
+                orderId: savingsTx.orderId || cleanOrderId,
+                transactionId: cleanTxId || savingsTx.transactionId,
+                studentName: student?.name || "Siswa",
+                studentNis: student?.nis || "-",
+                studentClass: student?.class || "-",
+                category: "Setoran Tabungan",
+                amount: savingsTx.amount,
+                reportStatus: rawStatus,
+                reportPaymentType: actualPaymentType,
+                reportTime,
+                reconciliationStatus: "already_paid",
+                message: `SUDAH LUNAS: Setoran Tabungan a.n ${student?.name || 'Siswa'} sudah dikonfirmasi LUNAS.`
               });
             } else {
               // Pastikan biaya admin bank dari gross_amount tidak ikut masuk ke saldo tabungan siswa
@@ -6417,25 +6492,31 @@ export function createMidtransRouter(deps: MidtransRouterDeps): Router {
               totalAmountReconciled += savingsTx.amount;
               stateChanged = true;
 
-              const newKas: TreasurerTransaction = {
-                id: `trx-kas-mt-${Date.now()}-${Math.random().toString(36).slice(2, 6)}-${reconciledCount}`,
-                type: "incoming",
-                category: "Setoran Tabungan",
-                amount: savingsTx.amount,
-                description: `Setoran Tabungan Midtrans Online (${student?.name || "Siswa"}) [Order: ${cleanOrderId}]${adminFeeDeducted > 0 ? ` (Pokok Rp ${savingsTx.amount.toLocaleString("id-ID")}, Admin Bank Rp ${adminFeeDeducted.toLocaleString("id-ID")})` : ""}`,
-                date: resolvedPaidAt.substring(0, 10),
-                source: "savings",
-                studentName: student?.name,
-                studentId: student?.id,
-                nis: student?.nis,
-                createdBy: "Admin (Midtrans Bulk Report)",
-                paymentMethod: "bank",
-                orderId: cleanOrderId,
-                transactionId: cleanTxId || undefined,
-                fundingSource: "Kas Bank/Midtrans"
-              };
-              treasurerTransactions.unshift(newKas);
-              newKasTransactions.push(newKas);
+              const existingKasSav = treasurerTransactions.find(
+                t => (cleanOrderId && (t.orderId === cleanOrderId || (t.description || "").includes(`[Order: ${cleanOrderId}]`))) ||
+                     (cleanTxId && t.transactionId === cleanTxId)
+              );
+              if (!existingKasSav && savingsTx.amount > 0) {
+                const newKas: TreasurerTransaction = {
+                  id: `trx-kas-mt-${Date.now()}-${Math.random().toString(36).slice(2, 6)}-${reconciledCount}`,
+                  type: "incoming",
+                  category: "Setoran Tabungan",
+                  amount: savingsTx.amount,
+                  description: `Setoran Tabungan Midtrans Online (${student?.name || "Siswa"}) [Order: ${cleanOrderId}]${adminFeeDeducted > 0 ? ` (Pokok Rp ${savingsTx.amount.toLocaleString("id-ID")}, Admin Bank Rp ${adminFeeDeducted.toLocaleString("id-ID")})` : ""}`,
+                  date: resolvedPaidAt.substring(0, 10),
+                  source: "savings",
+                  studentName: student?.name,
+                  studentId: student?.id,
+                  nis: student?.nis,
+                  createdBy: "Admin (Midtrans Bulk Report)",
+                  paymentMethod: "bank",
+                  orderId: cleanOrderId,
+                  transactionId: cleanTxId || undefined,
+                  fundingSource: "Kas Bank/Midtrans"
+                };
+                treasurerTransactions.unshift(newKas);
+                newKasTransactions.push(newKas);
+              }
 
               recordOrUpdateMidtransTransaction({
                 orderId: cleanOrderId || `SAV-${Date.now()}`,
@@ -6506,25 +6587,31 @@ export function createMidtransRouter(deps: MidtransRouterDeps): Router {
             totalAmountReconciled += netSavingsAmt;
             stateChanged = true;
 
-            const newKas: TreasurerTransaction = {
-              id: `trx-kas-mt-${Date.now()}-${Math.random().toString(36).slice(2, 6)}-${reconciledCount}`,
-              type: "incoming",
-              category: "Setoran Tabungan",
-              amount: netSavingsAmt,
-              description: `Setoran Tabungan Midtrans Online (${targetStudent.name}) [Order: ${cleanOrderId}]${adminFeeDeducted > 0 ? ` (Pokok Rp ${netSavingsAmt.toLocaleString("id-ID")}, Admin Bank Rp ${adminFeeDeducted.toLocaleString("id-ID")})` : ""}`,
-              date: resolvedPaidAt.substring(0, 10),
-              source: "savings",
-              studentName: targetStudent.name,
-              studentId: targetStudent.id,
-              nis: targetStudent.nis,
-              createdBy: "Admin (Midtrans Bulk Report)",
-              paymentMethod: "bank",
-              orderId: cleanOrderId,
-              transactionId: cleanTxId || undefined,
-              fundingSource: "Kas Bank/Midtrans"
-            };
-            treasurerTransactions.unshift(newKas);
-            newKasTransactions.push(newKas);
+            const existingKasSavNew = treasurerTransactions.find(
+              t => (cleanOrderId && (t.orderId === cleanOrderId || (t.description || "").includes(`[Order: ${cleanOrderId}]`))) ||
+                   (cleanTxId && t.transactionId === cleanTxId)
+            );
+            if (!existingKasSavNew && netSavingsAmt > 0) {
+              const newKas: TreasurerTransaction = {
+                id: `trx-kas-mt-${Date.now()}-${Math.random().toString(36).slice(2, 6)}-${reconciledCount}`,
+                type: "incoming",
+                category: "Setoran Tabungan",
+                amount: netSavingsAmt,
+                description: `Setoran Tabungan Midtrans Online (${targetStudent.name}) [Order: ${cleanOrderId}]${adminFeeDeducted > 0 ? ` (Pokok Rp ${netSavingsAmt.toLocaleString("id-ID")}, Admin Bank Rp ${adminFeeDeducted.toLocaleString("id-ID")})` : ""}`,
+                date: resolvedPaidAt.substring(0, 10),
+                source: "savings",
+                studentName: targetStudent.name,
+                studentId: targetStudent.id,
+                nis: targetStudent.nis,
+                createdBy: "Admin (Midtrans Bulk Report)",
+                paymentMethod: "bank",
+                orderId: cleanOrderId,
+                transactionId: cleanTxId || undefined,
+                fundingSource: "Kas Bank/Midtrans"
+              };
+              treasurerTransactions.unshift(newKas);
+              newKasTransactions.push(newKas);
+            }
 
             recordOrUpdateMidtransTransaction({
               orderId: cleanOrderId,
@@ -7200,22 +7287,15 @@ export function createMidtransRouter(deps: MidtransRouterDeps): Router {
 
       if (allocationType === "savings") {
         // Pastikan biaya admin bank tidak ikut masuk ke dalam saldo tabungan siswa & anti-duplikasi
-        const cleanOrdLower = (cleanOrderId || "").trim().toLowerCase();
-        const cleanTxLower = (cleanTxId || "").trim().toLowerCase();
-        let existingSavTx = savingsTransactions.find(
-          t =>
-            (cleanOrdLower && t.orderId && t.orderId.trim().toLowerCase() === cleanOrdLower) ||
-            (cleanTxLower && t.transactionId && t.transactionId.trim().toLowerCase() === cleanTxLower) ||
-            t.id === cleanOrderId
-        );
+        let existingSavTx = findExistingSavingsTxByOrderOrTx(cleanOrderId, cleanTxId, targetStudent.id);
 
-        // Idempotency guard: if this Order ID / Transaction ID is already settled, NEVER duplicate or add balance again
-        if (existingSavTx && existingSavTx.status === "success") {
+        // Idempotency guard: if this Order ID / Transaction ID is already settled or voided, NEVER duplicate or add balance again
+        if (existingSavTx && (existingSavTx.status === "success" || existingSavTx.isVoidedByAdmin || (existingSavTx.notes || "").includes("[DIBATALKAN"))) {
           return res.json({
             success: true,
             actionTaken: false,
             alreadyPaid: true,
-            message: `Setoran tabungan untuk Order ${cleanOrderId} a.n ${targetStudent.name} sudah tercatat LUNAS sebelumnya. Tidak dilakukan pencatatan ganda.`,
+            message: `Setoran tabungan untuk Order ${cleanOrderId} a.n ${targetStudent.name} sudah tercatat sebelumnya. Tidak dilakukan pencatatan ganda.`,
             allocationType: "savings"
           });
         }

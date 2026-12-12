@@ -1229,13 +1229,45 @@ export function createMidtransRouter(deps: MidtransRouterDeps): Router {
       };
     }
 
-    // Guard 2: Check if the order/notes/description contains a specific month that is ALREADY paid for this student
+    // Guard 2: Check if the order/notes/description contains an EXPLICIT month name (e.g., "SPP-13153-Sep26-1255")
     const extractedMonth = extractMonthAndYear(`${orderId} ${options?.notes || ""} ${options?.description || ""} ${options?.preferredMonth || ""}`);
     let targetMonthName = options?.preferredMonth || extractedMonth.month;
     let targetYearNum = options?.preferredYear || extractedMonth.year;
 
-    // If month not specified in text, check timestamp in orderId or paidAt
-    if (!targetMonthName) {
+    // Check if this is a multi-month payment (e.g. CART- with Rp 400.000 / Rp 600.000 covering 2+ SPP months)
+    const upperOrderIdForAlloc = (orderId || "").trim().toUpperCase();
+    const isCartOrderAlloc = upperOrderIdForAlloc.startsWith("CART-") || upperOrderIdForAlloc.startsWith("COLLECTIVE-CART-");
+    const studentUnpaidSppPreview = sppBills
+      .filter(b =>
+        !isManuallyWaivedSppBill(b) &&
+        (b.studentId === targetStudent.id || (targetStudent.nis && b.studentId === targetStudent.nis) || (targetStudent.nis && b.studentId === `std-${targetStudent.nis}`)) &&
+        (b.status === "unpaid" || b.status === "pending") &&
+        b.amount > 0
+      )
+      .sort((a, b) => {
+        const yearDiff = (a.year || 2026) - (b.year || 2026);
+        if (yearDiff !== 0) return yearDiff;
+        const idxA = ACADEMIC_MONTHS.indexOf(a.month);
+        const idxB = ACADEMIC_MONTHS.indexOf(b.month);
+        return (idxA === -1 ? 99 : idxA) - (idxB === -1 ? 99 : idxB);
+      });
+    const firstUnpaidSppAmt = studentUnpaidSppPreview[0]?.amount || 0;
+    const isMultiMonthSppPayment = Boolean(
+      !options?.preferredMonth &&
+      studentUnpaidSppPreview.length >= 2 &&
+      firstUnpaidSppAmt > 0 &&
+      remainingAmount >= (firstUnpaidSppAmt * 2) - 1000
+    );
+
+    // For multi-month CART orders (e.g. Rp 400.000 / Rp 600.000) without an explicit manual preferredMonth,
+    // never let a stale single-month description restrict allocation to just 1 month.
+    if (isCartOrderAlloc && isMultiMonthSppPayment) {
+      targetMonthName = undefined;
+      targetYearNum = undefined;
+    }
+
+    // If month not explicitly specified in text, ONLY infer single month from timestamp when this is a SINGLE-month payment (NOT a multi-month CART payment!)
+    if (!targetMonthName && !isMultiMonthSppPayment && !isCartOrderAlloc) {
       let candidateTimestamp: number | undefined;
       const trailingNumberMatch = orderId.match(/-(\d{10,13})$/);
       if (trailingNumberMatch) {

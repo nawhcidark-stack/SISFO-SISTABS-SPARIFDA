@@ -2875,8 +2875,17 @@ export default function WakaKurikulumPanel({
             ? normalizeSubject(subject)
             : (detailSubjectFilter !== 'all' ? detailSubjectFilter : (availableSubjects[0] || 'Matematika'));
 
-          const parsedPts = ptsStr !== '' && !isNaN(Number(ptsStr)) ? Number(ptsStr) : 0;
-          const parsedPas = pasStr !== '' && !isNaN(Number(pasStr)) ? Number(pasStr) : 0;
+          const cleanNumStr = (v: string) => {
+            const s = String(v ?? '').trim().replace(/^["']|["']$/g, '').trim();
+            if (!s || ['-', '–', '—', 'null', 'undefined'].includes(s.toLowerCase())) return '';
+            return /^\d+,\d+$/.test(s) ? s.replace(',', '.') : s;
+          };
+          const cleanPts = cleanNumStr(ptsStr);
+          const cleanPas = cleanNumStr(pasStr);
+          const parsedPts = cleanPts !== '' && !isNaN(Number(cleanPts)) ? Number(cleanPts) : undefined;
+          const parsedPas = cleanPas !== '' && !isNaN(Number(cleanPas)) ? Number(cleanPas) : undefined;
+
+          if (parsedPts === undefined && parsedPas === undefined) return;
 
           parsedRows.push({
             studentId: matchedStudent.id,
@@ -4704,8 +4713,8 @@ export default function WakaKurikulumPanel({
                         <td className="py-2 px-3 font-bold">{row.studentName}</td>
                         <td className="py-2 px-3 text-indigo-600 font-bold">{row.className}</td>
                         <td className="py-2 px-3">{row.subject}</td>
-                        <td className="py-2 px-3 text-center font-bold text-indigo-600">{row.pts}</td>
-                        <td className="py-2 px-3 text-center font-bold text-violet-600">{row.pas}</td>
+                        <td className="py-2 px-3 text-center font-bold text-indigo-600">{row.pts !== undefined ? row.pts : '-'}</td>
+                        <td className="py-2 px-3 text-center font-bold text-violet-600">{row.pas !== undefined ? row.pas : '-'}</td>
                       </tr>
                     ))}
                   </tbody>

@@ -7900,6 +7900,31 @@ async function startServer() {
 
       const existing = existingIdx !== -1 ? merdekaAssessments[existingIdx] : null;
 
+      const preserveEmpty = Boolean(item.preserveExistingOnEmpty || item.mergeMode === "preserve_existing");
+      const resolveTpField = (incoming: any, existingVal: any) => {
+        if (incoming === undefined || incoming === null) return existingVal;
+        const str = String(incoming).trim();
+        if (preserveEmpty && (str === "" || str === "-" || str === "–" || str === "—")) {
+          return existingVal;
+        }
+        return incoming;
+      };
+      const parseOptionalNum = (val: any): number | undefined => {
+        if (val === undefined || val === null) return undefined;
+        const str = String(val).trim();
+        if (str === "" || str === "-" || str === "–" || str === "—") return undefined;
+        const num = Number(str.replace(",", "."));
+        return isNaN(num) ? undefined : num;
+      };
+
+      const parsedKoku = parseOptionalNum(nilaiKokurikuler);
+      const parsedPts = parseOptionalNum(nilaiPts) ?? parseOptionalNum(nilaiSumatifLM);
+      const parsedPas = parseOptionalNum(nilaiPas) ?? parseOptionalNum(nilaiSAS);
+      const parsedTp1Legacy = parseOptionalNum(tp1Grade);
+      const parsedTp2Legacy = parseOptionalNum(tp2Grade);
+      const parsedTp3Legacy = parseOptionalNum(tp3Grade);
+      const parsedTp4Legacy = parseOptionalNum(tp4Grade);
+
       const assessmentItem: MerdekaAssessment = {
         id: existing ? existing.id : `ma-${Date.now()}-${Math.random().toString(36).substr(2, 4)}`,
         studentId,
@@ -7912,37 +7937,37 @@ async function startServer() {
 
         tp1Id: tp1Id || (existing ? existing.tp1Id : undefined),
         tp1Name: tp1Name || (existing ? existing.tp1Name : undefined),
-        tp1Tugas1: tp1Tugas1 !== undefined ? tp1Tugas1 : existing?.tp1Tugas1,
+        tp1Tugas1: resolveTpField(tp1Tugas1, existing?.tp1Tugas1),
         tp1Tugas2: undefined,
-        tp1Uh: tp1Uh !== undefined ? tp1Uh : existing?.tp1Uh,
+        tp1Uh: resolveTpField(tp1Uh, existing?.tp1Uh),
 
         tp2Id: tp2Id || (existing ? existing.tp2Id : undefined),
         tp2Name: tp2Name || (existing ? existing.tp2Name : undefined),
-        tp2Tugas1: tp2Tugas1 !== undefined ? tp2Tugas1 : existing?.tp2Tugas1,
+        tp2Tugas1: resolveTpField(tp2Tugas1, existing?.tp2Tugas1),
         tp2Tugas2: undefined,
-        tp2Uh: tp2Uh !== undefined ? tp2Uh : existing?.tp2Uh,
+        tp2Uh: resolveTpField(tp2Uh, existing?.tp2Uh),
 
         tp3Id: tp3Id || (existing ? existing.tp3Id : undefined),
         tp3Name: tp3Name || (existing ? existing.tp3Name : undefined),
-        tp3Tugas1: tp3Tugas1 !== undefined ? tp3Tugas1 : existing?.tp3Tugas1,
+        tp3Tugas1: resolveTpField(tp3Tugas1, existing?.tp3Tugas1),
         tp3Tugas2: undefined,
-        tp3Uh: tp3Uh !== undefined ? tp3Uh : existing?.tp3Uh,
+        tp3Uh: resolveTpField(tp3Uh, existing?.tp3Uh),
 
         tp4Id: tp4Id || (existing ? existing.tp4Id : undefined),
         tp4Name: tp4Name || (existing ? existing.tp4Name : undefined),
-        tp4Tugas1: tp4Tugas1 !== undefined ? tp4Tugas1 : existing?.tp4Tugas1,
+        tp4Tugas1: resolveTpField(tp4Tugas1, existing?.tp4Tugas1),
         tp4Tugas2: undefined,
-        tp4Uh: tp4Uh !== undefined ? tp4Uh : existing?.tp4Uh,
+        tp4Uh: resolveTpField(tp4Uh, existing?.tp4Uh),
 
-        nilaiKokurikuler: nilaiKokurikuler !== undefined ? Number(nilaiKokurikuler) : existing?.nilaiKokurikuler ?? 0,
-        nilaiPts: nilaiPts !== undefined ? Number(nilaiPts) : (nilaiSumatifLM !== undefined ? Number(nilaiSumatifLM) : (existing?.nilaiPts ?? 0)),
-        nilaiPas: nilaiPas !== undefined ? Number(nilaiPas) : (nilaiSAS !== undefined ? Number(nilaiSAS) : (existing?.nilaiPas ?? 0)),
+        nilaiKokurikuler: parsedKoku !== undefined ? parsedKoku : (existing?.nilaiKokurikuler ?? 0),
+        nilaiPts: parsedPts !== undefined ? parsedPts : (existing?.nilaiPts ?? 0),
+        nilaiPas: parsedPas !== undefined ? parsedPas : (existing?.nilaiPas ?? 0),
 
         // legacy compatibility
-        tp1Grade: tp1Grade !== undefined ? Number(tp1Grade) : existing?.tp1Grade,
-        tp2Grade: tp2Grade !== undefined ? Number(tp2Grade) : existing?.tp2Grade,
-        tp3Grade: tp3Grade !== undefined ? Number(tp3Grade) : existing?.tp3Grade,
-        tp4Grade: tp4Grade !== undefined ? Number(tp4Grade) : existing?.tp4Grade,
+        tp1Grade: parsedTp1Legacy !== undefined ? parsedTp1Legacy : existing?.tp1Grade,
+        tp2Grade: parsedTp2Legacy !== undefined ? parsedTp2Legacy : existing?.tp2Grade,
+        tp3Grade: parsedTp3Legacy !== undefined ? parsedTp3Legacy : existing?.tp3Grade,
+        tp4Grade: parsedTp4Legacy !== undefined ? parsedTp4Legacy : existing?.tp4Grade,
         deskripsiCapaian: deskripsiCapaian || existing?.deskripsiCapaian || "Telah menunjukkan kompetensi sesuai kriteria.",
 
         createdAt: existing ? existing.createdAt : new Date().toISOString()
@@ -9303,8 +9328,16 @@ async function startServer() {
         isSameAcademicYear(a.academicYear, year)
       );
 
-      const ptsVal = item.pts !== undefined && item.pts !== "" && !isNaN(Number(item.pts)) ? Number(item.pts) : undefined;
-      const pasVal = item.pas !== undefined && item.pas !== "" && !isNaN(Number(item.pas)) ? Number(item.pas) : undefined;
+      const parseImportScore = (val: any): number | undefined => {
+        if (val === undefined || val === null) return undefined;
+        const str = String(val).trim();
+        if (str === "" || str === "-" || str === "–" || str === "—") return undefined;
+        const num = Number(str.replace(",", "."));
+        return isNaN(num) ? undefined : num;
+      };
+      const ptsVal = parseImportScore(item.pts);
+      const pasVal = parseImportScore(item.pas);
+      if (ptsVal === undefined && pasVal === undefined) return;
 
       if (existingIdx !== -1) {
         if (ptsVal !== undefined) merdekaAssessments[existingIdx].nilaiPts = ptsVal;

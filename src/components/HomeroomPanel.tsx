@@ -25,6 +25,7 @@ import {
   setIdbCollection
 } from '../utils/instantDbCache';
 import { getIndonesianCalendarHoliday, CalendarHolidayInfo } from '../utils/indonesianHolidays';
+import { detectGradeHeaderMap, extractGradeFieldsFromRow, pickImportedGradeValue, isImportedGradeFilled, mergeNonEmptyGradeFields } from '../utils/gradeImportMerge';
 import { 
   Calendar, Check, AlertCircle, Save, Loader2, Users, ClipboardCheck, 
   Sparkles, LogOut, ArrowRight, ArrowLeft, BookOpen, AlertCircle as ErrorIcon,
@@ -2667,9 +2668,9 @@ export default function HomeroomPanel({
             if (draftObj && typeof draftObj === 'object') {
               gradingStudents.forEach(st => {
                 if (draftObj[st.id]) {
-                  fullGradeMap[st.id] = { ...fullGradeMap[st.id], ...draftObj[st.id] };
+                  fullGradeMap[st.id] = mergeNonEmptyGradeFields(fullGradeMap[st.id], draftObj[st.id]);
                   dirtyStudentsRef.current.add(st.id);
-                  if (draftObj[st.id].kokurikuler !== undefined) {
+                  if (draftObj[st.id].kokurikuler !== undefined && String(draftObj[st.id].kokurikuler).trim() !== '') {
                     initialMap[st.id] = String(draftObj[st.id].kokurikuler);
                   }
                 }
@@ -3075,6 +3076,7 @@ export default function HomeroomPanel({
         }
       }
 
+      const headerMap = headerIndex !== -1 ? detectGradeHeaderMap(matrix[headerIndex]) : null;
       const rowsToProcess = headerIndex !== -1 ? matrix.slice(headerIndex + 1) : matrix;
 
       rowsToProcess.forEach((rawRow) => {
@@ -3097,8 +3099,8 @@ export default function HomeroomPanel({
           shift = 1;
         }
 
-        const rawNis = cells[shift] || "";
-        const nameInput = cells[shift + 1] || "";
+        const rawNis = (headerMap?.nis !== undefined ? cells[headerMap.nis] : cells[shift]) || "";
+        const nameInput = (headerMap?.name !== undefined ? cells[headerMap.name] : cells[shift + 1]) || "";
 
         if (!rawNis && !nameInput) return;
 
@@ -3118,51 +3120,7 @@ export default function HomeroomPanel({
           return false;
         });
 
-        const gradeCells = cells.slice(shift + 2);
-
-        let tp1T1 = "", tp1Uh = "";
-        let tp2T1 = "", tp2Uh = "";
-        let tp3T1 = "", tp3Uh = "";
-        let tp4T1 = "", tp4Uh = "";
-        let kokurikuler = "";
-        let pts = "";
-        let pas = "";
-
-        if (gradeCells.length >= 13) {
-          // Format with Rata_TP: TP1_T, TP1_UH, TP2_T, TP2_UH, TP3_T, TP3_UH, TP4_T, TP4_UH, Rata_TP, Kokurikuler, PTS, PAS
-          tp1T1 = gradeCells[0] || ""; tp1Uh = gradeCells[1] || "";
-          tp2T1 = gradeCells[2] || ""; tp2Uh = gradeCells[3] || "";
-          tp3T1 = gradeCells[4] || ""; tp3Uh = gradeCells[5] || "";
-          tp4T1 = gradeCells[6] || ""; tp4Uh = gradeCells[7] || "";
-          kokurikuler = gradeCells[9] || "";
-          pts = gradeCells[10] || "";
-          pas = gradeCells[11] || "";
-        } else if (gradeCells.length >= 11) {
-          // Standard template: TP1_T, TP1_UH, TP2_T, TP2_UH, TP3_T, TP3_UH, TP4_T, TP4_UH, Kokurikuler, PTS, PAS
-          tp1T1 = gradeCells[0] || ""; tp1Uh = gradeCells[1] || "";
-          tp2T1 = gradeCells[2] || ""; tp2Uh = gradeCells[3] || "";
-          tp3T1 = gradeCells[4] || ""; tp3Uh = gradeCells[5] || "";
-          tp4T1 = gradeCells[6] || ""; tp4Uh = gradeCells[7] || "";
-          kokurikuler = gradeCells[8] || "";
-          pts = gradeCells[9] || "";
-          pas = gradeCells[10] || "";
-        } else if (gradeCells.length >= 8) {
-          // 8 TP cols only
-          tp1T1 = gradeCells[0] || ""; tp1Uh = gradeCells[1] || "";
-          tp2T1 = gradeCells[2] || ""; tp2Uh = gradeCells[3] || "";
-          tp3T1 = gradeCells[4] || ""; tp3Uh = gradeCells[5] || "";
-          tp4T1 = gradeCells[6] || ""; tp4Uh = gradeCells[7] || "";
-        } else if (gradeCells.length >= 4) {
-          tp1T1 = gradeCells[0] || ""; tp1Uh = gradeCells[0] || "";
-          tp2T1 = gradeCells[1] || ""; tp2Uh = gradeCells[1] || "";
-          tp3T1 = gradeCells[2] || ""; tp3Uh = gradeCells[2] || "";
-          tp4T1 = gradeCells[3] || ""; tp4Uh = gradeCells[3] || "";
-          pts = gradeCells[4] || "";
-          pas = gradeCells[5] || "";
-        } else {
-          tp1T1 = gradeCells[0] || ""; tp1Uh = gradeCells[0] || "";
-          tp2T1 = gradeCells[1] || ""; tp2Uh = gradeCells[1] || "";
-        }
+        const extracted = extractGradeFieldsFromRow(cells, shift, headerMap);
 
         parsedData.push({
           studentId: matched?.id,
@@ -3171,11 +3129,7 @@ export default function HomeroomPanel({
           nis: matched?.nis || rawNis || "-",
           className: matched?.class || "-",
           matched: !!matched,
-          tp1Tugas1: tp1T1, tp1Uh,
-          tp2Tugas1: tp2T1, tp2Uh,
-          tp3Tugas1: tp3T1, tp3Uh,
-          tp4Tugas1: tp4T1, tp4Uh,
-          kokurikuler, pts, pas
+          ...extracted
         });
       });
 
@@ -3237,13 +3191,13 @@ export default function HomeroomPanel({
       setExcelParseError("Silakan tempel data dari Excel atau unggah file terlebih dahulu.");
       return;
     }
-    const lines = excelPasteContent.trim().split(/\r?\n/).filter(l => l.trim().length > 0);
+    const lines = excelPasteContent.split(/\r?\n/).filter(l => l.trim().length > 0);
     const delimiter = lines[0]?.includes('\t') ? '\t' : (lines[0]?.includes(';') ? ';' : ',');
     const matrix = lines.map(line => line.split(delimiter));
     processMatrixRows(matrix);
   };
 
-  // Apply parsed items to gradeInputMap & kokurikulerScores
+  // Apply parsed items to gradeInputMap & kokurikulerScores (non-destructive merge)
   const applyHomeroomExcelImportToState = () => {
     const updatedMap = { ...gradeInputMap };
     const updatedKoku = { ...kokurikulerScores };
@@ -3251,28 +3205,62 @@ export default function HomeroomPanel({
 
     excelParsedPreview.forEach(item => {
       if (item.matched && item.studentId) {
-        dirtyStudentsRef.current.add(item.studentId);
-        updatedMap[item.studentId] = {
-          ...(updatedMap[item.studentId] || {}),
-          tp1Tugas1: item.tp1Tugas1 !== undefined ? String(item.tp1Tugas1) : "",
-          tp1Uh: item.tp1Uh !== undefined ? String(item.tp1Uh) : "",
+        const hasAnyImportedValue = [
+          item.tp1Tugas1, item.tp1Uh,
+          item.tp2Tugas1, item.tp2Uh,
+          item.tp3Tugas1, item.tp3Uh,
+          item.tp4Tugas1, item.tp4Uh,
+          item.kokurikuler, item.pts, item.pas
+        ].some(isImportedGradeFilled);
 
-          tp2Tugas1: item.tp2Tugas1 !== undefined ? String(item.tp2Tugas1) : "",
-          tp2Uh: item.tp2Uh !== undefined ? String(item.tp2Uh) : "",
+        if (!hasAnyImportedValue) return;
 
-          tp3Tugas1: item.tp3Tugas1 !== undefined ? String(item.tp3Tugas1) : "",
-          tp3Uh: item.tp3Uh !== undefined ? String(item.tp3Uh) : "",
+        const existingState = updatedMap[item.studentId] || ({} as any);
+        const existingDb = merdekaAssessments.find(a =>
+          a.studentId === item.studentId &&
+          isSameSubject(a.subject, selectedSubjectForGrading) &&
+          (a.semester || '').toLowerCase() === kokurikulerSemester.toLowerCase() &&
+          (a.academicYear || '').toLowerCase() === kokurikulerYear.toLowerCase()
+        );
 
-          tp4Tugas1: item.tp4Tugas1 !== undefined ? String(item.tp4Tugas1) : "",
-          tp4Uh: item.tp4Uh !== undefined ? String(item.tp4Uh) : "",
-
-          kokurikuler: item.kokurikuler !== undefined && item.kokurikuler !== "" ? String(item.kokurikuler) : (updatedMap[item.studentId]?.kokurikuler || "0"),
-          pts: item.pts !== undefined ? String(item.pts) : "",
-          pas: item.pas !== undefined ? String(item.pas) : ""
+        const existingVal = (stateVal: any, dbVal: any, dbFallback?: any) => {
+          if (stateVal !== undefined && stateVal !== null && String(stateVal).trim() !== '') return String(stateVal);
+          if (dbVal !== undefined && dbVal !== null && String(dbVal).trim() !== '') return String(dbVal);
+          if (dbFallback !== undefined && dbFallback !== null && String(dbFallback).trim() !== '') return String(dbFallback);
+          return '';
         };
 
-        if (item.kokurikuler !== undefined && item.kokurikuler !== "") {
-          updatedKoku[item.studentId] = String(item.kokurikuler);
+        const mergedKoku = pickImportedGradeValue(
+          item.kokurikuler,
+          existingVal(
+            existingState.kokurikuler,
+            updatedKoku[item.studentId],
+            existingDb?.nilaiKokurikuler && Number(existingDb.nilaiKokurikuler) > 0 ? existingDb.nilaiKokurikuler : ''
+          )
+        );
+
+        dirtyStudentsRef.current.add(item.studentId);
+        updatedMap[item.studentId] = {
+          ...existingState,
+          tp1Tugas1: pickImportedGradeValue(item.tp1Tugas1, existingVal(existingState.tp1Tugas1, existingDb?.tp1Tugas1, existingDb?.tp1Grade)),
+          tp1Uh: pickImportedGradeValue(item.tp1Uh, existingVal(existingState.tp1Uh, existingDb?.tp1Uh)),
+
+          tp2Tugas1: pickImportedGradeValue(item.tp2Tugas1, existingVal(existingState.tp2Tugas1, existingDb?.tp2Tugas1, existingDb?.tp2Grade)),
+          tp2Uh: pickImportedGradeValue(item.tp2Uh, existingVal(existingState.tp2Uh, existingDb?.tp2Uh)),
+
+          tp3Tugas1: pickImportedGradeValue(item.tp3Tugas1, existingVal(existingState.tp3Tugas1, existingDb?.tp3Tugas1, existingDb?.tp3Grade)),
+          tp3Uh: pickImportedGradeValue(item.tp3Uh, existingVal(existingState.tp3Uh, existingDb?.tp3Uh)),
+
+          tp4Tugas1: pickImportedGradeValue(item.tp4Tugas1, existingVal(existingState.tp4Tugas1, existingDb?.tp4Tugas1, existingDb?.tp4Grade)),
+          tp4Uh: pickImportedGradeValue(item.tp4Uh, existingVal(existingState.tp4Uh, existingDb?.tp4Uh)),
+
+          kokurikuler: mergedKoku || "0",
+          pts: pickImportedGradeValue(item.pts, existingVal(existingState.pts, existingDb?.nilaiPts && Number(existingDb.nilaiPts) > 0 ? existingDb.nilaiPts : '')),
+          pas: pickImportedGradeValue(item.pas, existingVal(existingState.pas, existingDb?.nilaiPas && Number(existingDb.nilaiPas) > 0 ? existingDb.nilaiPas : ''))
+        };
+
+        if (isImportedGradeFilled(item.kokurikuler)) {
+          updatedKoku[item.studentId] = pickImportedGradeValue(item.kokurikuler, updatedKoku[item.studentId]);
         }
 
         importCount++;
@@ -3291,7 +3279,7 @@ export default function HomeroomPanel({
     setExcelParsedPreview([]);
     setNotifMsg({
       type: 'success',
-      text: `🎉 Berhasil memuat & menerapkan nilai ${importCount} siswa dari Excel ke tabel penilaian!`
+      text: `🎉 Berhasil menerapkan nilai import untuk ${importCount} siswa ke tabel penilaian! Nilai lama pada kolom yang dikosongkan tetap aman dan tidak tertimpa.`
     });
     setShowSuccessCheck(true);
   };
@@ -11610,6 +11598,7 @@ Wassalamualaikum Wr. Wb.
                     </li>
                     <li>Isi nilai-nilai pada file Excel, lalu <strong>unggah berkas Excel (.xlsx / .xls)</strong> di bawah atau cukup <strong>blok & salin tabel nilai lalu tempel (Ctrl+V)</strong> ke kotak teks.</li>
                     <li>Sistem otomatis mendeteksi baris siswa dan mencocokkan data secara cerdas berdasar NIS atau Nama Siswa.</li>
+                    <li><strong>Mode Aman (Anti-Timpa):</strong> Kolom yang dikosongkan pada file import <strong>tidak akan menghapus</strong> nilai yang sudah terinput sebelumnya (hanya kolom yang terisi angka yang diperbarui).</li>
                   </ol>
                 </div>
 

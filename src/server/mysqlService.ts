@@ -1478,6 +1478,140 @@ CREATE TABLE IF NOT EXISTS \`extracurricular_grades\` (
   KEY \`idx_eks_grade_nis\` (\`nis\`, \`semester\`, \`academic_year\`),
   KEY \`idx_eks_grade_id_ekstra\` (\`id_ekstra\`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS \`shared_learning_objectives\` (
+  \`id\` VARCHAR(128) NOT NULL,
+  \`code\` VARCHAR(64) NOT NULL,
+  \`subject_id\` VARCHAR(64) DEFAULT '',
+  \`subject_name\` VARCHAR(150) NOT NULL,
+  \`grade_level\` VARCHAR(16) NOT NULL DEFAULT '7',
+  \`semester\` VARCHAR(32) NOT NULL DEFAULT 'Ganjil',
+  \`academic_year\` VARCHAR(32) NOT NULL DEFAULT '2026/2027',
+  \`tp_number\` INT NOT NULL DEFAULT 1,
+  \`title\` TEXT NOT NULL,
+  \`creator_id\` VARCHAR(64) DEFAULT NULL,
+  \`creator_name\` VARCHAR(150) DEFAULT 'Admin Kurikulum',
+  \`creator_role\` VARCHAR(100) DEFAULT 'Admin / Guru Pengampu',
+  \`status\` VARCHAR(32) DEFAULT 'Aktif',
+  \`revision_requests\` LONGTEXT DEFAULT NULL,
+  \`created_at\` VARCHAR(64) DEFAULT NULL,
+  \`updated_at\` VARCHAR(64) DEFAULT NULL,
+  PRIMARY KEY (\`id\`),
+  KEY \`idx_slo_code\` (\`code\`),
+  KEY \`idx_slo_scope\` (\`subject_name\`, \`grade_level\`, \`semester\`, \`academic_year\`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS \`correspondence_logs\` (
+  \`id\` VARCHAR(64) NOT NULL,
+  \`type\` VARCHAR(16) NOT NULL DEFAULT 'masuk',
+  \`agenda_number\` VARCHAR(100) DEFAULT '',
+  \`letter_number\` VARCHAR(150) NOT NULL DEFAULT '',
+  \`letter_date\` VARCHAR(32) NOT NULL DEFAULT '',
+  \`received_or_sent_date\` VARCHAR(32) NOT NULL DEFAULT '',
+  \`sender\` VARCHAR(255) NOT NULL DEFAULT '',
+  \`recipient\` VARCHAR(255) NOT NULL DEFAULT '',
+  \`subject\` TEXT NOT NULL,
+  \`category\` VARCHAR(64) DEFAULT 'Biasa',
+  \`attachment_count\` VARCHAR(64) DEFAULT '-',
+  \`summary\` TEXT DEFAULT NULL,
+  \`signatory\` VARCHAR(200) DEFAULT '',
+  \`disposition_to\` VARCHAR(255) DEFAULT '',
+  \`notes\` TEXT DEFAULT NULL,
+  \`status\` VARCHAR(64) DEFAULT 'Diterima',
+  \`created_at\` TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  \`updated_at\` TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  PRIMARY KEY (\`id\`),
+  KEY \`idx_type\` (\`type\`),
+  KEY \`idx_letter_date\` (\`letter_date\`),
+  KEY \`idx_received_or_sent_date\` (\`received_or_sent_date\`),
+  KEY \`idx_letter_number\` (\`letter_number\`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS \`online_exam_packets\` (
+  \`id\` VARCHAR(96) NOT NULL,
+  \`title\` VARCHAR(255) NOT NULL,
+  \`subject_id\` VARCHAR(96) NOT NULL,
+  \`subject_name\` VARCHAR(191) NOT NULL,
+  \`grade_level\` VARCHAR(16) NOT NULL DEFAULT '7',
+  \`target_classes_json\` LONGTEXT DEFAULT NULL,
+  \`semester\` VARCHAR(32) NOT NULL DEFAULT 'Genap',
+  \`academic_year\` VARCHAR(32) NOT NULL DEFAULT '2025/2026',
+  \`exam_category\` VARCHAR(32) NOT NULL DEFAULT 'SAS',
+  \`packet_purpose\` VARCHAR(32) NOT NULL DEFAULT 'bank_soal',
+  \`randomize_questions\` TINYINT(1) NOT NULL DEFAULT 1,
+  \`creator_id\` VARCHAR(96) NOT NULL,
+  \`creator_name\` VARCHAR(191) NOT NULL,
+  \`creator_role\` VARCHAR(64) NOT NULL DEFAULT 'Guru Mapel',
+  \`status\` VARCHAR(32) NOT NULL DEFAULT 'published',
+  \`questions_json\` LONGTEXT NOT NULL,
+  \`question_count\` INT NOT NULL DEFAULT 0,
+  \`created_at\` VARCHAR(64) DEFAULT NULL,
+  \`updated_at\` VARCHAR(64) DEFAULT NULL,
+  PRIMARY KEY (\`id\`),
+  INDEX \`idx_oep_subject\` (\`subject_id\`),
+  INDEX \`idx_oep_grade\` (\`grade_level\`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS \`online_exam_schedules\` (
+  \`id\` VARCHAR(96) NOT NULL,
+  \`packet_id\` VARCHAR(96) NOT NULL,
+  \`packet_title\` VARCHAR(255) NOT NULL,
+  \`subject_id\` VARCHAR(96) NOT NULL,
+  \`subject_name\` VARCHAR(191) NOT NULL,
+  \`grade_level\` VARCHAR(16) NOT NULL DEFAULT '7',
+  \`target_classes_json\` LONGTEXT DEFAULT NULL,
+  \`semester\` VARCHAR(32) NOT NULL DEFAULT 'Genap',
+  \`academic_year\` VARCHAR(32) NOT NULL DEFAULT '2025/2026',
+  \`exam_date\` VARCHAR(32) NOT NULL,
+  \`start_time_wib\` VARCHAR(16) NOT NULL,
+  \`end_time_wib\` VARCHAR(16) NOT NULL,
+  \`duration_minutes\` INT NOT NULL DEFAULT 90,
+  \`is_active\` TINYINT(1) NOT NULL DEFAULT 1,
+  \`token_code\` VARCHAR(32) DEFAULT NULL,
+  \`gps_lock_enabled\` TINYINT(1) NOT NULL DEFAULT 1,
+  \`school_latitude\` DOUBLE NOT NULL DEFAULT -7.9096,
+  \`school_longitude\` DOUBLE NOT NULL DEFAULT 110.2966,
+  \`school_radius_meters\` INT NOT NULL DEFAULT 150,
+  \`sick_student_default_radius_meters\` INT NOT NULL DEFAULT 15000,
+  \`sick_students_overrides_json\` LONGTEXT DEFAULT NULL,
+  \`scoring_config_json\` LONGTEXT DEFAULT NULL,
+  \`created_at\` VARCHAR(64) DEFAULT NULL,
+  \`updated_at\` VARCHAR(64) DEFAULT NULL,
+  PRIMARY KEY (\`id\`),
+  INDEX \`idx_oes_date\` (\`exam_date\`),
+  INDEX \`idx_oes_packet\` (\`packet_id\`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS \`online_exam_submissions\` (
+  \`id\` VARCHAR(128) NOT NULL,
+  \`schedule_id\` VARCHAR(96) NOT NULL,
+  \`packet_id\` VARCHAR(96) NOT NULL,
+  \`student_id\` VARCHAR(96) NOT NULL,
+  \`student_nis\` VARCHAR(64) DEFAULT NULL,
+  \`student_name\` VARCHAR(191) NOT NULL,
+  \`class_name\` VARCHAR(64) NOT NULL,
+  \`subject_id\` VARCHAR(96) NOT NULL,
+  \`subject_name\` VARCHAR(191) NOT NULL,
+  \`semester\` VARCHAR(32) NOT NULL DEFAULT 'Genap',
+  \`academic_year\` VARCHAR(32) NOT NULL DEFAULT '2025/2026',
+  \`status\` VARCHAR(32) NOT NULL DEFAULT 'in_progress',
+  \`started_at\` VARCHAR(64) DEFAULT NULL,
+  \`submitted_at\` VARCHAR(64) DEFAULT NULL,
+  \`gps_latitude\` DOUBLE DEFAULT NULL,
+  \`gps_longitude\` DOUBLE DEFAULT NULL,
+  \`gps_distance_meters\` DOUBLE DEFAULT NULL,
+  \`is_sick_home_mode\` TINYINT(1) NOT NULL DEFAULT 0,
+  \`answers_json\` LONGTEXT DEFAULT NULL,
+  \`question_scores_json\` LONGTEXT DEFAULT NULL,
+  \`raw_score\` DOUBLE NOT NULL DEFAULT 0,
+  \`max_raw_score\` DOUBLE NOT NULL DEFAULT 100,
+  \`final_score_sas\` DOUBLE NOT NULL DEFAULT 0,
+  \`synced_to_sas\` TINYINT(1) NOT NULL DEFAULT 0,
+  \`updated_at\` VARCHAR(64) DEFAULT NULL,
+  PRIMARY KEY (\`id\`),
+  INDEX \`idx_oesub_sched_student\` (\`schedule_id\`, \`student_id\`),
+  INDEX \`idx_oesub_student\` (\`student_id\`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 `;
 
 // Helper: Escape SQL string literals safely
@@ -1824,16 +1958,117 @@ ${COMPLETE_TABLES_SQL.trim()}
     }
   }
 
-  // 22. System Application Configs & Master Data
+  // 22. Curriculum Subjects (Master Mata Pelajaran)
+  const curriculumSubjects = snapshot.curriculumSubjects || [];
+  counts['curriculumSubjects'] = curriculumSubjects.length;
+  if (curriculumSubjects.length > 0) {
+    out += `\n-- Data Master Mata Pelajaran Kurikulum (${curriculumSubjects.length} baris)\n`;
+    for (const cs of curriculumSubjects) {
+      out += `INSERT INTO \`curriculum_subjects\` (\`id\`, \`code\`, \`name\`, \`category\`, \`kktp\`, \`tingkat\`, \`order_num\`, \`description\`, \`created_at\`, \`updated_at\`) VALUES (${sqlEscape(cs.id)}, ${sqlEscape(cs.code || '')}, ${sqlEscape(cs.name || '')}, ${sqlEscape(cs.category || 'Muatan Nasional')}, ${sqlEscape(Number(cs.kktp) || 75)}, ${sqlEscape(cs.tingkat || 'Semua Tingkat')}, ${sqlEscape(Number(cs.orderNum) || 0)}, ${sqlEscape(cs.description)}, ${sqlEscape(cs.createdAt)}, ${sqlEscape(cs.updatedAt)}) ON DUPLICATE KEY UPDATE \`code\`=VALUES(\`code\`), \`name\`=VALUES(\`name\`), \`category\`=VALUES(\`category\`), \`kktp\`=VALUES(\`kktp\`), \`tingkat\`=VALUES(\`tingkat\`), \`order_num\`=VALUES(\`order_num\`), \`description\`=VALUES(\`description\`), \`updated_at\`=VALUES(\`updated_at\`);\n`;
+    }
+  }
+
+  // 23. Curriculum TP Levels (Deskripsi TP Per Tingkat)
+  const curriculumTpDescriptions = snapshot.curriculumTpDescriptions || [];
+  counts['curriculumTpDescriptions'] = curriculumTpDescriptions.length;
+  if (curriculumTpDescriptions.length > 0) {
+    out += `\n-- Data Deskripsi TP Kurikulum (${curriculumTpDescriptions.length} baris)\n`;
+    for (const ctp of curriculumTpDescriptions) {
+      out += `INSERT INTO \`curriculum_tp_levels\` (\`id\`, \`grade_level\`, \`subject_id\`, \`subject_name\`, \`semester\`, \`academic_year\`, \`tp1_name\`, \`tp2_name\`, \`tp3_name\`, \`tp4_name\`, \`is_locked\`, \`filled_by\`, \`filled_by_role\`, \`filled_at\`, \`edited_by\`, \`edited_by_role\`, \`edited_at\`, \`edit_history\`, \`updated_at\`) VALUES (${sqlEscape(ctp.id)}, ${sqlEscape(String(ctp.gradeLevel || '7'))}, ${sqlEscape(ctp.subjectId)}, ${sqlEscape(ctp.subject || ctp.subjectName || '')}, ${sqlEscape(ctp.semester || 'Ganjil')}, ${sqlEscape(ctp.academicYear || '2026/2027')}, ${sqlEscape(ctp.tp1Name)}, ${sqlEscape(ctp.tp2Name)}, ${sqlEscape(ctp.tp3Name)}, ${sqlEscape(ctp.tp4Name)}, ${sqlEscape(ctp.isLocked === false ? 0 : 1)}, ${sqlEscape(ctp.filledBy)}, ${sqlEscape(ctp.filledByRole)}, ${sqlEscape(ctp.filledAt)}, ${sqlEscape(ctp.editedBy)}, ${sqlEscape(ctp.editedByRole)}, ${sqlEscape(ctp.editedAt)}, ${sqlEscape(ctp.editHistory ? (typeof ctp.editHistory === 'string' ? ctp.editHistory : JSON.stringify(ctp.editHistory)) : null)}, ${sqlEscape(ctp.updatedAt)}) ON DUPLICATE KEY UPDATE \`tp1_name\`=VALUES(\`tp1_name\`), \`tp2_name\`=VALUES(\`tp2_name\`), \`tp3_name\`=VALUES(\`tp3_name\`), \`tp4_name\`=VALUES(\`tp4_name\`), \`updated_at\`=VALUES(\`updated_at\`);\n`;
+    }
+  }
+
+  // 24. Shared Learning Objectives (Bank TP Bersama)
+  const sharedTps = snapshot.sharedLearningObjectives || [];
+  counts['sharedLearningObjectives'] = sharedTps.length;
+  if (sharedTps.length > 0) {
+    out += `\n-- Data Bank TP Bersama (${sharedTps.length} baris)\n`;
+    for (const slo of sharedTps) {
+      out += `INSERT INTO \`shared_learning_objectives\` (\`id\`, \`code\`, \`subject_id\`, \`subject_name\`, \`grade_level\`, \`semester\`, \`academic_year\`, \`tp_number\`, \`title\`, \`creator_id\`, \`creator_name\`, \`creator_role\`, \`status\`, \`revision_requests\`, \`created_at\`, \`updated_at\`) VALUES (${sqlEscape(slo.id)}, ${sqlEscape(slo.code || '')}, ${sqlEscape(slo.subjectId || '')}, ${sqlEscape(slo.subjectName || '')}, ${sqlEscape(String(slo.gradeLevel || '7'))}, ${sqlEscape(slo.semester || 'Ganjil')}, ${sqlEscape(slo.academicYear || '2026/2027')}, ${sqlEscape(Number(slo.tpNumber) || 1)}, ${sqlEscape(slo.title || '')}, ${sqlEscape(slo.creatorId)}, ${sqlEscape(slo.creatorName || 'Admin Kurikulum')}, ${sqlEscape(slo.creatorRole || 'Admin / Guru Pengampu')}, ${sqlEscape(slo.status || 'Aktif')}, ${sqlEscape(slo.revisionRequests ? (typeof slo.revisionRequests === 'string' ? slo.revisionRequests : JSON.stringify(slo.revisionRequests)) : null)}, ${sqlEscape(slo.createdAt)}, ${sqlEscape(slo.updatedAt)}) ON DUPLICATE KEY UPDATE \`title\`=VALUES(\`title\`), \`status\`=VALUES(\`status\`), \`revision_requests\`=VALUES(\`revision_requests\`), \`updated_at\`=VALUES(\`updated_at\`);\n`;
+    }
+  }
+
+  // 25. Guest Books (Buku Tamu Digital)
+  const guestBooks = snapshot.guestBooks || [];
+  counts['guestBooks'] = guestBooks.length;
+  if (guestBooks.length > 0) {
+    out += `\n-- Data Buku Tamu Digital (${guestBooks.length} baris)\n`;
+    for (const gb of guestBooks) {
+      out += `INSERT INTO \`guest_books\` (\`id\`, \`category\`, \`date\`, \`time\`, \`name\`, \`position\`, \`institution\`, \`purpose\`, \`phone\`, \`notes\`, \`supervisor_nip\`, \`coaching_subject\`, \`findings\`, \`recommendations\`, \`follow_up_status\`, \`follow_up_notes\`, \`signature\`, \`status\`) VALUES (${sqlEscape(gb.id)}, ${sqlEscape(gb.category || 'umum')}, ${sqlEscape(gb.date || '')}, ${sqlEscape(gb.time)}, ${sqlEscape(gb.name || '')}, ${sqlEscape(gb.position)}, ${sqlEscape(gb.institution || '')}, ${sqlEscape(gb.purpose || '')}, ${sqlEscape(gb.phone || '')}, ${sqlEscape(gb.notes)}, ${sqlEscape(gb.supervisorNip)}, ${sqlEscape(gb.coachingSubject)}, ${sqlEscape(gb.findings)}, ${sqlEscape(gb.recommendations)}, ${sqlEscape(gb.followUpStatus || 'Belum')}, ${sqlEscape(gb.followUpNotes)}, ${sqlEscape(gb.signature)}, ${sqlEscape(gb.status || 'Selesai')}) ON DUPLICATE KEY UPDATE \`name\`=VALUES(\`name\`), \`purpose\`=VALUES(\`purpose\`), \`status\`=VALUES(\`status\`), \`follow_up_status\`=VALUES(\`follow_up_status\`);\n`;
+    }
+  }
+
+  // 26. Correspondence Logs (Buku Agenda Surat Masuk & Keluar)
+  const correspondenceLogs = snapshot.correspondenceLogs || [];
+  counts['correspondenceLogs'] = correspondenceLogs.length;
+  if (correspondenceLogs.length > 0) {
+    out += `\n-- Data Buku Agenda Surat Masuk & Keluar (${correspondenceLogs.length} baris)\n`;
+    for (const cl of correspondenceLogs) {
+      out += `INSERT INTO \`correspondence_logs\` (\`id\`, \`type\`, \`agenda_number\`, \`letter_number\`, \`letter_date\`, \`received_or_sent_date\`, \`sender\`, \`recipient\`, \`subject\`, \`category\`, \`attachment_count\`, \`summary\`, \`signatory\`, \`disposition_to\`, \`notes\`, \`status\`) VALUES (${sqlEscape(cl.id)}, ${sqlEscape(cl.type || 'masuk')}, ${sqlEscape(cl.agendaNumber || '')}, ${sqlEscape(cl.letterNumber || '')}, ${sqlEscape(cl.letterDate || '')}, ${sqlEscape(cl.receivedOrSentDate || '')}, ${sqlEscape(cl.sender || '')}, ${sqlEscape(cl.recipient || '')}, ${sqlEscape(cl.subject || '')}, ${sqlEscape(cl.category || 'Biasa')}, ${sqlEscape(cl.attachmentCount || '-')}, ${sqlEscape(cl.summary)}, ${sqlEscape(cl.signatory || '')}, ${sqlEscape(cl.dispositionTo || '')}, ${sqlEscape(cl.notes)}, ${sqlEscape(cl.status || 'Diterima')}) ON DUPLICATE KEY UPDATE \`subject\`=VALUES(\`subject\`), \`status\`=VALUES(\`status\`), \`disposition_to\`=VALUES(\`disposition_to\`), \`notes\`=VALUES(\`notes\`);\n`;
+    }
+  }
+
+  // 27. Extracurricular Master
+  const extraMaster = snapshot.extracurricularMaster || [];
+  counts['extracurricularMaster'] = extraMaster.length;
+  if (extraMaster.length > 0) {
+    out += `\n-- Data Master Ekstrakurikuler (${extraMaster.length} baris)\n`;
+    for (const em of extraMaster) {
+      out += `INSERT INTO \`extracurricular_master\` (\`id_ekstra\`, \`nama_ekstra\`) VALUES (${sqlEscape(em.id_ekstra || em.id)}, ${sqlEscape(em.nama_ekstra || em.name || '')}) ON DUPLICATE KEY UPDATE \`nama_ekstra\`=VALUES(\`nama_ekstra\`);\n`;
+    }
+  }
+
+  // 28. Extracurricular Grades
+  const extraGrades = snapshot.extracurricularGrades || [];
+  counts['extracurricularGrades'] = extraGrades.length;
+  if (extraGrades.length > 0) {
+    out += `\n-- Data Nilai Ekstrakurikuler Rapor (${extraGrades.length} baris)\n`;
+    for (const eg of extraGrades) {
+      out += `INSERT INTO \`extracurricular_grades\` (\`id\`, \`student_id\`, \`nis\`, \`student_name\`, \`class_name\`, \`id_ekstra\`, \`nama_ekstra\`, \`predikat\`, \`keterangan\`, \`no_urut\`, \`semester\`, \`academic_year\`) VALUES (${sqlEscape(eg.id)}, ${sqlEscape(eg.student_id || eg.studentId || '')}, ${sqlEscape(eg.nis || '')}, ${sqlEscape(eg.student_name || eg.studentName || '')}, ${sqlEscape(eg.class_name || eg.className)}, ${sqlEscape(eg.id_ekstra || eg.idEkstra || '')}, ${sqlEscape(eg.nama_ekstra || eg.namaEkstra || '')}, ${sqlEscape(eg.predikat || '')}, ${sqlEscape(eg.keterangan || '')}, ${sqlEscape(Number(eg.no_urut || eg.noUrut) || 1)}, ${sqlEscape(eg.semester || 'Ganjil')}, ${sqlEscape(eg.academic_year || eg.academicYear || '2026/2027')}) ON DUPLICATE KEY UPDATE \`predikat\`=VALUES(\`predikat\`), \`keterangan\`=VALUES(\`keterangan\`), \`nama_ekstra\`=VALUES(\`nama_ekstra\`);\n`;
+    }
+  }
+
+  // 29. Online Exam Packets (Bank Soal CBT)
+  const examPackets = snapshot.onlineExamPackets || [];
+  counts['onlineExamPackets'] = examPackets.length;
+  if (examPackets.length > 0) {
+    out += `\n-- Data Paket & Bank Soal Ujian Online CBT (${examPackets.length} baris)\n`;
+    for (const p of examPackets) {
+      out += `INSERT INTO \`online_exam_packets\` (\`id\`, \`title\`, \`subject_id\`, \`subject_name\`, \`grade_level\`, \`target_classes_json\`, \`semester\`, \`academic_year\`, \`exam_category\`, \`packet_purpose\`, \`randomize_questions\`, \`creator_id\`, \`creator_name\`, \`creator_role\`, \`status\`, \`questions_json\`, \`question_count\`, \`created_at\`, \`updated_at\`) VALUES (${sqlEscape(p.id)}, ${sqlEscape(p.title || '')}, ${sqlEscape(p.subjectId || '')}, ${sqlEscape(p.subjectName || '')}, ${sqlEscape(String(p.gradeLevel || '7'))}, ${sqlEscape(JSON.stringify(p.targetClasses || []))}, ${sqlEscape(p.semester || 'Genap')}, ${sqlEscape(p.academicYear || '2025/2026')}, ${sqlEscape(p.examCategory || 'SAS')}, ${sqlEscape(p.packetPurpose || 'bank_soal')}, ${sqlEscape(p.randomizeQuestions === false ? 0 : 1)}, ${sqlEscape(p.creatorId || '')}, ${sqlEscape(p.creatorName || '')}, ${sqlEscape(p.creatorRole || 'Guru Mapel')}, ${sqlEscape(p.status || 'published')}, ${sqlEscape(JSON.stringify(p.questions || []))}, ${sqlEscape(Number(p.questionCount ?? (Array.isArray(p.questions) ? p.questions.length : 0)))}, ${sqlEscape(p.createdAt)}, ${sqlEscape(p.updatedAt)}) ON DUPLICATE KEY UPDATE \`title\`=VALUES(\`title\`), \`questions_json\`=VALUES(\`questions_json\`), \`question_count\`=VALUES(\`question_count\`), \`status\`=VALUES(\`status\`), \`updated_at\`=VALUES(\`updated_at\`);\n`;
+    }
+  }
+
+  // 30. Online Exam Schedules (Jadwal Ujian Online CBT)
+  const examSchedules = snapshot.onlineExamSchedules || [];
+  counts['onlineExamSchedules'] = examSchedules.length;
+  if (examSchedules.length > 0) {
+    out += `\n-- Data Jadwal Ujian Online CBT (${examSchedules.length} baris)\n`;
+    for (const sc of examSchedules) {
+      out += `INSERT INTO \`online_exam_schedules\` (\`id\`, \`packet_id\`, \`packet_title\`, \`subject_id\`, \`subject_name\`, \`grade_level\`, \`target_classes_json\`, \`semester\`, \`academic_year\`, \`exam_date\`, \`start_time_wib\`, \`end_time_wib\`, \`duration_minutes\`, \`is_active\`, \`token_code\`, \`gps_lock_enabled\`, \`school_latitude\`, \`school_longitude\`, \`school_radius_meters\`, \`sick_student_default_radius_meters\`, \`sick_students_overrides_json\`, \`scoring_config_json\`, \`created_at\`, \`updated_at\`) VALUES (${sqlEscape(sc.id)}, ${sqlEscape(sc.packetId || '')}, ${sqlEscape(sc.packetTitle || '')}, ${sqlEscape(sc.subjectId || '')}, ${sqlEscape(sc.subjectName || '')}, ${sqlEscape(String(sc.gradeLevel || '7'))}, ${sqlEscape(JSON.stringify(sc.targetClasses || []))}, ${sqlEscape(sc.semester || 'Genap')}, ${sqlEscape(sc.academicYear || '2025/2026')}, ${sqlEscape(sc.examDate || '')}, ${sqlEscape(sc.startTimeWib || '07:30')}, ${sqlEscape(sc.endTimeWib || '09:00')}, ${sqlEscape(Number(sc.durationMinutes) || 90)}, ${sqlEscape(sc.isActive === false ? 0 : 1)}, ${sqlEscape(sc.tokenCode)}, ${sqlEscape(sc.gpsLockEnabled === false ? 0 : 1)}, ${sqlEscape(Number(sc.schoolLatitude) || -7.9096)}, ${sqlEscape(Number(sc.schoolLongitude) || 110.2966)}, ${sqlEscape(Number(sc.schoolRadiusMeters) || 150)}, ${sqlEscape(Number(sc.sickStudentDefaultRadiusMeters) || 15000)}, ${sqlEscape(JSON.stringify(sc.sickStudentOverrides || []))}, ${sqlEscape(JSON.stringify(sc.scoringConfig || {}))}, ${sqlEscape(sc.createdAt)}, ${sqlEscape(sc.updatedAt)}) ON DUPLICATE KEY UPDATE \`is_active\`=VALUES(\`is_active\`), \`token_code\`=VALUES(\`token_code\`), \`exam_date\`=VALUES(\`exam_date\`), \`updated_at\`=VALUES(\`updated_at\`);\n`;
+    }
+  }
+
+  // 31. Online Exam Submissions (Hasil & Jawaban Ujian Online Siswa)
+  const examSubmissions = snapshot.onlineExamSubmissions || [];
+  counts['onlineExamSubmissions'] = examSubmissions.length;
+  if (examSubmissions.length > 0) {
+    out += `\n-- Data Jawaban & Nilai Ujian Online Siswa CBT (${examSubmissions.length} baris)\n`;
+    for (const sub of examSubmissions) {
+      out += `INSERT INTO \`online_exam_submissions\` (\`id\`, \`schedule_id\`, \`packet_id\`, \`student_id\`, \`student_nis\`, \`student_name\`, \`class_name\`, \`subject_id\`, \`subject_name\`, \`semester\`, \`academic_year\`, \`status\`, \`started_at\`, \`submitted_at\`, \`gps_latitude\`, \`gps_longitude\`, \`gps_distance_meters\`, \`is_sick_home_mode\`, \`answers_json\`, \`question_scores_json\`, \`raw_score\`, \`max_raw_score\`, \`final_score_sas\`, \`synced_to_sas\`, \`updated_at\`) VALUES (${sqlEscape(sub.id)}, ${sqlEscape(sub.scheduleId || '')}, ${sqlEscape(sub.packetId || '')}, ${sqlEscape(sub.studentId || '')}, ${sqlEscape(sub.studentNis)}, ${sqlEscape(sub.studentName || '')}, ${sqlEscape(sub.className || '')}, ${sqlEscape(sub.subjectId || '')}, ${sqlEscape(sub.subjectName || '')}, ${sqlEscape(sub.semester || 'Genap')}, ${sqlEscape(sub.academicYear || '2025/2026')}, ${sqlEscape(sub.status || 'submitted')}, ${sqlEscape(sub.startedAt)}, ${sqlEscape(sub.submittedAt)}, ${sqlEscape(sub.gpsLatitude)}, ${sqlEscape(sub.gpsLongitude)}, ${sqlEscape(sub.gpsDistanceMeters)}, ${sqlEscape(sub.isSickHomeMode ? 1 : 0)}, ${sqlEscape(JSON.stringify(sub.answers || {}))}, ${sqlEscape(JSON.stringify(sub.questionScores || {}))}, ${sqlEscape(Number(sub.rawScore) || 0)}, ${sqlEscape(Number(sub.maxRawScore) || 100)}, ${sqlEscape(Number(sub.finalScoreSas) || 0)}, ${sqlEscape(sub.syncedToSas ? 1 : 0)}, ${sqlEscape(sub.updatedAt)}) ON DUPLICATE KEY UPDATE \`status\`=VALUES(\`status\`), \`answers_json\`=VALUES(\`answers_json\`), \`question_scores_json\`=VALUES(\`question_scores_json\`), \`raw_score\`=VALUES(\`raw_score\`), \`final_score_sas\`=VALUES(\`final_score_sas\`), \`synced_to_sas\`=VALUES(\`synced_to_sas\`), \`updated_at\`=VALUES(\`updated_at\`);\n`;
+    }
+  }
+
+  // 32. System Application Configs & Master Data (termasuk Rapor Semester & Koperasi)
   const configKeys = [
     'schoolIdentity', 'sppRates', 'salaryConfig', 'midtransConfig',
     'whatsappConfig', 'treasurerConfig', 'principalConfig', 'sarprasConfig',
-    'bkConfig', 'curriculumConfig', 'adminConfig', 'spmbConfig', 'reportReleaseConfig', 'backupConfig'
+    'bkConfig', 'curriculumConfig', 'adminConfig', 'spmbConfig', 'reportReleaseConfig', 'backupConfig',
+    'raporSemesterData', 'koperasiProducts', 'koperasiSales', 'koperasiRestockHistory'
   ];
 
   out += `\n-- Data Konfigurasi Master & Pengaturan Aplikasi (INSERT IGNORE agar pengaturan yang sudah disimpan di MySQL tidak pernah tertimpa)\n`;
   for (const key of configKeys) {
-    if (snapshot[key]) {
+    if (snapshot[key] !== undefined && snapshot[key] !== null) {
       out += `INSERT IGNORE INTO \`app_configs\` (\`id\`, \`data\`) VALUES (${sqlEscape(key)}, ${sqlEscape(snapshot[key])});\n`;
     }
   }
@@ -1880,7 +2115,8 @@ export async function syncDataToMysql(appState: any): Promise<MysqlSyncResult> {
     const configKeys = [
       'schoolIdentity', 'sppRates', 'salaryConfig', 'midtransConfig',
       'whatsappConfig', 'treasurerConfig', 'principalConfig', 'sarprasConfig',
-      'bkConfig', 'curriculumConfig', 'adminConfig', 'spmbConfig', 'backupConfig', 'reportReleaseConfig'
+      'bkConfig', 'curriculumConfig', 'adminConfig', 'spmbConfig', 'backupConfig', 'reportReleaseConfig',
+      'raporSemesterData', 'koperasiProducts', 'koperasiSales', 'koperasiRestockHistory'
     ];
     const configsSynced = configKeys.filter(k => appState[k] !== undefined).length;
     const totalRows = studentsSynced + transactionsSynced + sppSynced + salariesSynced + savingsSynced + miscSynced + configsSynced;
@@ -1899,7 +2135,7 @@ export async function syncDataToMysql(appState: any): Promise<MysqlSyncResult> {
 
     return {
       success: true,
-      message: `Sinkronisasi lengkap (26+ tabel & konfigurasi master) ke MySQL database "${currentConfig.database}" berhasil selesai dalam ${durationMs}ms!`,
+      message: `Sinkronisasi lengkap (35+ tabel & konfigurasi master) ke MySQL database "${currentConfig.database}" berhasil selesai dalam ${durationMs}ms!`,
       syncedAt: nowIso,
       stats: {
         students: studentsSynced,
@@ -7619,3 +7855,266 @@ export async function deleteCorrespondenceLogFromMysql(id: string): Promise<{ su
     if (connection) connection.release();
   }
 }
+
+// ==========================================================
+// FULL & MERGE RESTORE FOR SUPPLEMENTAL MYSQL TABLES
+// (Kurikulum, Bank TP, Buku Tamu, Surat Menyurat, Ekskul, Ujian Online CBT)
+// ==========================================================
+export async function restoreSupplementalTablesToMysql(
+  snapshot: any,
+  mode: 'replace' | 'merge' = 'replace'
+): Promise<{ success: boolean; added: Record<string, number>; synced: Record<string, number>; error?: string }> {
+  const added: Record<string, number> = {};
+  const synced: Record<string, number> = {};
+  if (!snapshot || typeof snapshot !== 'object') {
+    return { success: true, added, synced };
+  }
+
+  const pool = createPool();
+  let connection: mysql.PoolConnection | null = null;
+  const isMerge = mode === 'merge';
+  const insertVerb = isMerge ? 'INSERT IGNORE INTO' : 'INSERT INTO';
+
+  try {
+    connection = await pool.getConnection();
+
+    // 1. Curriculum Subjects
+    if (Array.isArray(snapshot.curriculumSubjects) && snapshot.curriculumSubjects.length > 0) {
+      let count = 0;
+      for (const cs of snapshot.curriculumSubjects) {
+        if (!cs || !cs.id) continue;
+        const sql = isMerge
+          ? `${insertVerb} \`curriculum_subjects\` (\`id\`, \`code\`, \`name\`, \`category\`, \`kktp\`, \`tingkat\`, \`order_num\`, \`description\`, \`created_at\`, \`updated_at\`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          : `${insertVerb} \`curriculum_subjects\` (\`id\`, \`code\`, \`name\`, \`category\`, \`kktp\`, \`tingkat\`, \`order_num\`, \`description\`, \`created_at\`, \`updated_at\`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON DUPLICATE KEY UPDATE \`code\`=VALUES(\`code\`), \`name\`=VALUES(\`name\`), \`category\`=VALUES(\`category\`), \`kktp\`=VALUES(\`kktp\`), \`tingkat\`=VALUES(\`tingkat\`), \`order_num\`=VALUES(\`order_num\`), \`description\`=VALUES(\`description\`), \`updated_at\`=VALUES(\`updated_at\`)`;
+        const [r]: any = await connection.query(sql, [
+          String(cs.id), String(cs.code || ''), String(cs.name || ''), String(cs.category || 'Muatan Nasional'),
+          Number(cs.kktp) || 75, String(cs.tingkat || 'Semua Tingkat'), Number(cs.orderNum) || 0,
+          cs.description ?? null, cs.createdAt ?? null, cs.updatedAt ?? null
+        ]);
+        if ((r?.affectedRows || 0) > 0) count++;
+      }
+      if (isMerge && count > 0) added.curriculumSubjects = count;
+      synced.curriculumSubjects = snapshot.curriculumSubjects.length;
+    }
+
+    // 2. Curriculum TP Levels
+    if (Array.isArray(snapshot.curriculumTpDescriptions) && snapshot.curriculumTpDescriptions.length > 0) {
+      let count = 0;
+      for (const ctp of snapshot.curriculumTpDescriptions) {
+        if (!ctp || !ctp.id) continue;
+        const sql = isMerge
+          ? `${insertVerb} \`curriculum_tp_levels\` (\`id\`, \`grade_level\`, \`subject_id\`, \`subject_name\`, \`semester\`, \`academic_year\`, \`tp1_name\`, \`tp2_name\`, \`tp3_name\`, \`tp4_name\`, \`is_locked\`, \`filled_by\`, \`filled_by_role\`, \`filled_at\`, \`edited_by\`, \`edited_by_role\`, \`edited_at\`, \`edit_history\`, \`updated_at\`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          : `${insertVerb} \`curriculum_tp_levels\` (\`id\`, \`grade_level\`, \`subject_id\`, \`subject_name\`, \`semester\`, \`academic_year\`, \`tp1_name\`, \`tp2_name\`, \`tp3_name\`, \`tp4_name\`, \`is_locked\`, \`filled_by\`, \`filled_by_role\`, \`filled_at\`, \`edited_by\`, \`edited_by_role\`, \`edited_at\`, \`edit_history\`, \`updated_at\`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON DUPLICATE KEY UPDATE \`tp1_name\`=VALUES(\`tp1_name\`), \`tp2_name\`=VALUES(\`tp2_name\`), \`tp3_name\`=VALUES(\`tp3_name\`), \`tp4_name\`=VALUES(\`tp4_name\`), \`updated_at\`=VALUES(\`updated_at\`)`;
+        const [r]: any = await connection.query(sql, [
+          String(ctp.id), String(ctp.gradeLevel || '7'), ctp.subjectId ?? null, String(ctp.subject || ctp.subjectName || ''),
+          String(ctp.semester || 'Ganjil'), String(ctp.academicYear || '2026/2027'),
+          ctp.tp1Name ?? null, ctp.tp2Name ?? null, ctp.tp3Name ?? null, ctp.tp4Name ?? null,
+          ctp.isLocked === false ? 0 : 1, ctp.filledBy ?? null, ctp.filledByRole ?? null, ctp.filledAt ?? null,
+          ctp.editedBy ?? null, ctp.editedByRole ?? null, ctp.editedAt ?? null,
+          ctp.editHistory ? (typeof ctp.editHistory === 'string' ? ctp.editHistory : JSON.stringify(ctp.editHistory)) : null,
+          ctp.updatedAt ?? null
+        ]);
+        if ((r?.affectedRows || 0) > 0) count++;
+      }
+      if (isMerge && count > 0) added.curriculumTpDescriptions = count;
+      synced.curriculumTpDescriptions = snapshot.curriculumTpDescriptions.length;
+    }
+
+    // 3. Shared Learning Objectives (Bank TP Bersama)
+    if (Array.isArray(snapshot.sharedLearningObjectives) && snapshot.sharedLearningObjectives.length > 0) {
+      let count = 0;
+      for (const slo of snapshot.sharedLearningObjectives) {
+        if (!slo || !slo.id) continue;
+        const sql = isMerge
+          ? `${insertVerb} \`shared_learning_objectives\` (\`id\`, \`code\`, \`subject_id\`, \`subject_name\`, \`grade_level\`, \`semester\`, \`academic_year\`, \`tp_number\`, \`title\`, \`creator_id\`, \`creator_name\`, \`creator_role\`, \`status\`, \`revision_requests\`, \`created_at\`, \`updated_at\`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          : `${insertVerb} \`shared_learning_objectives\` (\`id\`, \`code\`, \`subject_id\`, \`subject_name\`, \`grade_level\`, \`semester\`, \`academic_year\`, \`tp_number\`, \`title\`, \`creator_id\`, \`creator_name\`, \`creator_role\`, \`status\`, \`revision_requests\`, \`created_at\`, \`updated_at\`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON DUPLICATE KEY UPDATE \`title\`=VALUES(\`title\`), \`status\`=VALUES(\`status\`), \`revision_requests\`=VALUES(\`revision_requests\`), \`updated_at\`=VALUES(\`updated_at\`)`;
+        const [r]: any = await connection.query(sql, [
+          String(slo.id), String(slo.code || ''), String(slo.subjectId || ''), String(slo.subjectName || ''),
+          String(slo.gradeLevel || '7'), String(slo.semester || 'Ganjil'), String(slo.academicYear || '2026/2027'),
+          Number(slo.tpNumber) || 1, String(slo.title || ''), slo.creatorId ?? null,
+          String(slo.creatorName || 'Admin Kurikulum'), String(slo.creatorRole || 'Admin / Guru Pengampu'),
+          String(slo.status || 'Aktif'),
+          slo.revisionRequests ? (typeof slo.revisionRequests === 'string' ? slo.revisionRequests : JSON.stringify(slo.revisionRequests)) : null,
+          slo.createdAt ?? null, slo.updatedAt ?? null
+        ]);
+        if ((r?.affectedRows || 0) > 0) count++;
+      }
+      if (isMerge && count > 0) added.sharedLearningObjectives = count;
+      synced.sharedLearningObjectives = snapshot.sharedLearningObjectives.length;
+    }
+
+    // 4. Guest Books (Buku Tamu Digital)
+    if (Array.isArray(snapshot.guestBooks) && snapshot.guestBooks.length > 0) {
+      await ensureGuestBooksTableExists();
+      let count = 0;
+      for (const gb of snapshot.guestBooks) {
+        if (!gb || !gb.id) continue;
+        const sql = isMerge
+          ? `${insertVerb} \`guest_books\` (\`id\`, \`category\`, \`date\`, \`time\`, \`name\`, \`position\`, \`institution\`, \`purpose\`, \`phone\`, \`notes\`, \`supervisor_nip\`, \`coaching_subject\`, \`findings\`, \`recommendations\`, \`follow_up_status\`, \`follow_up_notes\`, \`signature\`, \`status\`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          : `${insertVerb} \`guest_books\` (\`id\`, \`category\`, \`date\`, \`time\`, \`name\`, \`position\`, \`institution\`, \`purpose\`, \`phone\`, \`notes\`, \`supervisor_nip\`, \`coaching_subject\`, \`findings\`, \`recommendations\`, \`follow_up_status\`, \`follow_up_notes\`, \`signature\`, \`status\`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON DUPLICATE KEY UPDATE \`name\`=VALUES(\`name\`), \`purpose\`=VALUES(\`purpose\`), \`status\`=VALUES(\`status\`), \`follow_up_status\`=VALUES(\`follow_up_status\`), \`follow_up_notes\`=VALUES(\`follow_up_notes\`)`;
+        const [r]: any = await connection.query(sql, [
+          String(gb.id), String(gb.category || 'umum'), String(gb.date || ''), gb.time ?? null,
+          String(gb.name || ''), gb.position ?? null, String(gb.institution || ''), String(gb.purpose || ''),
+          String(gb.phone || ''), gb.notes ?? null, gb.supervisorNip ?? null, gb.coachingSubject ?? null,
+          gb.findings ?? null, gb.recommendations ?? null, String(gb.followUpStatus || 'Belum'),
+          gb.followUpNotes ?? null, gb.signature ?? null, String(gb.status || 'Selesai')
+        ]);
+        if ((r?.affectedRows || 0) > 0) count++;
+      }
+      if (isMerge && count > 0) added.guestBooks = count;
+      synced.guestBooks = snapshot.guestBooks.length;
+    }
+
+    // 5. Correspondence Logs (Surat Menyurat)
+    if (Array.isArray(snapshot.correspondenceLogs) && snapshot.correspondenceLogs.length > 0) {
+      await ensureCorrespondenceLogsTableExists();
+      let count = 0;
+      for (const cl of snapshot.correspondenceLogs) {
+        if (!cl || !cl.id) continue;
+        const sql = isMerge
+          ? `${insertVerb} \`correspondence_logs\` (\`id\`, \`type\`, \`agenda_number\`, \`letter_number\`, \`letter_date\`, \`received_or_sent_date\`, \`sender\`, \`recipient\`, \`subject\`, \`category\`, \`attachment_count\`, \`summary\`, \`signatory\`, \`disposition_to\`, \`notes\`, \`status\`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          : `${insertVerb} \`correspondence_logs\` (\`id\`, \`type\`, \`agenda_number\`, \`letter_number\`, \`letter_date\`, \`received_or_sent_date\`, \`sender\`, \`recipient\`, \`subject\`, \`category\`, \`attachment_count\`, \`summary\`, \`signatory\`, \`disposition_to\`, \`notes\`, \`status\`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON DUPLICATE KEY UPDATE \`subject\`=VALUES(\`subject\`), \`status\`=VALUES(\`status\`), \`disposition_to\`=VALUES(\`disposition_to\`), \`notes\`=VALUES(\`notes\`)`;
+        const [r]: any = await connection.query(sql, [
+          String(cl.id), String(cl.type || 'masuk'), String(cl.agendaNumber || ''), String(cl.letterNumber || ''),
+          String(cl.letterDate || ''), String(cl.receivedOrSentDate || ''), String(cl.sender || ''), String(cl.recipient || ''),
+          String(cl.subject || ''), String(cl.category || 'Biasa'), String(cl.attachmentCount || '-'),
+          cl.summary ?? null, String(cl.signatory || ''), String(cl.dispositionTo || ''),
+          cl.notes ?? null, String(cl.status || 'Diterima')
+        ]);
+        if ((r?.affectedRows || 0) > 0) count++;
+      }
+      if (isMerge && count > 0) added.correspondenceLogs = count;
+      synced.correspondenceLogs = snapshot.correspondenceLogs.length;
+    }
+
+    // 6. Extracurricular Master & Grades
+    if (
+      (Array.isArray(snapshot.extracurricularMaster) && snapshot.extracurricularMaster.length > 0) ||
+      (Array.isArray(snapshot.extracurricularGrades) && snapshot.extracurricularGrades.length > 0)
+    ) {
+      await ensureExtracurricularTablesExist(connection);
+
+      if (Array.isArray(snapshot.extracurricularMaster) && snapshot.extracurricularMaster.length > 0) {
+        let count = 0;
+        for (const em of snapshot.extracurricularMaster) {
+          const idEkstra = String(em?.id_ekstra || em?.id || '').trim();
+          if (!idEkstra) continue;
+          const sql = isMerge
+            ? `${insertVerb} \`extracurricular_master\` (\`id_ekstra\`, \`nama_ekstra\`) VALUES (?, ?)`
+            : `${insertVerb} \`extracurricular_master\` (\`id_ekstra\`, \`nama_ekstra\`) VALUES (?, ?) ON DUPLICATE KEY UPDATE \`nama_ekstra\`=VALUES(\`nama_ekstra\`)`;
+          const [r]: any = await connection.query(sql, [idEkstra, String(em.nama_ekstra || em.name || '')]);
+          if ((r?.affectedRows || 0) > 0) count++;
+        }
+        if (isMerge && count > 0) added.extracurricularMaster = count;
+        synced.extracurricularMaster = snapshot.extracurricularMaster.length;
+      }
+
+      if (Array.isArray(snapshot.extracurricularGrades) && snapshot.extracurricularGrades.length > 0) {
+        let count = 0;
+        for (const eg of snapshot.extracurricularGrades) {
+          if (!eg || !eg.id) continue;
+          const sql = isMerge
+            ? `${insertVerb} \`extracurricular_grades\` (\`id\`, \`student_id\`, \`nis\`, \`student_name\`, \`class_name\`, \`id_ekstra\`, \`nama_ekstra\`, \`predikat\`, \`keterangan\`, \`no_urut\`, \`semester\`, \`academic_year\`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+            : `${insertVerb} \`extracurricular_grades\` (\`id\`, \`student_id\`, \`nis\`, \`student_name\`, \`class_name\`, \`id_ekstra\`, \`nama_ekstra\`, \`predikat\`, \`keterangan\`, \`no_urut\`, \`semester\`, \`academic_year\`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON DUPLICATE KEY UPDATE \`predikat\`=VALUES(\`predikat\`), \`keterangan\`=VALUES(\`keterangan\`), \`nama_ekstra\`=VALUES(\`nama_ekstra\`)`;
+          const [r]: any = await connection.query(sql, [
+            String(eg.id), String(eg.student_id || eg.studentId || ''), String(eg.nis || ''),
+            String(eg.student_name || eg.studentName || ''), eg.class_name || eg.className || null,
+            String(eg.id_ekstra || eg.idEkstra || ''), String(eg.nama_ekstra || eg.namaEkstra || ''),
+            String(eg.predikat || ''), String(eg.keterangan || ''), Number(eg.no_urut || eg.noUrut) || 1,
+            String(eg.semester || 'Ganjil'), String(eg.academic_year || eg.academicYear || '2026/2027')
+          ]);
+          if ((r?.affectedRows || 0) > 0) count++;
+        }
+        if (isMerge && count > 0) added.extracurricularGrades = count;
+        synced.extracurricularGrades = snapshot.extracurricularGrades.length;
+      }
+    }
+
+    // 7. Online Exam (CBT): Packets, Schedules, Submissions
+    if (
+      (Array.isArray(snapshot.onlineExamPackets) && snapshot.onlineExamPackets.length > 0) ||
+      (Array.isArray(snapshot.onlineExamSchedules) && snapshot.onlineExamSchedules.length > 0) ||
+      (Array.isArray(snapshot.onlineExamSubmissions) && snapshot.onlineExamSubmissions.length > 0)
+    ) {
+      await ensureOnlineExamTablesReady(connection);
+
+      if (Array.isArray(snapshot.onlineExamPackets) && snapshot.onlineExamPackets.length > 0) {
+        let count = 0;
+        for (const p of snapshot.onlineExamPackets) {
+          if (!p || !p.id) continue;
+          const sql = isMerge
+            ? `${insertVerb} \`online_exam_packets\` (\`id\`, \`title\`, \`subject_id\`, \`subject_name\`, \`grade_level\`, \`target_classes_json\`, \`semester\`, \`academic_year\`, \`exam_category\`, \`packet_purpose\`, \`randomize_questions\`, \`creator_id\`, \`creator_name\`, \`creator_role\`, \`status\`, \`questions_json\`, \`question_count\`, \`created_at\`, \`updated_at\`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+            : `${insertVerb} \`online_exam_packets\` (\`id\`, \`title\`, \`subject_id\`, \`subject_name\`, \`grade_level\`, \`target_classes_json\`, \`semester\`, \`academic_year\`, \`exam_category\`, \`packet_purpose\`, \`randomize_questions\`, \`creator_id\`, \`creator_name\`, \`creator_role\`, \`status\`, \`questions_json\`, \`question_count\`, \`created_at\`, \`updated_at\`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON DUPLICATE KEY UPDATE \`title\`=VALUES(\`title\`), \`questions_json\`=VALUES(\`questions_json\`), \`question_count\`=VALUES(\`question_count\`), \`status\`=VALUES(\`status\`), \`updated_at\`=VALUES(\`updated_at\`)`;
+          const [r]: any = await connection.query(sql, [
+            String(p.id), String(p.title || ''), String(p.subjectId || ''), String(p.subjectName || ''),
+            String(p.gradeLevel || '7'), JSON.stringify(p.targetClasses || []), String(p.semester || 'Genap'),
+            String(p.academicYear || '2025/2026'), String(p.examCategory || 'SAS'), String(p.packetPurpose || 'bank_soal'),
+            p.randomizeQuestions === false ? 0 : 1, String(p.creatorId || ''), String(p.creatorName || ''),
+            String(p.creatorRole || 'Guru Mapel'), String(p.status || 'published'),
+            JSON.stringify(p.questions || []), Number(p.questionCount ?? (Array.isArray(p.questions) ? p.questions.length : 0)),
+            p.createdAt ?? null, p.updatedAt ?? null
+          ]);
+          if ((r?.affectedRows || 0) > 0) count++;
+        }
+        if (isMerge && count > 0) added.onlineExamPackets = count;
+        synced.onlineExamPackets = snapshot.onlineExamPackets.length;
+      }
+
+      if (Array.isArray(snapshot.onlineExamSchedules) && snapshot.onlineExamSchedules.length > 0) {
+        let count = 0;
+        for (const sc of snapshot.onlineExamSchedules) {
+          if (!sc || !sc.id) continue;
+          const sql = isMerge
+            ? `${insertVerb} \`online_exam_schedules\` (\`id\`, \`packet_id\`, \`packet_title\`, \`subject_id\`, \`subject_name\`, \`grade_level\`, \`target_classes_json\`, \`semester\`, \`academic_year\`, \`exam_date\`, \`start_time_wib\`, \`end_time_wib\`, \`duration_minutes\`, \`is_active\`, \`token_code\`, \`gps_lock_enabled\`, \`school_latitude\`, \`school_longitude\`, \`school_radius_meters\`, \`sick_student_default_radius_meters\`, \`sick_students_overrides_json\`, \`scoring_config_json\`, \`created_at\`, \`updated_at\`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+            : `${insertVerb} \`online_exam_schedules\` (\`id\`, \`packet_id\`, \`packet_title\`, \`subject_id\`, \`subject_name\`, \`grade_level\`, \`target_classes_json\`, \`semester\`, \`academic_year\`, \`exam_date\`, \`start_time_wib\`, \`end_time_wib\`, \`duration_minutes\`, \`is_active\`, \`token_code\`, \`gps_lock_enabled\`, \`school_latitude\`, \`school_longitude\`, \`school_radius_meters\`, \`sick_student_default_radius_meters\`, \`sick_students_overrides_json\`, \`scoring_config_json\`, \`created_at\`, \`updated_at\`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON DUPLICATE KEY UPDATE \`is_active\`=VALUES(\`is_active\`), \`token_code\`=VALUES(\`token_code\`), \`exam_date\`=VALUES(\`exam_date\`), \`updated_at\`=VALUES(\`updated_at\`)`;
+          const [r]: any = await connection.query(sql, [
+            String(sc.id), String(sc.packetId || ''), String(sc.packetTitle || ''), String(sc.subjectId || ''),
+            String(sc.subjectName || ''), String(sc.gradeLevel || '7'), JSON.stringify(sc.targetClasses || []),
+            String(sc.semester || 'Genap'), String(sc.academicYear || '2025/2026'), String(sc.examDate || ''),
+            String(sc.startTimeWib || '07:30'), String(sc.endTimeWib || '09:00'), Number(sc.durationMinutes) || 90,
+            sc.isActive === false ? 0 : 1, sc.tokenCode ?? null, sc.gpsLockEnabled === false ? 0 : 1,
+            Number(sc.schoolLatitude) || -7.9096, Number(sc.schoolLongitude) || 110.2966,
+            Number(sc.schoolRadiusMeters) || 150, Number(sc.sickStudentDefaultRadiusMeters) || 15000,
+            JSON.stringify(sc.sickStudentOverrides || []), JSON.stringify(sc.scoringConfig || {}),
+            sc.createdAt ?? null, sc.updatedAt ?? null
+          ]);
+          if ((r?.affectedRows || 0) > 0) count++;
+        }
+        if (isMerge && count > 0) added.onlineExamSchedules = count;
+        synced.onlineExamSchedules = snapshot.onlineExamSchedules.length;
+      }
+
+      if (Array.isArray(snapshot.onlineExamSubmissions) && snapshot.onlineExamSubmissions.length > 0) {
+        let count = 0;
+        for (const sub of snapshot.onlineExamSubmissions) {
+          if (!sub || !sub.id) continue;
+          const sql = isMerge
+            ? `${insertVerb} \`online_exam_submissions\` (\`id\`, \`schedule_id\`, \`packet_id\`, \`student_id\`, \`student_nis\`, \`student_name\`, \`class_name\`, \`subject_id\`, \`subject_name\`, \`semester\`, \`academic_year\`, \`status\`, \`started_at\`, \`submitted_at\`, \`gps_latitude\`, \`gps_longitude\`, \`gps_distance_meters\`, \`is_sick_home_mode\`, \`answers_json\`, \`question_scores_json\`, \`raw_score\`, \`max_raw_score\`, \`final_score_sas\`, \`synced_to_sas\`, \`updated_at\`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+            : `${insertVerb} \`online_exam_submissions\` (\`id\`, \`schedule_id\`, \`packet_id\`, \`student_id\`, \`student_nis\`, \`student_name\`, \`class_name\`, \`subject_id\`, \`subject_name\`, \`semester\`, \`academic_year\`, \`status\`, \`started_at\`, \`submitted_at\`, \`gps_latitude\`, \`gps_longitude\`, \`gps_distance_meters\`, \`is_sick_home_mode\`, \`answers_json\`, \`question_scores_json\`, \`raw_score\`, \`max_raw_score\`, \`final_score_sas\`, \`synced_to_sas\`, \`updated_at\`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON DUPLICATE KEY UPDATE \`status\`=VALUES(\`status\`), \`answers_json\`=VALUES(\`answers_json\`), \`question_scores_json\`=VALUES(\`question_scores_json\`), \`raw_score\`=VALUES(\`raw_score\`), \`final_score_sas\`=VALUES(\`final_score_sas\`), \`synced_to_sas\`=VALUES(\`synced_to_sas\`), \`updated_at\`=VALUES(\`updated_at\`)`;
+          const [r]: any = await connection.query(sql, [
+            String(sub.id), String(sub.scheduleId || ''), String(sub.packetId || ''), String(sub.studentId || ''),
+            sub.studentNis ?? null, String(sub.studentName || ''), String(sub.className || ''),
+            String(sub.subjectId || ''), String(sub.subjectName || ''), String(sub.semester || 'Genap'),
+            String(sub.academicYear || '2025/2026'), String(sub.status || 'submitted'),
+            sub.startedAt ?? null, sub.submittedAt ?? null, sub.gpsLatitude ?? null, sub.gpsLongitude ?? null,
+            sub.gpsDistanceMeters ?? null, sub.isSickHomeMode ? 1 : 0,
+            JSON.stringify(sub.answers || {}), JSON.stringify(sub.questionScores || {}),
+            Number(sub.rawScore) || 0, Number(sub.maxRawScore) || 100, Number(sub.finalScoreSas) || 0,
+            sub.syncedToSas ? 1 : 0, sub.updatedAt ?? null
+          ]);
+          if ((r?.affectedRows || 0) > 0) count++;
+        }
+        if (isMerge && count > 0) added.onlineExamSubmissions = count;
+        synced.onlineExamSubmissions = snapshot.onlineExamSubmissions.length;
+      }
+    }
+
+    return { success: true, added, synced };
+  } catch (err: any) {
+    console.error('[MySQL Restore Supplemental Tables Error]:', err.message || err);
+    return { success: false, added, synced, error: err.message || String(err) };
+  } finally {
+    if (connection) connection.release();
+  }
+}
+

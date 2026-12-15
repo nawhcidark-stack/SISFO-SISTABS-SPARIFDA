@@ -15200,6 +15200,15 @@ export default function AdminPanel({
 
                 {/* Right side: Manual Backup trigger & Backup snapshots table */}
                 <div className="lg:col-span-7 flex flex-col gap-5">
+                  <div className="p-3.5 bg-emerald-50/70 border border-emerald-200 rounded-2xl flex items-start gap-2.5 text-left">
+                    <CheckCircle2 size={16} className="text-emerald-600 shrink-0 mt-0.5" />
+                    <div className="text-[11px] text-emerald-900 leading-relaxed">
+                      <span className="font-extrabold block text-emerald-950">
+                        Cakupan Backup Penuh — 100% Data Aplikasi (35+ Tabel &amp; 18 Pengaturan Master)
+                      </span>
+                      Mencakup Data Siswa, SPP, Tagihan Lain, Tabungan, Midtrans, Buku Kas Bendahara, Gaji Guru, Koperasi Atribut, Kurikulum &amp; Bank TP, Jadwal, Absensi, Jurnal, Nilai Rapor &amp; Ekskul, Ujian Online (CBT), BK &amp; Konseling, Wali Kelas, Program Kepsek, Sarpras, SPMB, Buku Tamu, Agenda Surat, hingga seluruh konfigurasi sekolah.
+                    </div>
+                  </div>
                   <div className="p-4 bg-slate-50 border border-slate-200 rounded-2xl">
                     <span className="text-[10px] font-bold text-slate-500 uppercase tracking-wider block mb-3.5">
                       📸 Pencadangan Database Manual Instan
@@ -15363,6 +15372,20 @@ export default function AdminPanel({
                                 <span>Sarpras: <strong className="text-slate-700">{(bkp.collections.sarprasItems || 0) + (bkp.collections.sarprasProposals || 0) + (bkp.collections.sarprasLoans || 0)}</strong></span>
                                 <span className="text-slate-300">•</span>
                                 <span>Gaji Guru: <strong className="text-slate-700">{bkp.collections.teacherSalaries || 0}</strong></span>
+                                <span className="text-slate-300">•</span>
+                                <span>Nilai Rapor: <strong className="text-slate-700">{bkp.collections.merdekaAssessments || 0}</strong></span>
+                                <span className="text-slate-300">•</span>
+                                <span>Kurikulum/TP: <strong className="text-slate-700">{(bkp.collections.curriculumSubjects || 0) + (bkp.collections.curriculumTpDescriptions || 0) + (bkp.collections.sharedLearningObjectives || 0)}</strong></span>
+                                <span className="text-slate-300">•</span>
+                                <span>Ekskul: <strong className="text-slate-700">{(bkp.collections.extracurricularMaster || 0) + (bkp.collections.extracurricularGrades || 0)}</strong></span>
+                                <span className="text-slate-300">•</span>
+                                <span>CBT/Ujian: <strong className="text-slate-700">{(bkp.collections.onlineExamPackets || 0) + (bkp.collections.onlineExamSchedules || 0) + (bkp.collections.onlineExamSubmissions || 0)}</strong></span>
+                                <span className="text-slate-300">•</span>
+                                <span>SPMB: <strong className="text-slate-700">{bkp.collections.spmbCandidates || 0}</strong></span>
+                                <span className="text-slate-300">•</span>
+                                <span>Koperasi: <strong className="text-slate-700">{(bkp.collections.koperasiProducts || 0) + (bkp.collections.koperasiSales || 0)}</strong></span>
+                                <span className="text-slate-300">•</span>
+                                <span>Tamu/Surat: <strong className="text-slate-700">{(bkp.collections.guestBooks || 0) + (bkp.collections.correspondenceLogs || 0)}</strong></span>
                               </div>
                             )}
                           </div>

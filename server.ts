@@ -16,7 +16,7 @@ import { Student, SppBill, SavingsTransaction, RealtimeNotification, MidtransCon
 import { generateSeedSharedTps } from "./src/server/seedSharedTps";
 import { isSameSubject, isSameSemester, isSameAcademicYear, toMasterSubjectName } from "./src/utils/subjectMatcher";
 import { AUTHORITATIVE_SAVINGS_MAP } from "./src/savings_map";
-import { loadMysqlConfig, getSanitizedConfig, saveMysqlConfig, syncDataToMysql, pullDataFromMysql, saveConfigToMysql, saveConfigsBatchToMysql, seedMissingConfigsToMysql, getConfigFromMysql, getAllConfigsFromMysql, triggerDebouncedMysqlSync, ensureAllMysqlTablesExist, testMysqlConnection, connectWithHostingerFailover, isMysqlHourlyLimitCooldownActive, directSaveEntityToMysql, directDeleteEntityFromMysql, directSaveEntitiesBatchToMysql, directDeleteEntitiesBatchFromMysql, directClearTableInMysql, findSpmbCandidateInMysql, getAllCurriculumSubjectsFromMysql, getAllCurriculumTpFromMysql, getSharedPool, getAllGuestBooksFromMysql, saveGuestBookToMysql, deleteGuestBookFromMysql, getAllExtracurricularMasterFromMysql, saveExtracurricularMasterItemToMysql, replaceExtracurricularMasterListInMysql, deleteExtracurricularMasterFromMysql, getExtracurricularGradesFromMysql, saveExtracurricularGradesBatchToMysql, getAllInfractionRulesFromMysql, saveInfractionRulesBatchToMysql, sortInfractionRulesNaturally, getAllStudentInfractionLogsFromMysql, saveStudentInfractionLogsBatchToMysql, getAllCorrespondenceLogsFromMysql, saveCorrespondenceLogToMysql, deleteCorrespondenceLogFromMysql } from "./src/server/mysqlService";
+import { loadMysqlConfig, getSanitizedConfig, saveMysqlConfig, syncDataToMysql, pullDataFromMysql, saveConfigToMysql, saveConfigsBatchToMysql, seedMissingConfigsToMysql, getConfigFromMysql, getAllConfigsFromMysql, triggerDebouncedMysqlSync, ensureAllMysqlTablesExist, testMysqlConnection, connectWithHostingerFailover, isMysqlHourlyLimitCooldownActive, directSaveEntityToMysql, directDeleteEntityFromMysql, directSaveEntitiesBatchToMysql, directDeleteEntitiesBatchFromMysql, directClearTableInMysql, findSpmbCandidateInMysql, getAllCurriculumSubjectsFromMysql, getAllCurriculumTpFromMysql, getSharedPool, getAllGuestBooksFromMysql, saveGuestBookToMysql, deleteGuestBookFromMysql, getAllExtracurricularMasterFromMysql, saveExtracurricularMasterItemToMysql, replaceExtracurricularMasterListInMysql, deleteExtracurricularMasterFromMysql, getExtracurricularGradesFromMysql, saveExtracurricularGradesBatchToMysql, getAllInfractionRulesFromMysql, saveInfractionRulesBatchToMysql, sortInfractionRulesNaturally, getAllStudentInfractionLogsFromMysql, saveStudentInfractionLogsBatchToMysql, getAllCorrespondenceLogsFromMysql, saveCorrespondenceLogToMysql, deleteCorrespondenceLogFromMysql, getOnlineExamPacketsFromMysql, getOnlineExamSchedulesFromMysql, getOnlineExamSubmissionsFromMysql, restoreSupplementalTablesToMysql } from "./src/server/mysqlService";
 import {
   enqueuePendingMysqlWrite,
   flushPendingMysqlQueue,
@@ -709,6 +709,9 @@ const defaultSpmbConfig: SpmbConfig = {
 
 let spmbConfig: SpmbConfig = { ...defaultSpmbConfig };
 const spmbCandidates: SpmbCandidate[] = [];
+let koperasiProducts: KoperasiProduct[] = [];
+let koperasiSales: KoperasiSaleTransaction[] = [];
+let koperasiRestockHistory: KoperasiRestockRecord[] = [];
 
 // Helper Otomatisasi Pengalihan Jalur ke Sesi Selanjutnya jika Melewati Batas Akhir & Belum Daftar Ulang
 function checkAndAutoTransferExpiredCandidates(forceCheck: boolean = false) {
@@ -1931,6 +1934,10 @@ function getFullSnapshotForMysql() {
     curriculumTpDescriptions,
     sharedLearningObjectives,
     reportReleaseConfig,
+    raporSemesterData,
+    koperasiProducts,
+    koperasiSales,
+    koperasiRestockHistory,
     backupConfig
   };
 }
@@ -3906,36 +3913,94 @@ async function startServer() {
     return bytes;
   }
 
-  // Helper function to build a pure database backup snapshot (Database data collections only, excluding system code/configs/files)
+  // Helper function to build a COMPLETE 100% database backup snapshot across ALL application modules & MySQL tables
   async function buildFullBackupSnapshot() {
+    // 1. Pastikan data Koperasi & Rapor Semester selalu ter-hydrate terbaru dari MySQL sebelum dibackup
+    await ensureKoperasiHydrated().catch(() => {});
+
+    // 2. Tarik data terbaru untuk seluruh tabel MySQL-direct (Buku Tamu, Surat Menyurat, Ekskul, Ujian Online CBT, Rapor Semester)
+    const [
+      guestBooksRes,
+      correspondenceRes,
+      extraMasterRes,
+      extraGradesRes,
+      examPacketsRes,
+      examSchedulesRes,
+      examSubmissionsRes,
+      raporMysqlRes
+    ] = await Promise.allSettled([
+      getAllGuestBooksFromMysql(),
+      getAllCorrespondenceLogsFromMysql(),
+      getAllExtracurricularMasterFromMysql(),
+      getExtracurricularGradesFromMysql(),
+      getOnlineExamPacketsFromMysql(true),
+      getOnlineExamSchedulesFromMysql(),
+      getOnlineExamSubmissionsFromMysql(),
+      getConfigFromMysql("raporSemesterData")
+    ]);
+
+    const guestBooks = guestBooksRes.status === "fulfilled" && Array.isArray(guestBooksRes.value) ? guestBooksRes.value : [];
+    const correspondenceLogs = correspondenceRes.status === "fulfilled" && Array.isArray(correspondenceRes.value) ? correspondenceRes.value : [];
+    const extracurricularMaster = extraMasterRes.status === "fulfilled" && Array.isArray(extraMasterRes.value) ? extraMasterRes.value : [];
+    const extracurricularGrades = extraGradesRes.status === "fulfilled" && Array.isArray(extraGradesRes.value) ? extraGradesRes.value : [];
+    const onlineExamPackets = examPacketsRes.status === "fulfilled" && Array.isArray(examPacketsRes.value) ? examPacketsRes.value : [];
+    const onlineExamSchedules = examSchedulesRes.status === "fulfilled" && Array.isArray(examSchedulesRes.value) ? examSchedulesRes.value : [];
+    const onlineExamSubmissions = examSubmissionsRes.status === "fulfilled" && Array.isArray(examSubmissionsRes.value) ? examSubmissionsRes.value : [];
+    const latestRaporSemesterData =
+      raporMysqlRes.status === "fulfilled" && raporMysqlRes.value && typeof raporMysqlRes.value === "object"
+        ? raporMysqlRes.value
+        : raporSemesterData;
+
     const snapshot = {
+      _backupSchemaVersion: 2,
+      _backedUpAt: new Date().toISOString(),
+      // Data Inti Siswa, Keuangan & Transaksi
       students,
       sppBills,
       miscBills,
       savingsTransactions,
       midtransTransactions,
       voidedPayments,
-      notifications,
-      attendanceLogs,
+      treasurerTransactions,
+      teacherSalaries,
+      // Data Akademik, Kurikulum, Penilaian & Rapor
       homeroomTeachers,
       subjectTeachers,
+      attendanceLogs,
       teachingJournals,
-      treasurerTransactions,
+      merdekaAssessments,
+      classSchedules,
+      curriculumSubjects,
+      curriculumTpDescriptions,
+      sharedLearningObjectives,
+      extracurricularMaster,
+      extracurricularGrades,
+      // Data Ujian Online (CBT)
+      onlineExamPackets,
+      onlineExamSchedules,
+      onlineExamSubmissions,
+      // Data BK, Kesiswaan, Wali Kelas & Kepala Sekolah
       studentDevelopmentLogs,
       studentInfractionLogs,
       studentCounselingLogs,
+      infractionRules,
       classAnnouncements,
       classMeetingLogs,
-      merdekaAssessments,
-      classSchedules,
       principalWorkPrograms,
       teacherEvaluations,
-      infractionRules,
+      // Data Sarpras, SPMB, Buku Tamu, Surat Menyurat & Notifikasi
       sarprasItems,
       sarprasProposals,
       sarprasLoans,
-      teacherSalaries,
       spmbCandidates,
+      guestBooks,
+      correspondenceLogs,
+      notifications,
+      // Data Koperasi Atribut & Kasir
+      koperasiProducts,
+      koperasiSales,
+      koperasiRestockHistory,
+      // Seluruh Pengaturan & Konfigurasi Master
       sppRates,
       salaryConfig,
       schoolIdentity,
@@ -3949,7 +4014,8 @@ async function startServer() {
       adminConfig,
       spmbConfig,
       reportReleaseConfig,
-      raporSemesterData
+      backupConfig,
+      raporSemesterData: latestRaporSemesterData
     };
 
     const counts = {
@@ -3958,6 +4024,7 @@ async function startServer() {
       miscBills: miscBills.length,
       savingsTransactions: savingsTransactions.length,
       midtransTransactions: midtransTransactions.length,
+      voidedPayments: voidedPayments.length,
       treasurerTransactions: treasurerTransactions.length,
       attendanceLogs: attendanceLogs.length,
       teachingJournals: teachingJournals.length,
@@ -3970,6 +4037,14 @@ async function startServer() {
       classMeetingLogs: classMeetingLogs.length,
       merdekaAssessments: merdekaAssessments.length,
       classSchedules: classSchedules ? classSchedules.length : 0,
+      curriculumSubjects: curriculumSubjects.length,
+      curriculumTpDescriptions: curriculumTpDescriptions.length,
+      sharedLearningObjectives: sharedLearningObjectives.length,
+      extracurricularMaster: extracurricularMaster.length,
+      extracurricularGrades: extracurricularGrades.length,
+      onlineExamPackets: onlineExamPackets.length,
+      onlineExamSchedules: onlineExamSchedules.length,
+      onlineExamSubmissions: onlineExamSubmissions.length,
       principalWorkPrograms: principalWorkPrograms.length,
       teacherEvaluations: teacherEvaluations.length,
       infractionRules: infractionRules.length,
@@ -3977,13 +4052,19 @@ async function startServer() {
       sarprasProposals: sarprasProposals.length,
       sarprasLoans: sarprasLoans.length,
       teacherSalaries: teacherSalaries.length,
-      spmbCandidates: spmbCandidates.length
+      spmbCandidates: spmbCandidates.length,
+      guestBooks: guestBooks.length,
+      correspondenceLogs: correspondenceLogs.length,
+      notifications: notifications.length,
+      koperasiProducts: koperasiProducts.length,
+      koperasiSales: koperasiSales.length,
+      koperasiRestockHistory: koperasiRestockHistory.length
     };
 
     return { snapshot, counts };
   }
 
-  // Helper function to restore a database backup snapshot (Restores database data only; does NOT touch system settings/configs or system files)
+  // Helper function to restore a COMPLETE database backup snapshot (Restores 100% of application data collections & master configs)
   async function restoreFullBackupSnapshot(snapshot: any) {
     if (!snapshot) {
       throw new Error("Konten backup (snapshot) kosong atau tidak terdefinisi.");
@@ -4090,6 +4171,9 @@ async function startServer() {
       });
     }
 
+    const voidedArr = getArray(["voidedPayments", "voided_payments"]);
+    if (voidedArr) { voidedPayments.length = 0; voidedPayments.push(...voidedArr); }
+
     const notifArr = getArray(["notifications", "realtimeNotifications"]);
     if (notifArr) { notifications.length = 0; notifications.push(...notifArr); }
 
@@ -4132,6 +4216,15 @@ async function startServer() {
     const schedArr = getArray(["classSchedules"]);
     if (schedArr) { classSchedules.length = 0; classSchedules.push(...schedArr); }
 
+    const cSubjArr = getArray(["curriculumSubjects", "curriculum_subjects"]);
+    if (cSubjArr) { curriculumSubjects.length = 0; curriculumSubjects.push(...cSubjArr); }
+
+    const cTpArr = getArray(["curriculumTpDescriptions", "curriculum_tp_levels"]);
+    if (cTpArr) { curriculumTpDescriptions.length = 0; curriculumTpDescriptions.push(...cTpArr); }
+
+    const sloArr = getArray(["sharedLearningObjectives", "shared_learning_objectives"]);
+    if (sloArr) { sharedLearningObjectives.length = 0; sharedLearningObjectives.push(...sloArr); }
+
     const pwpArr = getArray(["principalWorkPrograms"]);
     if (pwpArr) { principalWorkPrograms.length = 0; principalWorkPrograms.push(...pwpArr); }
 
@@ -4157,7 +4250,6 @@ async function startServer() {
     if (spmbArr) {
       spmbCandidates.length = 0;
       spmbCandidates.push(...spmbArr);
-      // Data dokumen calon siswa dipertahankan murni dari database MySQL
     }
 
     const midtransArr = getArray([
@@ -4173,22 +4265,55 @@ async function startServer() {
       midtransTransactions.push(...midtransArr);
     }
 
-    if (snapshot.sppRates) Object.assign(sppRates, snapshot.sppRates);
-    if (snapshot.salaryConfig) Object.assign(salaryConfig, snapshot.salaryConfig);
-    if (snapshot.schoolIdentity) Object.assign(schoolIdentity, snapshot.schoolIdentity);
-    if (snapshot.midtransConfig) Object.assign(midtransConfig, snapshot.midtransConfig);
-    if (snapshot.whatsappConfig) Object.assign(whatsappConfig, snapshot.whatsappConfig);
-    if (snapshot.treasurerConfig) Object.assign(treasurerConfig, snapshot.treasurerConfig);
-    if (snapshot.principalConfig) Object.assign(principalConfig, snapshot.principalConfig);
-    if (snapshot.sarprasConfig) Object.assign(sarprasConfig, snapshot.sarprasConfig);
-    if (snapshot.bkConfig) Object.assign(bkConfig, snapshot.bkConfig);
-    if (snapshot.curriculumConfig) Object.assign(curriculumConfig, snapshot.curriculumConfig);
-    if (snapshot.adminConfig) Object.assign(adminConfig, snapshot.adminConfig);
-    if (snapshot.spmbConfig) Object.assign(spmbConfig, snapshot.spmbConfig);
+    // Restore Koperasi Atribut & Kasir
+    let koperasiTouched = false;
+    const kopProdArr = getArray(["koperasiProducts"]);
+    if (kopProdArr) { koperasiProducts = [...kopProdArr]; koperasiTouched = true; }
+    const kopSalesArr = getArray(["koperasiSales"]);
+    if (kopSalesArr) { koperasiSales = [...kopSalesArr]; koperasiTouched = true; }
+    const kopRestockArr = getArray(["koperasiRestockHistory"]);
+    if (kopRestockArr) { koperasiRestockHistory = [...kopRestockArr]; koperasiTouched = true; }
+    if (koperasiTouched) {
+      isKoperasiHydrated = true;
+      await persistKoperasiData().catch(() => {});
+    }
+
+    // Restore Master Configs & Rapor Semester Data (and persist explicitly to MySQL app_configs)
+    const configsToSave: { id: string; data: any }[] = [];
+    if (snapshot.sppRates) { Object.assign(sppRates, snapshot.sppRates); configsToSave.push({ id: "sppRates", data: sppRates }); }
+    if (snapshot.salaryConfig) { Object.assign(salaryConfig, snapshot.salaryConfig); configsToSave.push({ id: "salaryConfig", data: salaryConfig }); }
+    if (snapshot.schoolIdentity) { Object.assign(schoolIdentity, snapshot.schoolIdentity); configsToSave.push({ id: "schoolIdentity", data: schoolIdentity }); }
+    if (snapshot.midtransConfig) { Object.assign(midtransConfig, snapshot.midtransConfig); configsToSave.push({ id: "midtransConfig", data: midtransConfig }); }
+    if (snapshot.whatsappConfig) { Object.assign(whatsappConfig, snapshot.whatsappConfig); configsToSave.push({ id: "whatsappConfig", data: whatsappConfig }); }
+    if (snapshot.treasurerConfig) { Object.assign(treasurerConfig, snapshot.treasurerConfig); configsToSave.push({ id: "treasurerConfig", data: treasurerConfig }); }
+    if (snapshot.principalConfig) { Object.assign(principalConfig, snapshot.principalConfig); configsToSave.push({ id: "principalConfig", data: principalConfig }); }
+    if (snapshot.sarprasConfig) { Object.assign(sarprasConfig, snapshot.sarprasConfig); configsToSave.push({ id: "sarprasConfig", data: sarprasConfig }); }
+    if (snapshot.bkConfig) { Object.assign(bkConfig, snapshot.bkConfig); configsToSave.push({ id: "bkConfig", data: bkConfig }); }
+    if (snapshot.curriculumConfig) { Object.assign(curriculumConfig, snapshot.curriculumConfig); configsToSave.push({ id: "curriculumConfig", data: curriculumConfig }); }
+    if (snapshot.adminConfig) { Object.assign(adminConfig, snapshot.adminConfig); configsToSave.push({ id: "adminConfig", data: adminConfig }); }
+    if (snapshot.spmbConfig) { Object.assign(spmbConfig, snapshot.spmbConfig); configsToSave.push({ id: "spmbConfig", data: spmbConfig }); }
     if (snapshot.reportReleaseConfig) {
       applyAuthoritativeReportReleaseConfig(snapshot.reportReleaseConfig);
-      saveConfigToMysql("reportReleaseConfig", reportReleaseConfig).catch(() => {});
+      configsToSave.push({ id: "reportReleaseConfig", data: reportReleaseConfig });
     }
+    if (snapshot.raporSemesterData && typeof snapshot.raporSemesterData === "object") {
+      raporSemesterData = {
+        ...raporSemesterData,
+        ...snapshot.raporSemesterData
+      };
+      configsToSave.push({ id: "raporSemesterData", data: raporSemesterData });
+    }
+
+    if (configsToSave.length > 0) {
+      await saveConfigsBatchToMysql(configsToSave).catch(err =>
+        console.warn("[Restore Configs Batch MySQL Warning]:", err?.message || err)
+      );
+    }
+
+    // Restore seluruh tabel MySQL-direct & suplemental (Kurikulum, Bank TP, Buku Tamu, Surat, Ekskul, Ujian Online CBT)
+    await restoreSupplementalTablesToMysql(snapshot, "replace").catch(err =>
+      console.warn("[Restore Supplemental Tables Warning]:", err?.message || err)
+    );
 
     // Apply default initial authoritative map ONLY for students who have no savingsBalance defined
     applyAuthoritativeSavingsBalances(students);
@@ -4198,7 +4323,7 @@ async function startServer() {
   }
 
   // Non-Destructive Smart Merge Restore:
-  // Menggabungkan siswa & transaksi yang hilang dari snapshot backup TANPA menghapus data lebih baru (misal nilai rapor hari ini)
+  // Menggabungkan SELURUH data yang hilang dari snapshot backup TANPA menghapus data lebih baru (misal nilai rapor hari ini)
   async function mergeFullBackupSnapshot(rawSnapshot: any): Promise<SmartMergeReport> {
     let snapshot = rawSnapshot;
     if (!snapshot) {
@@ -4309,6 +4434,14 @@ async function startServer() {
     const touchedMt = [...mtRes.addedItems, ...mtRes.updatedItems];
     if (touchedMt.length > 0) persistPromises.push(persistEntities("midtransTransactions", touchedMt));
 
+    // 5B. Voided Payments
+    const vpRes = mergeArrayCollection({
+      target: voidedPayments,
+      incoming: getArray(["voidedPayments", "voided_payments"])
+    });
+    recordCounts("voidedPayments", vpRes);
+    if (vpRes.addedItems.length > 0) persistPromises.push(persistEntities("voidedPayments", vpRes.addedItems));
+
     // 6. Treasurer Transactions
     const trxRes = mergeArrayCollection({
       target: treasurerTransactions,
@@ -4353,14 +4486,109 @@ async function startServer() {
     const touchedSpmb = [...spmbRes.addedItems, ...spmbRes.updatedItems];
     if (touchedSpmb.length > 0) persistPromises.push(persistEntities("spmbCandidates", touchedSpmb));
 
-    // 11. Other secondary collections (BK, counseling, notifications, salaries)
+    // 11. Teachers, Schedules, Kurikulum & Bank TP
+    const hrRes = mergeArrayCollection({ target: homeroomTeachers, incoming: getArray(["homeroomTeachers", "homeroom_teachers"]) });
+    recordCounts("homeroomTeachers", hrRes);
+    if (hrRes.addedItems.length > 0) persistPromises.push(persistEntities("homeroomTeachers", hrRes.addedItems));
+
+    const stIncoming = getArray(["subjectTeachers", "subject_teachers"]);
+    const stRes = mergeArrayCollection({
+      target: subjectTeachers,
+      incoming: stIncoming ? stIncoming.filter((st: any) => !isDummySubjectTeacher(st)) : null
+    });
+    recordCounts("subjectTeachers", stRes);
+    if (stRes.addedItems.length > 0) persistPromises.push(persistEntities("subjectTeachers", stRes.addedItems));
+
+    const schedRes = mergeArrayCollection({ target: classSchedules, incoming: getArray(["classSchedules"]) });
+    recordCounts("classSchedules", schedRes);
+    if (schedRes.addedItems.length > 0) persistPromises.push(persistEntities("classSchedules", schedRes.addedItems));
+
+    const cSubjRes = mergeArrayCollection({ target: curriculumSubjects, incoming: getArray(["curriculumSubjects", "curriculum_subjects"]) });
+    recordCounts("curriculumSubjects", cSubjRes);
+
+    const cTpRes = mergeArrayCollection({ target: curriculumTpDescriptions, incoming: getArray(["curriculumTpDescriptions", "curriculum_tp_levels"]) });
+    recordCounts("curriculumTpDescriptions", cTpRes);
+
+    const sloRes = mergeArrayCollection({ target: sharedLearningObjectives, incoming: getArray(["sharedLearningObjectives", "shared_learning_objectives"]) });
+    recordCounts("sharedLearningObjectives", sloRes);
+
+    // 12. BK, Kesiswaan, Wali Kelas, Kepsek, Sarpras, Notifikasi & Gaji Guru
+    const devRes = mergeArrayCollection({ target: studentDevelopmentLogs, incoming: getArray(["studentDevelopmentLogs"]) });
+    recordCounts("studentDevelopmentLogs", devRes);
+    if (devRes.addedItems.length > 0) persistPromises.push(persistEntities("studentDevelopmentLogs", devRes.addedItems));
+
     const infRes = mergeArrayCollection({ target: studentInfractionLogs, incoming: getArray(["studentInfractionLogs"]) });
     recordCounts("studentInfractionLogs", infRes);
+    if (infRes.addedItems.length > 0) persistPromises.push(persistEntities("studentInfractionLogs", infRes.addedItems));
+
+    const infRuleRes = mergeArrayCollection({ target: infractionRules, incoming: getArray(["infractionRules"]) });
+    recordCounts("infractionRules", infRuleRes);
+    if (infRuleRes.addedItems.length > 0) persistPromises.push(persistEntities("infractionRules", infRuleRes.addedItems));
+
     const counsRes = mergeArrayCollection({ target: studentCounselingLogs, incoming: getArray(["studentCounselingLogs"]) });
     recordCounts("studentCounselingLogs", counsRes);
+    if (counsRes.addedItems.length > 0) persistPromises.push(persistEntities("studentCounselingLogs", counsRes.addedItems));
+
+    const annRes = mergeArrayCollection({ target: classAnnouncements, incoming: getArray(["classAnnouncements"]) });
+    recordCounts("classAnnouncements", annRes);
+    if (annRes.addedItems.length > 0) persistPromises.push(persistEntities("classAnnouncements", annRes.addedItems));
+
+    const meetRes = mergeArrayCollection({ target: classMeetingLogs, incoming: getArray(["classMeetingLogs"]) });
+    recordCounts("classMeetingLogs", meetRes);
+    if (meetRes.addedItems.length > 0) persistPromises.push(persistEntities("classMeetingLogs", meetRes.addedItems));
+
+    const pwpRes = mergeArrayCollection({ target: principalWorkPrograms, incoming: getArray(["principalWorkPrograms"]) });
+    recordCounts("principalWorkPrograms", pwpRes);
+    if (pwpRes.addedItems.length > 0) persistPromises.push(persistEntities("principalWorkPrograms", pwpRes.addedItems));
+
+    const evalRes = mergeArrayCollection({ target: teacherEvaluations, incoming: getArray(["teacherEvaluations"]) });
+    recordCounts("teacherEvaluations", evalRes);
+    if (evalRes.addedItems.length > 0) persistPromises.push(persistEntities("teacherEvaluations", evalRes.addedItems));
+
+    const sItemRes = mergeArrayCollection({ target: sarprasItems, incoming: getArray(["sarprasItems"]) });
+    recordCounts("sarprasItems", sItemRes);
+    if (sItemRes.addedItems.length > 0) persistPromises.push(persistEntities("sarprasItems", sItemRes.addedItems));
+
+    const sPropRes = mergeArrayCollection({ target: sarprasProposals, incoming: getArray(["sarprasProposals"]) });
+    recordCounts("sarprasProposals", sPropRes);
+    if (sPropRes.addedItems.length > 0) persistPromises.push(persistEntities("sarprasProposals", sPropRes.addedItems));
+
+    const sLoanRes = mergeArrayCollection({ target: sarprasLoans, incoming: getArray(["sarprasLoans"]) });
+    recordCounts("sarprasLoans", sLoanRes);
+    if (sLoanRes.addedItems.length > 0) persistPromises.push(persistEntities("sarprasLoans", sLoanRes.addedItems));
+
+    const notifRes = mergeArrayCollection({ target: notifications, incoming: getArray(["notifications", "realtimeNotifications"]) });
+    recordCounts("notifications", notifRes);
+    if (notifRes.addedItems.length > 0) persistPromises.push(persistEntities("notifications", notifRes.addedItems));
+
     const salRes = mergeArrayCollection({ target: teacherSalaries, incoming: getArray(["teacherSalaries"]) });
     recordCounts("teacherSalaries", salRes);
     if (salRes.addedItems.length > 0) persistPromises.push(persistEntities("teacherSalaries", salRes.addedItems));
+
+    // 13. Koperasi (non-destructive merge by id)
+    await ensureKoperasiHydrated().catch(() => {});
+    const kopProdRes = mergeArrayCollection({ target: koperasiProducts, incoming: getArray(["koperasiProducts"]) });
+    recordCounts("koperasiProducts", kopProdRes);
+    const kopSalesRes = mergeArrayCollection({ target: koperasiSales, incoming: getArray(["koperasiSales"]) });
+    recordCounts("koperasiSales", kopSalesRes);
+    const kopRestockRes = mergeArrayCollection({ target: koperasiRestockHistory, incoming: getArray(["koperasiRestockHistory"]) });
+    recordCounts("koperasiRestockHistory", kopRestockRes);
+    if (kopProdRes.addedItems.length > 0 || kopSalesRes.addedItems.length > 0 || kopRestockRes.addedItems.length > 0) {
+      persistPromises.push(persistKoperasiData());
+    }
+
+    // 14. Supplemental MySQL-direct tables (Kurikulum, Bank TP, Buku Tamu, Surat, Ekskul, Ujian Online CBT)
+    const suppRes = await restoreSupplementalTablesToMysql(snapshot, "merge").catch(() => ({
+      success: false,
+      added: {} as Record<string, number>,
+      synced: {} as Record<string, number>
+    }));
+    for (const [k, cnt] of Object.entries(suppRes.added || {})) {
+      if (cnt > 0 && !report.added[k]) {
+        report.added[k] = cnt;
+        report.totalAdded += cnt;
+      }
+    }
 
     // Recalculate savings balances accurately after merging savings transactions & students
     if ((report.added.students || 0) > 0 || (report.added.savingsTransactions || 0) > 0) {
@@ -16548,9 +16776,9 @@ Petunjuk Ekstraksi:
     }
   ];
 
-  let koperasiProducts: KoperasiProduct[] = [...defaultKoperasiProducts];
-  let koperasiSales: KoperasiSaleTransaction[] = [];
-  let koperasiRestockHistory: KoperasiRestockRecord[] = [];
+  koperasiProducts = [...defaultKoperasiProducts];
+  koperasiSales = [];
+  koperasiRestockHistory = [];
   let isKoperasiHydrated = false;
 
   // Load initial local fallback file if available

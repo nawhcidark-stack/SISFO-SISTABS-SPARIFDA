@@ -555,7 +555,7 @@ export async function exportAnnualClosingToExcel(
   const schoolName = (options.schoolIdentity?.name || "SMP MA'ARIF NU PANDAAN").toUpperCase();
   const schoolAddress = options.schoolIdentity?.address || 'Pandaan, Pasuruan';
   const principalName = options.principalName || options.schoolIdentity?.principal || 'Kepala Sekolah';
-  const treasurerName = options.treasurerName || 'Bendahara Sekolah';
+  const treasurerName = options.treasurerName || options.schoolIdentity?.treasurer || 'Bendahara Sekolah';
   const treasurerTitle = options.treasurerTitle || 'Bendahara Sekolah';
   const closingPlace = options.closingPlace || 'Pandaan';
   const closingDate = options.closingDateStr || formatDateLongId();
@@ -973,7 +973,7 @@ export function exportAnnualClosingToPdf(
   const schoolAddress = options.schoolIdentity?.address || 'Pandaan, Pasuruan';
   const schoolPhone = options.schoolIdentity?.phone || '';
   const principalName = options.principalName || options.schoolIdentity?.principal || 'Kepala Sekolah';
-  const treasurerName = options.treasurerName || 'Bendahara Sekolah';
+  const treasurerName = options.treasurerName || options.schoolIdentity?.treasurer || 'Bendahara Sekolah';
   const treasurerTitle = options.treasurerTitle || 'Bendahara Sekolah';
   const foundationName = options.foundationName?.trim() || '';
   const closingPlace = options.closingPlace || 'Pandaan';

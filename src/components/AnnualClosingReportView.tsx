@@ -53,9 +53,7 @@ interface AnnualClosingReportViewProps {
   isLoading?: boolean;
 }
 
-const LS_TREASURER_NAME = 'treasurer_closing_signatory_name';
 const LS_TREASURER_TITLE = 'treasurer_closing_signatory_title';
-const LS_PRINCIPAL_NAME = 'treasurer_closing_principal_name';
 const LS_FOUNDATION_NAME = 'treasurer_closing_foundation_name';
 const LS_CLOSING_PLACE = 'treasurer_closing_place';
 
@@ -138,15 +136,11 @@ export default function AnnualClosingReportView({
     }
   }, [hasSyncedInitialYear, transactions.length, latestDataYear]);
 
-  // Pengaturan Pengesahan & Berita Acara (persisted in localStorage)
+  // Pengaturan Pengesahan & Berita Acara (otomatis mengikuti Identitas Sekolah di Panel Admin)
   const [showSignatoryPanel, setShowSignatoryPanel] = useState(false);
-  const [treasurerName, setTreasurerName] = useState<string>(() => {
-    try {
-      return localStorage.getItem(LS_TREASURER_NAME) || '';
-    } catch {
-      return '';
-    }
-  });
+  const [treasurerName, setTreasurerName] = useState<string>(
+    () => schoolIdentity?.treasurer || ''
+  );
   const [treasurerTitle, setTreasurerTitle] = useState<string>(() => {
     try {
       return localStorage.getItem(LS_TREASURER_TITLE) || 'Bendahara Sekolah';
@@ -154,13 +148,9 @@ export default function AnnualClosingReportView({
       return 'Bendahara Sekolah';
     }
   });
-  const [principalName, setPrincipalName] = useState<string>(() => {
-    try {
-      return localStorage.getItem(LS_PRINCIPAL_NAME) || schoolIdentity?.principal || '';
-    } catch {
-      return schoolIdentity?.principal || '';
-    }
-  });
+  const [principalName, setPrincipalName] = useState<string>(
+    () => schoolIdentity?.principal || ''
+  );
   const [foundationName, setFoundationName] = useState<string>(() => {
     try {
       return localStorage.getItem(LS_FOUNDATION_NAME) || '';
@@ -178,25 +168,29 @@ export default function AnnualClosingReportView({
   const [closingDateYmd, setClosingDateYmd] = useState<string>(() => getTodayYmd());
   const [closingNotes, setClosingNotes] = useState<string>('');
 
-  // Isi default principalName dari schoolIdentity jika masih kosong
+  // Sinkronkan otomatis Nama Bendahara & Kepala Sekolah dari pengaturan Panel Admin (schoolIdentity)
   useEffect(() => {
-    if (!principalName && schoolIdentity?.principal) {
+    if (schoolIdentity?.treasurer) {
+      setTreasurerName(schoolIdentity.treasurer);
+    }
+  }, [schoolIdentity?.treasurer]);
+
+  useEffect(() => {
+    if (schoolIdentity?.principal) {
       setPrincipalName(schoolIdentity.principal);
     }
-  }, [schoolIdentity?.principal, principalName]);
+  }, [schoolIdentity?.principal]);
 
-  // Persist signatory inputs
+  // Persist optional signatory extras (jabatan, yayasan, tempat)
   useEffect(() => {
     try {
-      localStorage.setItem(LS_TREASURER_NAME, treasurerName);
       localStorage.setItem(LS_TREASURER_TITLE, treasurerTitle);
-      localStorage.setItem(LS_PRINCIPAL_NAME, principalName);
       localStorage.setItem(LS_FOUNDATION_NAME, foundationName);
       localStorage.setItem(LS_CLOSING_PLACE, closingPlace);
     } catch {
       // Ignore storage quota errors
     }
-  }, [treasurerName, treasurerTitle, principalName, foundationName, closingPlace]);
+  }, [treasurerTitle, foundationName, closingPlace]);
 
   // Active sub-view untuk tabel rincian
   const [detailTab, setDetailTab] = useState<'monthly' | 'category' | 'cash_bank'>('monthly');
@@ -257,7 +251,7 @@ export default function AnnualClosingReportView({
 
   const buildExportOptions = () => ({
     schoolIdentity,
-    treasurerName: treasurerName.trim() || 'Bendahara Sekolah',
+    treasurerName: treasurerName.trim() || schoolIdentity?.treasurer || 'Bendahara Sekolah',
     treasurerTitle: treasurerTitle.trim() || 'Bendahara Sekolah',
     principalName: principalName.trim() || schoolIdentity?.principal || 'Kepala Sekolah',
     foundationName: foundationName.trim() || undefined,
@@ -555,7 +549,7 @@ export default function AnnualClosingReportView({
                 type="text"
                 value={treasurerName}
                 onChange={e => setTreasurerName(e.target.value)}
-                placeholder="Contoh: Siti Aminah, S.E."
+                placeholder={schoolIdentity?.treasurer || 'Bendahara Sekolah'}
                 className="w-full px-3 py-2 rounded-lg border border-slate-200 bg-white text-xs text-slate-800 focus:outline-none focus:ring-2 focus:ring-slate-900/15"
               />
             </div>
@@ -1325,7 +1319,7 @@ export default function AnnualClosingReportView({
               {treasurerTitle.trim() || 'Bendahara Sekolah'}
             </div>
             <div className="mt-8 font-bold text-slate-900 underline underline-offset-4">
-              {treasurerName.trim() || 'Bendahara Sekolah'}
+              {treasurerName.trim() || schoolIdentity?.treasurer || 'Bendahara Sekolah'}
             </div>
           </div>
         </div>

@@ -78,6 +78,7 @@ import {
 import { RaporAkhirF4Preview } from './RaporAkhirF4Preview';
 import { WakaExtracurricularView } from './WakaExtracurricularView';
 import { OnlineExamWakaManager } from './OnlineExamWakaManager';
+import { GradeLedgerView } from './GradeLedgerView';
 
 const normalizeSubjectCache = new Map<string, string>();
 
@@ -270,7 +271,7 @@ export default function WakaKurikulumPanel({
     () => (rawSubjectTeachers || []).filter(st => !isDummySubjectTeacher(st)),
     [rawSubjectTeachers]
   );
-  const [activeTab, setActiveTab] = useState<'monitoring' | 'schedules' | 'master_mapel' | 'ujian_online' | 'import_pts_pas' | 'ekstrakurikuler' | 'rekap_nilai' | 'detail_nilai' | 'status_belum_input' | 'rapor' | 'rapor_tengah_semester' | 'password'>('monitoring');
+  const [activeTab, setActiveTab] = useState<'monitoring' | 'schedules' | 'master_mapel' | 'ujian_online' | 'import_pts_pas' | 'ekstrakurikuler' | 'rekap_nilai' | 'leger_nilai' | 'detail_nilai' | 'status_belum_input' | 'rapor' | 'rapor_tengah_semester' | 'password'>('monitoring');
   const [masterMapelSubTab, setMasterMapelSubTab] = useState<'mapel_list' | 'bank_tp' | 'bank_soal'>('mapel_list');
   const [raporSubTab, setRaporSubTab] = useState<'tengah_semester' | 'akhir_semester'>('tengah_semester');
   const [isRaporSidebarCollapsed, setIsRaporSidebarCollapsed] = useState<boolean>(false);
@@ -3614,6 +3615,18 @@ export default function WakaKurikulumPanel({
         </button>
 
         <button
+          onClick={() => setActiveTab('leger_nilai')}
+          className={`pb-3 px-4 text-xs font-extrabold flex items-center gap-2 border-b-2 transition-all cursor-pointer whitespace-nowrap ${
+            activeTab === 'leger_nilai'
+              ? 'border-emerald-600 text-emerald-700'
+              : 'border-transparent text-slate-500 hover:text-slate-800'
+          }`}
+        >
+          <FileSpreadsheet size={15} className={activeTab === 'leger_nilai' ? 'text-emerald-600' : 'text-emerald-500'} />
+          <span>Leger Nilai</span>
+        </button>
+
+        <button
           onClick={() => setActiveTab('rapor')}
           className={`pb-3 px-4 text-xs font-extrabold flex items-center gap-2 border-b-2 transition-all cursor-pointer whitespace-nowrap ${
             activeTab === 'rapor' || activeTab === 'rapor_tengah_semester'
@@ -3649,6 +3662,35 @@ export default function WakaKurikulumPanel({
           selectedSemester={selectedSemester}
           selectedAcademicYear={selectedAcademicYear}
           onRefreshRaporData={fetchRaporMysqlData}
+        />
+      )}
+
+      {/* TAB: LEGER NILAI SISWA (EXPORT EXCEL RAPI & PDF F4) */}
+      {activeTab === 'leger_nilai' && (
+        <GradeLedgerView
+          role="waka"
+          students={students}
+          homerooms={homerooms}
+          merdekaAssessments={liveAssessments}
+          curriculumSubjects={sortedCurriculumSubjects}
+          attendanceLogs={attendanceLogs}
+          schoolIdentity={schoolIdentity}
+          raporSemesterData={raporSemesterData}
+          initialClassName={selectedClassFilter !== 'all' ? selectedClassFilter : undefined}
+          semester={selectedSemester}
+          academicYear={selectedAcademicYear}
+          academicYearOptions={academicYearOptions}
+          onSemesterChange={setSelectedSemester}
+          onAcademicYearChange={(yr) => {
+            setSelectedAcademicYear(yr);
+            if (onSelectAcademicYear) onSelectAcademicYear(yr);
+          }}
+          onRefresh={() => {
+            fetchLiveAssessments();
+            fetchRaporMysqlData();
+            if (onRefreshData) onRefreshData();
+          }}
+          isRefreshing={isRefreshingLive}
         />
       )}
 
@@ -8104,6 +8146,23 @@ export default function WakaKurikulumPanel({
                   </div>
                   <span className="text-[11px] font-semibold text-slate-800 text-center leading-tight mt-1.5 line-clamp-2 max-w-[85px]">
                     Detail Nilai
+                  </span>
+                </button>
+
+                {/* 2b. Leger Nilai */}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setActiveTab('leger_nilai');
+                    setShowMoreMenu(false);
+                  }}
+                  className="flex flex-col items-center justify-start text-center p-2 rounded-2xl active:scale-90 transition-transform cursor-pointer group"
+                >
+                  <div className="w-14 h-14 rounded-2xl bg-gradient-to-br from-emerald-500 to-green-600 shadow-md shadow-emerald-500/20 flex items-center justify-center text-white text-2xl group-hover:scale-105 transition-transform">
+                    📑
+                  </div>
+                  <span className="text-[11px] font-semibold text-slate-800 text-center leading-tight mt-1.5 line-clamp-2 max-w-[85px]">
+                    Leger Nilai
                   </span>
                 </button>
 

@@ -11,6 +11,7 @@ import { TpJournalSelector } from './TpJournalSelector';
 import { SharedTpBankView } from './SharedTpBankView';
 import { SharedTpQuickSelector } from './SharedTpQuickSelector';
 import { OnlineExamWordEditor } from './OnlineExamWordEditor';
+import { GradeLedgerView } from './GradeLedgerView';
 import { 
   exportSppRecapToExcel, 
   exportMiscRecapToExcel, 
@@ -794,7 +795,7 @@ export default function HomeroomPanel({
   const [selectedDate, setSelectedDate] = useState(todayStr);
   const [passbookStudent, setPassbookStudent] = useState<Student | null>(null);
   const [recapModalStudent, setRecapModalStudent] = useState<Student | null>(null);
-  const [activeSubTab, setActiveSubTab] = useState<'record' | 'history' | 'rekap_absensi' | 'finance' | 'profile' | 'perkembangan' | 'poin_pelanggaran' | 'pkg' | 'buku_induk' | 'kokurikuler' | 'jadwal' | 'ujian_online'>('record');
+  const [activeSubTab, setActiveSubTab] = useState<'record' | 'history' | 'rekap_absensi' | 'finance' | 'profile' | 'perkembangan' | 'poin_pelanggaran' | 'pkg' | 'buku_induk' | 'kokurikuler' | 'leger_nilai' | 'jadwal' | 'ujian_online'>('record');
   const [isSidebarCollapsed, setIsSidebarCollapsed] = useState<boolean>(false);
   const [showMoreMenu, setShowMoreMenu] = useState(false);
   const [merdekaAssessments, setMerdekaAssessments] = useState<any[]>([]);
@@ -2572,7 +2573,7 @@ export default function HomeroomPanel({
       fetchMeetings();
     } else if (activeSubTab === 'poin_pelanggaran') {
       fetchInfractions();
-    } else if (activeSubTab === 'kokurikuler') {
+    } else if (activeSubTab === 'kokurikuler' || activeSubTab === 'leger_nilai') {
       fetchMerdekaAssessments();
     } else if (activeSubTab === 'profile') {
       fetchPrincipalWorkPrograms();
@@ -4886,6 +4887,7 @@ Wassalamualaikum Wr. Wb.
           { id: 'perkembangan', label: 'Perkembangan', icon: '📈' },
           { id: 'poin_pelanggaran', label: 'Poin Pelanggaran', icon: '⚠️' },
           { id: 'kokurikuler', label: 'Nilai Kokurikuler', icon: '⭐' },
+          { id: 'leger_nilai', label: 'Leger Nilai', icon: '📑', highlight: true },
           { id: 'ujian_online', label: 'Buat Soal CBT', icon: '📝', highlight: true },
           { id: 'buku_induk', label: 'Buku Induk', icon: '📗' },
           { id: 'pkg', label: 'PKG', icon: '🎖️' },
@@ -5166,6 +5168,28 @@ Wassalamualaikum Wr. Wb.
                   }`}
                 >
                   Nilai Kokurikuler
+                </span>
+              </button>
+
+              <button
+                id="tab-btn-leger-nilai"
+                onClick={() => setActiveSubTab('leger_nilai')}
+                className={`py-2 px-2.5 text-xs font-bold rounded-lg cursor-pointer transition-all duration-300 ease-in-out flex items-center whitespace-nowrap overflow-hidden focus:outline-none ${
+                  activeSubTab === 'leger_nilai'
+                    ? 'bg-emerald-600 text-white shadow-md'
+                    : 'text-emerald-700 bg-emerald-50 hover:bg-emerald-100'
+                }`}
+                title="Leger Nilai Kelas Binaan (Export Excel Rapi & PDF)"
+              >
+                <span className="text-sm shrink-0 w-5 text-center">📑</span>
+                <span
+                  className={`overflow-hidden whitespace-nowrap transition-all duration-300 ease-in-out ${
+                    isSidebarCollapsed
+                      ? 'max-w-0 opacity-0 -translate-x-4 ml-0'
+                      : 'max-w-[180px] opacity-100 translate-x-0 ml-2'
+                  }`}
+                >
+                  Leger Nilai
                 </span>
               </button>
 
@@ -9524,6 +9548,30 @@ Wassalamualaikum Wr. Wb.
             </div>
           )}
 
+          {activeSubTab === 'leger_nilai' && (
+            <div className="mb-12 animate-fade-in">
+              <GradeLedgerView
+                role="homeroom"
+                students={students}
+                homerooms={homerooms.length > 0 ? homerooms : [currentTeacher]}
+                merdekaAssessments={merdekaAssessments}
+                curriculumSubjects={masterCurriculumSubjects}
+                attendanceLogs={attendanceLogs}
+                schoolIdentity={schoolIdentity}
+                lockedClassName={currentTeacher.className}
+                semester={kokurikulerSemester}
+                academicYear={kokurikulerYear}
+                onSemesterChange={setKokurikulerSemester}
+                onAcademicYearChange={setKokurikulerYear}
+                onRefresh={() => {
+                  fetchMerdekaAssessments();
+                  onRefresh();
+                }}
+                isRefreshing={loadingAssessments}
+              />
+            </div>
+          )}
+
           {activeSubTab === 'kokurikuler' && (
             <div className="flex flex-col gap-6 text-left animate-fade-in mb-12">
               {/* Sub Navigation Bar: Input Penilaian & Kokurikuler vs Bank TP Bersama */}
@@ -10195,10 +10243,10 @@ Wassalamualaikum Wr. Wb.
           onClick={() => setShowMoreMenu(prev => !prev)}
           className="flex-1 py-1 flex flex-col items-center justify-center gap-0.5 cursor-pointer transition-all"
         >
-          <div className={`p-1.5 rounded-xl transition-colors ${(['perkembangan', 'poin_pelanggaran', 'profile', 'pkg', 'kokurikuler', 'buku_induk', 'jadwal'].includes(activeSubTab) || showMoreMenu) ? 'bg-indigo-50 text-indigo-600' : 'text-slate-400'}`}>
-            <LayoutGrid size={20} className={(['perkembangan', 'poin_pelanggaran', 'profile', 'pkg', 'kokurikuler', 'buku_induk', 'jadwal'].includes(activeSubTab) || showMoreMenu) ? 'stroke-[2.5px]' : 'stroke-[1.8px]'} />
+          <div className={`p-1.5 rounded-xl transition-colors ${(['perkembangan', 'poin_pelanggaran', 'profile', 'pkg', 'kokurikuler', 'leger_nilai', 'buku_induk', 'jadwal'].includes(activeSubTab) || showMoreMenu) ? 'bg-indigo-50 text-indigo-600' : 'text-slate-400'}`}>
+            <LayoutGrid size={20} className={(['perkembangan', 'poin_pelanggaran', 'profile', 'pkg', 'kokurikuler', 'leger_nilai', 'buku_induk', 'jadwal'].includes(activeSubTab) || showMoreMenu) ? 'stroke-[2.5px]' : 'stroke-[1.8px]'} />
           </div>
-          <span className={`text-[9.5px] leading-none ${(['perkembangan', 'poin_pelanggaran', 'profile', 'pkg', 'kokurikuler', 'buku_induk', 'jadwal'].includes(activeSubTab) || showMoreMenu) ? 'text-indigo-650 font-bold' : 'text-slate-400'}`}>Lainnya</span>
+          <span className={`text-[9.5px] leading-none ${(['perkembangan', 'poin_pelanggaran', 'profile', 'pkg', 'kokurikuler', 'leger_nilai', 'buku_induk', 'jadwal'].includes(activeSubTab) || showMoreMenu) ? 'text-indigo-650 font-bold' : 'text-slate-400'}`}>Lainnya</span>
         </button>
       </div>
 
@@ -10273,6 +10321,23 @@ Wassalamualaikum Wr. Wb.
                   </div>
                   <span className="text-[11px] font-semibold text-slate-800 text-center leading-tight mt-1.5 line-clamp-2 max-w-[85px]">
                     Kokurikuler
+                  </span>
+                </button>
+
+                {/* 2b. Leger Nilai */}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setActiveSubTab('leger_nilai');
+                    setShowMoreMenu(false);
+                  }}
+                  className="flex flex-col items-center justify-start text-center p-2 rounded-2xl active:scale-90 transition-transform cursor-pointer group"
+                >
+                  <div className="w-14 h-14 rounded-2xl bg-gradient-to-br from-emerald-500 to-green-600 shadow-md shadow-emerald-500/20 flex items-center justify-center text-white text-2xl group-hover:scale-105 transition-transform">
+                    📑
+                  </div>
+                  <span className="text-[11px] font-semibold text-slate-800 text-center leading-tight mt-1.5 line-clamp-2 max-w-[85px]">
+                    Leger Nilai
                   </span>
                 </button>
 

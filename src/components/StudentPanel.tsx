@@ -106,7 +106,7 @@ interface StudentPanelProps {
   } | null;
   onUpdateStudent?: (id: string, data: any) => Promise<boolean>;
   miscBills?: MiscBill[];
-  onPayMiscSnap?: (bill: MiscBill) => void;
+  onPayMiscSnap?: (bill: MiscBill, installmentAmount?: number) => void;
   onPayCartSnap?: (billIds: string[]) => void;
   classSchedules?: ClassSchedule[];
   subjectTeachers?: SubjectTeacher[];
@@ -1825,14 +1825,39 @@ export default function StudentPanel({
 
   const [miscSavingsPayingId, setMiscSavingsPayingId] = useState<string | null>(null);
   const [miscSavingsError, setMiscSavingsError] = useState<string>('');
+  const [miscInstallmentInputs, setMiscInstallmentInputs] = useState<Record<string, string>>({});
 
-  const handlePayMiscWithSavingsLocal = async (bill: MiscBill) => {
+  const getEffectiveInstallmentAmount = (bill: MiscBill): number => {
+    const remaining = Math.max(0, Math.round(Number(bill.amount || 0) - Number(bill.paidAmount || 0)));
+    if (!bill.allowInstallment) return remaining;
+    const raw = miscInstallmentInputs[bill.id];
+    if (raw === undefined || raw.trim() === '') return remaining;
+    const parsed = Math.round(Number(raw.replace(/\D/g, '')));
+    return isNaN(parsed) ? 0 : parsed;
+  };
+
+  const handlePayMiscWithSavingsLocal = async (bill: MiscBill, customAmount?: number) => {
     if (!currentStudent) return;
-    if (currentStudent.savingsBalance < bill.amount) {
-      alert('Maaf, saldo tabungan Anda tidak mencukupi untuk membayar tagihan ini.');
+    const remaining = Math.max(0, Math.round(Number(bill.amount || 0) - Number(bill.paidAmount || 0)));
+    const payAmount = bill.allowInstallment && customAmount !== undefined ? Math.round(customAmount) : remaining;
+    if (payAmount <= 0) {
+      alert('Masukkan nominal cicilan yang valid (lebih dari Rp 0).');
       return;
     }
-    const confirmPay = window.confirm(`Apakah Anda yakin ingin membayar "${bill.title}" sebesar Rp ${bill.amount.toLocaleString('id-ID')} dengan memotong saldo Tabungan Anda?`);
+    if (payAmount > remaining) {
+      alert(`Nominal cicilan tidak boleh melebihi sisa tagihan (Rp ${remaining.toLocaleString('id-ID')}).`);
+      return;
+    }
+    if (currentStudent.savingsBalance < payAmount) {
+      alert('Maaf, saldo tabungan Anda tidak mencukupi untuk membayar nominal ini.');
+      return;
+    }
+    const isPartial = bill.allowInstallment && payAmount < remaining;
+    const confirmPay = window.confirm(
+      isPartial
+        ? `Bayar CICILAN "${bill.title}" sebesar Rp ${payAmount.toLocaleString('id-ID')} dengan memotong saldo Tabungan Anda? (Sisa setelah bayar: Rp ${(remaining - payAmount).toLocaleString('id-ID')})`
+        : `Apakah Anda yakin ingin membayar "${bill.title}" sebesar Rp ${payAmount.toLocaleString('id-ID')} dengan memotong saldo Tabungan Anda?`
+    );
     if (!confirmPay) return;
 
     try {
@@ -1841,13 +1866,26 @@ export default function StudentPanel({
       const res = await fetch('/api/student/pay-misc-savings', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ billId: bill.id, studentId: currentStudent.id })
+        body: JSON.stringify({
+          billId: bill.id,
+          studentId: currentStudent.id,
+          installmentAmount: bill.allowInstallment ? payAmount : undefined
+        })
       });
       const data = await res.json();
       if (!res.ok) {
         throw new Error(data.error || 'Gagal memproses pembayaran via tabungan.');
       }
-      alert('Pembayaran berhasil! Saldo tabungan Anda telah terpotong.');
+      setMiscInstallmentInputs(prev => {
+        const next = { ...prev };
+        delete next[bill.id];
+        return next;
+      });
+      alert(
+        data.remainingAmount > 0
+          ? `Cicilan sebesar Rp ${payAmount.toLocaleString('id-ID')} berhasil! Sisa tagihan: Rp ${Number(data.remainingAmount).toLocaleString('id-ID')}.`
+          : 'Pembayaran berhasil LUNAS! Saldo tabungan Anda telah terpotong.'
+      );
       onRefresh();
     } catch (err: any) {
       console.error(err);
@@ -3679,89 +3717,206 @@ export default function StudentPanel({
                       ) : (
                         <div className="flex flex-col gap-3">
                           {studentMiscBills.filter(b => b.status === 'unpaid' || b.status === 'pending').map(bill => {
-                            const canPayWithSavings = currentStudent.savingsBalance >= bill.amount;
+                            const paidAmount = Number(bill.paidAmount || 0);
+                            const remainingAmount = Math.max(0, Math.round(Number(bill.amount || 0) - paidAmount));
+                            const progressPct = bill.amount > 0 ? Math.min(100, Math.round((paidAmount / bill.amount) * 100)) : 0;
+                            const isInstallmentMode = Boolean(bill.allowInstallment);
+                            const rawInputVal = miscInstallmentInputs[bill.id] !== undefined ? miscInstallmentInputs[bill.id] : String(remainingAmount);
+                            const enteredPayAmt = getEffectiveInstallmentAmount(bill);
+                            const isAmountValid = enteredPayAmt > 0 && enteredPayAmt <= remainingAmount;
+                            const canPayWithSavings = isAmountValid && currentStudent.savingsBalance >= enteredPayAmt;
                             const isPending = bill.status === 'pending';
                             const isInCart = cartBillIds.includes(bill.id);
                             return (
-                              <div key={bill.id} className={`p-4 rounded-xl border bg-white shadow-xs hover:border-slate-300 transition-all flex flex-col sm:flex-row justify-between items-start sm:items-center gap-3 ${isInCart ? 'border-indigo-300 bg-indigo-50/20' : 'border-slate-200'}`}>
-                                {!midtransStatus?.isDisabled && (
-                                  <div className="flex items-center shrink-0 pr-1">
-                                    <button
-                                      type="button"
-                                      id={`cart-checkbox-misc-${bill.id}`}
-                                      onClick={() => handleToggleCart(bill.id)}
-                                      aria-pressed={isInCart}
-                                      className={`relative inline-flex items-center justify-center w-8 h-8 rounded-lg border transition-all cursor-pointer shrink-0 ${
-                                        isInCart
-                                          ? 'bg-indigo-600 border-indigo-600 text-white shadow-sm shadow-indigo-200'
-                                          : 'bg-slate-50 border-slate-200 text-slate-500 hover:border-indigo-300 hover:text-indigo-600 hover:bg-indigo-50/60'
-                                      }`}
-                                      title={isInCart ? 'Hapus dari keranjang pembayaran' : 'Masukkan ke keranjang untuk bayar sekaligus'}
-                                    >
-                                      <ShoppingCart size={15} strokeWidth={2.2} />
-                                      {isInCart && (
-                                        <span className="absolute -top-1 -right-1 w-3.5 h-3.5 rounded-full bg-emerald-500 text-white flex items-center justify-center ring-2 ring-white">
-                                          <Check size={8} strokeWidth={3.5} />
-                                        </span>
-                                      )}
-                                    </button>
-                                  </div>
-                                )}
-                                <div className="flex-1">
-                                  <span className="text-[9px] font-mono text-slate-400 block tracking-wider uppercase">Ref: {bill.id.substring(0, 10).toUpperCase()}</span>
-                                  <div className="flex items-center gap-1.5 flex-wrap mt-0.5">
-                                    <h6 className="font-bold text-slate-800 text-xs leading-tight">{bill.title}</h6>
-                                    {bill.isMonthly && (
-                                      <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[8px] font-bold tracking-wider bg-purple-50 text-purple-700 border border-purple-200 uppercase">
-                                        Bulanan {bill.month ? `• ${bill.month}` : ''}
-                                      </span>
-                                    )}
-                                    {isPending && (
-                                      <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[8px] font-bold tracking-wider bg-amber-50 text-amber-700 border border-amber-100 uppercase animate-pulse">
-                                        <Clock size={8} /> Pending
-                                      </span>
-                                    )}
-                                  </div>
-                                  <p className="text-[10px] text-slate-500 mt-1">
-                                    Dibuat: {new Date(bill.createdAt).toLocaleDateString('id-ID', {day: 'numeric', month: 'short', year: 'numeric'})}
-                                  </p>
-                                </div>
-                                <div className="flex flex-col items-end gap-2 self-stretch sm:self-auto shrink-0 border-t sm:border-t-0 pt-2 sm:pt-0 border-slate-100">
-                                  <span className="font-mono font-bold text-slate-800 text-xs">Rp {bill.amount.toLocaleString('id-ID')}</span>
-                                  
-                                  <div className="flex gap-1.5 w-full sm:w-auto">
-                                    {/* Pay with Savings option */}
-                                    <button
-                                      type="button"
-                                      disabled={!canPayWithSavings || miscSavingsPayingId === bill.id}
-                                      onClick={() => handlePayMiscWithSavingsLocal(bill)}
-                                      className={`flex-1 sm:flex-none px-2.5 py-1.5 rounded-lg text-[9px] font-bold uppercase tracking-wider transition-all cursor-pointer flex items-center justify-center gap-1 border ${
-                                        canPayWithSavings
-                                          ? 'bg-emerald-50 hover:bg-emerald-600 border-emerald-200 text-emerald-700 hover:text-white shadow-2xs'
-                                          : 'bg-slate-50 border-slate-200 text-slate-400 cursor-not-allowed'
-                                      }`}
-                                      title={canPayWithSavings ? 'Bayar langsung menggunakan saldo tabungan siswa' : 'Saldo tabungan tidak mencukupi'}
-                                    >
-                                      <Wallet size={11} />
-                                      <span>Potong Tabungan</span>
-                                    </button>
-
-                                    {/* Pay with Midtrans Option */}
-                                    {!midtransStatus?.isDisabled && (
+                              <div key={bill.id} className={`p-4 rounded-xl border bg-white shadow-xs hover:border-slate-300 transition-all flex flex-col gap-3 ${isInCart ? 'border-indigo-300 bg-indigo-50/20' : 'border-slate-200'}`}>
+                                <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-3">
+                                  {!midtransStatus?.isDisabled && (
+                                    <div className="flex items-center shrink-0 pr-1">
                                       <button
                                         type="button"
-                                        onClick={() => onPayMiscSnap && onPayMiscSnap(bill)}
-                                        className={`flex-1 sm:flex-none px-2.5 py-1.5 font-bold rounded-lg text-[9px] uppercase tracking-wider transition-all cursor-pointer flex items-center justify-center gap-1 shadow-2xs ${
-                                          isPending
-                                            ? 'bg-amber-500 hover:bg-amber-600 border border-amber-500 text-white shadow-sm'
-                                            : 'bg-blue-600 hover:bg-blue-750 border border-blue-600 text-white shadow-sm'
+                                        id={`cart-checkbox-misc-${bill.id}`}
+                                        onClick={() => handleToggleCart(bill.id)}
+                                        aria-pressed={isInCart}
+                                        className={`relative inline-flex items-center justify-center w-8 h-8 rounded-lg border transition-all cursor-pointer shrink-0 ${
+                                          isInCart
+                                            ? 'bg-indigo-600 border-indigo-600 text-white shadow-sm shadow-indigo-200'
+                                            : 'bg-slate-50 border-slate-200 text-slate-500 hover:border-indigo-300 hover:text-indigo-600 hover:bg-indigo-50/60'
                                         }`}
+                                        title={isInCart ? 'Hapus dari keranjang pembayaran' : 'Masukkan ke keranjang untuk bayar sekaligus (sisa penuh)'}
                                       >
-                                        <CreditCard size={11} />
-                                        <span>{isPending ? 'Lanjutkan' : 'Bayar Online'}</span>
+                                        <ShoppingCart size={15} strokeWidth={2.2} />
+                                        {isInCart && (
+                                          <span className="absolute -top-1 -right-1 w-3.5 h-3.5 rounded-full bg-emerald-500 text-white flex items-center justify-center ring-2 ring-white">
+                                            <Check size={8} strokeWidth={3.5} />
+                                          </span>
+                                        )}
                                       </button>
+                                    </div>
+                                  )}
+                                  <div className="flex-1">
+                                    <span className="text-[9px] font-mono text-slate-400 block tracking-wider uppercase">Ref: {bill.id.substring(0, 10).toUpperCase()}</span>
+                                    <div className="flex items-center gap-1.5 flex-wrap mt-0.5">
+                                      <h6 className="font-bold text-slate-800 text-xs leading-tight">{bill.title}</h6>
+                                      {isInstallmentMode && (
+                                        <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[8px] font-extrabold tracking-wider bg-indigo-50 text-indigo-700 border border-indigo-200 uppercase">
+                                          Cicilan Bebas
+                                        </span>
+                                      )}
+                                      {bill.isMonthly && (
+                                        <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[8px] font-bold tracking-wider bg-purple-50 text-purple-700 border border-purple-200 uppercase">
+                                          Bulanan {bill.month ? `• ${bill.month}` : ''}
+                                        </span>
+                                      )}
+                                      {isPending && (
+                                        <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[8px] font-bold tracking-wider bg-amber-50 text-amber-700 border border-amber-100 uppercase animate-pulse">
+                                          <Clock size={8} /> Pending
+                                        </span>
+                                      )}
+                                    </div>
+                                    <p className="text-[10px] text-slate-500 mt-1">
+                                      Dibuat: {new Date(bill.createdAt).toLocaleDateString('id-ID', {day: 'numeric', month: 'short', year: 'numeric'})}
+                                    </p>
+                                  </div>
+                                  <div className="flex flex-col items-end gap-1 self-stretch sm:self-auto shrink-0 border-t sm:border-t-0 pt-2 sm:pt-0 border-slate-100">
+                                    {isInstallmentMode ? (
+                                      <>
+                                        <span className="text-[9px] text-slate-500 font-semibold">Sisa Tagihan</span>
+                                        <span className="font-mono font-extrabold text-indigo-700 text-sm">Rp {remainingAmount.toLocaleString('id-ID')}</span>
+                                        <span className="text-[9px] text-slate-400 font-mono">Total: Rp {bill.amount.toLocaleString('id-ID')}</span>
+                                      </>
+                                    ) : (
+                                      <span className="font-mono font-bold text-slate-800 text-xs">Rp {bill.amount.toLocaleString('id-ID')}</span>
                                     )}
                                   </div>
+                                </div>
+
+                                {/* Progress & Flexible Installment Input Box */}
+                                {isInstallmentMode && (
+                                  <div className="p-3 rounded-xl bg-indigo-50/50 border border-indigo-100 space-y-2.5">
+                                    <div className="space-y-1">
+                                      <div className="flex items-center justify-between text-[10px]">
+                                        <span className="text-slate-600 font-semibold">
+                                          Terbayar: <strong className="text-emerald-700 font-mono">Rp {paidAmount.toLocaleString('id-ID')}</strong> ({progressPct}%)
+                                        </span>
+                                        <span className="text-slate-600 font-semibold">
+                                          Sisa: <strong className="text-indigo-700 font-mono">Rp {remainingAmount.toLocaleString('id-ID')}</strong>
+                                        </span>
+                                      </div>
+                                      <div className="w-full h-1.5 rounded-full bg-indigo-100 overflow-hidden">
+                                        <div
+                                          className="h-full bg-emerald-500 transition-all rounded-full"
+                                          style={{ width: `${progressPct}%` }}
+                                        />
+                                      </div>
+                                    </div>
+
+                                    <div className="space-y-1.5">
+                                      <label className="block text-[10px] font-bold text-slate-700">
+                                        Nominal Bayar / Cicilan Bebas (Rp):
+                                      </label>
+                                      <div className="flex flex-col sm:flex-row gap-2">
+                                        <input
+                                          type="number"
+                                          min={1000}
+                                          max={remainingAmount}
+                                          step={1000}
+                                          value={rawInputVal}
+                                          onChange={(e) => setMiscInstallmentInputs(prev => ({ ...prev, [bill.id]: e.target.value }))}
+                                          placeholder={`Maks Rp ${remainingAmount.toLocaleString('id-ID')}`}
+                                          className="flex-1 px-3 py-1.5 bg-white border border-indigo-200 rounded-lg text-xs font-mono font-bold text-slate-800 focus:outline-none focus:ring-2 focus:ring-indigo-400"
+                                        />
+                                        <div className="flex flex-wrap gap-1">
+                                          {[100000, 200000].filter(v => v < remainingAmount).map(preset => (
+                                            <button
+                                              key={preset}
+                                              type="button"
+                                              onClick={() => setMiscInstallmentInputs(prev => ({ ...prev, [bill.id]: String(preset) }))}
+                                              className="px-2 py-1 bg-white hover:bg-indigo-100 border border-indigo-200 text-indigo-700 rounded-md text-[9px] font-bold cursor-pointer"
+                                            >
+                                              Rp {(preset / 1000).toLocaleString('id-ID')}rb
+                                            </button>
+                                          ))}
+                                          <button
+                                            type="button"
+                                            onClick={() => setMiscInstallmentInputs(prev => ({ ...prev, [bill.id]: String(remainingAmount) }))}
+                                            className="px-2 py-1 bg-indigo-600 hover:bg-indigo-700 text-white rounded-md text-[9px] font-bold cursor-pointer"
+                                          >
+                                            Lunasi
+                                          </button>
+                                        </div>
+                                      </div>
+                                      {!isAmountValid && (
+                                        <p className="text-[9.5px] text-rose-600 font-semibold">
+                                          Masukkan nominal antara Rp 1 s/d Rp {remainingAmount.toLocaleString('id-ID')}.
+                                        </p>
+                                      )}
+                                    </div>
+
+                                    {Array.isArray(bill.installments) && bill.installments.length > 0 && (
+                                      <div className="pt-2 border-t border-indigo-100/80 space-y-1">
+                                        <span className="text-[9px] font-bold text-slate-500 uppercase tracking-wider block">
+                                          Riwayat Cicilan ({bill.installments.length}x):
+                                        </span>
+                                        <div className="space-y-1">
+                                          {bill.installments.map((inst, idx) => (
+                                            <div key={inst.id || idx} className="flex items-center justify-between text-[10px] bg-white/80 px-2 py-1 rounded border border-indigo-100">
+                                              <span className="text-slate-600">
+                                                Cicilan #{idx + 1} • {new Date(inst.paidAt).toLocaleDateString('id-ID', { day: 'numeric', month: 'short', year: 'numeric' })} ({inst.paymentMethod})
+                                              </span>
+                                              <span className="font-mono font-bold text-emerald-700">Rp {Number(inst.amount || 0).toLocaleString('id-ID')}</span>
+                                            </div>
+                                          ))}
+                                        </div>
+                                      </div>
+                                    )}
+                                  </div>
+                                )}
+
+                                <div className="flex gap-1.5 w-full sm:w-auto sm:justify-end">
+                                  {/* Pay with Savings option */}
+                                  <button
+                                    type="button"
+                                    disabled={!canPayWithSavings || miscSavingsPayingId === bill.id}
+                                    onClick={() => handlePayMiscWithSavingsLocal(bill, isInstallmentMode ? enteredPayAmt : undefined)}
+                                    className={`flex-1 sm:flex-none px-2.5 py-1.5 rounded-lg text-[9px] font-bold uppercase tracking-wider transition-all cursor-pointer flex items-center justify-center gap-1 border ${
+                                      canPayWithSavings
+                                        ? 'bg-emerald-50 hover:bg-emerald-600 border-emerald-200 text-emerald-700 hover:text-white shadow-2xs'
+                                        : 'bg-slate-50 border-slate-200 text-slate-400 cursor-not-allowed'
+                                    }`}
+                                    title={canPayWithSavings ? 'Bayar menggunakan saldo tabungan siswa' : 'Saldo tabungan tidak mencukupi atau nominal tidak valid'}
+                                  >
+                                    <Wallet size={11} />
+                                    <span>{isInstallmentMode ? 'Cicil via Tabungan' : 'Potong Tabungan'}</span>
+                                  </button>
+
+                                  {/* Pay with Midtrans Option */}
+                                  {!midtransStatus?.isDisabled && (
+                                    <button
+                                      type="button"
+                                      disabled={!isAmountValid}
+                                      onClick={() => {
+                                        if (!onPayMiscSnap) return;
+                                        if (isInstallmentMode) {
+                                          const minOnline = Math.min(1000, remainingAmount);
+                                          if (enteredPayAmt < minOnline) {
+                                            alert(`Nominal minimal pembayaran online adalah Rp ${minOnline.toLocaleString('id-ID')}.`);
+                                            return;
+                                          }
+                                          onPayMiscSnap(bill, enteredPayAmt);
+                                        } else {
+                                          onPayMiscSnap(bill);
+                                        }
+                                      }}
+                                      className={`flex-1 sm:flex-none px-2.5 py-1.5 font-bold rounded-lg text-[9px] uppercase tracking-wider transition-all cursor-pointer flex items-center justify-center gap-1 shadow-2xs disabled:opacity-50 ${
+                                        isPending
+                                          ? 'bg-amber-500 hover:bg-amber-600 border border-amber-500 text-white shadow-sm'
+                                          : 'bg-blue-600 hover:bg-blue-750 border border-blue-600 text-white shadow-sm'
+                                      }`}
+                                    >
+                                      <CreditCard size={11} />
+                                      <span>{isPending ? 'Lanjutkan' : isInstallmentMode ? 'Bayar Cicilan Online' : 'Bayar Online'}</span>
+                                    </button>
+                                  )}
                                 </div>
                               </div>
                             );
@@ -6469,7 +6624,7 @@ export default function StudentPanel({
                   <p className="text-slate-400 text-[10px] font-medium leading-none mt-1">
                     Total: <strong className="text-indigo-400 font-mono text-xs">Rp {(
                       bills.filter(b => cartBillIds.includes(b.id)).reduce((sum, b) => sum + b.amount, 0) +
-                      (miscBills || []).filter(b => cartBillIds.includes(b.id)).reduce((sum, b) => sum + b.amount, 0) +
+                      (miscBills || []).filter(b => cartBillIds.includes(b.id)).reduce((sum, b) => sum + Math.max(0, Number(b.amount || 0) - Number(b.paidAmount || 0)), 0) +
                       cartBillIds
                         .filter(id => typeof id === "string" && id.startsWith("savings-deposit-"))
                         .reduce((sum, id) => {

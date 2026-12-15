@@ -1509,13 +1509,19 @@ export default function App() {
     }
   };
 
-  const handlePayMiscSnap = async (bill: MiscBill) => {
+  const handlePayMiscSnap = async (bill: MiscBill, installmentAmount?: number) => {
     try {
       setIsLoading(true);
+      const remaining = Math.max(0, Number(bill.amount || 0) - Number(bill.paidAmount || 0));
+      const requestedAmount = installmentAmount !== undefined && installmentAmount > 0 ? Math.round(installmentAmount) : undefined;
       const res = await fetch('/api/pay-misc-snap', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ billId: bill.id, origin: window.location.origin })
+        body: JSON.stringify({
+          billId: bill.id,
+          installmentAmount: requestedAmount,
+          origin: window.location.origin
+        })
       });
 
       if (!res.ok) {
@@ -1524,10 +1530,12 @@ export default function App() {
       }
 
       const payData = await res.json();
+      const finalAmount = Number(payData.totalAmount) || requestedAmount || remaining || bill.amount;
+      const isPartial = bill.allowInstallment && (finalAmount < bill.amount || Number(bill.paidAmount || 0) > 0);
       setPayToken(payData.token);
       setPayOrderId(payData.orderId);
-      setPayAmount(payData.totalAmount || bill.amount);
-      setPayItemName(bill.title);
+      setPayAmount(finalAmount);
+      setPayItemName(isPartial ? `Cicilan ${bill.title}` : bill.title);
       setPayIsSimulated(payData.isSimulated);
 
       const targetStudent = studentsList.find(s => s.id === bill.studentId) || currentStudent;

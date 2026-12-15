@@ -580,14 +580,22 @@ export default function AdminPanel({
   }, [students]);
 
   // States for Revisi Detail Tagihan Pembayaran Lain-lain
+  const [miscAllowInstallment, setMiscAllowInstallment] = useState(false);
   const [isEditMiscOpen, setIsEditMiscOpen] = useState(false);
   const [editingMiscBill, setEditingMiscBill] = useState<any | null>(null);
   const [editMiscTitle, setEditMiscTitle] = useState("");
   const [editMiscAmount, setEditMiscAmount] = useState("");
   const [editMiscIsMonthly, setEditMiscIsMonthly] = useState(false);
   const [editMiscMonth, setEditMiscMonth] = useState("");
+  const [editMiscAllowInstallment, setEditMiscAllowInstallment] = useState(false);
   const [isUpdatingMisc, setIsUpdatingMisc] = useState(false);
   const [updateAllWithSameTitle, setUpdateAllWithSameTitle] = useState(false);
+
+  // States for Modal Pembayaran Cicilan Bebas (Teller)
+  const [installmentPayBill, setInstallmentPayBill] = useState<MiscBill | null>(null);
+  const [installmentPayAmount, setInstallmentPayAmount] = useState("");
+  const [installmentPayNote, setInstallmentPayNote] = useState("");
+  const [isSubmittingInstallmentPay, setIsSubmittingInstallmentPay] = useState(false);
 
   // States for Hapus Massal Tagihan Pembayaran Lain-lain
   const [isDeleteMiscBulkOpen, setIsDeleteMiscBulkOpen] = useState(false);
@@ -637,7 +645,8 @@ export default function AdminPanel({
         title: miscTitle.trim(),
         amount: amountNum,
         isMonthly: miscBillingType === "monthly",
-        selectedMonths: miscBillingType === "monthly" ? miscSelectedMonths : []
+        selectedMonths: miscBillingType === "monthly" ? miscSelectedMonths : [],
+        allowInstallment: miscAllowInstallment
       };
 
       const res = await fetch("/api/admin/create-misc-bill", {
@@ -659,6 +668,7 @@ export default function AdminPanel({
       setMiscStudentSearchQuery("");
       setMiscBillingType("once");
       setMiscSelectedMonths([]);
+      setMiscAllowInstallment(false);
       onRefresh();
     } catch (err: any) {
       console.error(err);
@@ -668,11 +678,117 @@ export default function AdminPanel({
     }
   };
 
+  const handleOpenInstallmentPayModal = (bill: MiscBill) => {
+    const paidSoFar = Math.max(0, Number(bill.paidAmount || 0));
+    const remaining = Math.max(0, Number(bill.amount || 0) - paidSoFar);
+    setInstallmentPayBill(bill);
+    setInstallmentPayAmount(remaining > 0 ? String(remaining) : "");
+    setInstallmentPayNote("");
+  };
+
+  const handleSubmitInstallmentPay = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!installmentPayBill) return;
+    const bill = miscBills.find((b) => b.id === installmentPayBill.id) || installmentPayBill;
+    const paidSoFar = Math.max(0, Number(bill.paidAmount || 0));
+    const remaining = Math.max(0, Number(bill.amount || 0) - paidSoFar);
+    const payVal = Math.round(Number(installmentPayAmount));
+    if (!Number.isFinite(payVal) || payVal <= 0) {
+      alert("Nominal cicilan harus berupa angka positif.");
+      return;
+    }
+    if (payVal > remaining) {
+      alert(`Nominal cicilan tidak boleh melebihi sisa tagihan (Rp ${remaining.toLocaleString("id-ID")}).`);
+      return;
+    }
+
+    try {
+      setIsSubmittingInstallmentPay(true);
+      const res = await fetch("/api/admin/pay-misc-manual", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          billId: bill.id,
+          installmentAmount: payVal,
+          note: installmentPayNote.trim() || undefined,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || "Gagal memproses pembayaran cicilan.");
+      }
+      const updatedBill: MiscBill = data.bill || bill;
+      const targetStudent =
+        studentsById.get(updatedBill.studentId) ||
+        students.find((st) => st.id === updatedBill.studentId);
+
+      setInstallmentPayBill(null);
+      setInstallmentPayAmount("");
+      setInstallmentPayNote("");
+
+      if (targetStudent) {
+        const isPartial = updatedBill.status !== "paid";
+        setReceiptToPrint({
+          type: "misc",
+          detail: {
+            ...updatedBill,
+            title: isPartial ? `Cicilan ${updatedBill.title}` : updatedBill.title,
+            amount: payVal,
+            paidAt: data.installment?.paidAt || updatedBill.paidAt || new Date().toISOString(),
+            paymentMethod: "Manual Teller (Sekolah)",
+          },
+          student: targetStudent,
+        });
+        setPrintId("print-receipt-section");
+      }
+
+      notifyFinancialUpdateLocally();
+      onRefresh();
+    } catch (err: any) {
+      console.error(err);
+      alert(err.message || "Gagal memproses pembayaran cicilan.");
+    } finally {
+      setIsSubmittingInstallmentPay(false);
+    }
+  };
+
+  const handleCancelSingleInstallment = async (billId: string, installmentId: string) => {
+    const confirmCancel = window.confirm(
+      "Batalkan setoran cicilan ini? Saldo terbayar tagihan akan dikurangi sesuai nominal cicilan ini (dan jika dari tabungan, saldo tabungan siswa akan dikembalikan)."
+    );
+    if (!confirmCancel) return;
+    try {
+      const res = await fetch("/api/admin/cancel-misc-payment", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ billId, installmentId }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || "Gagal membatalkan cicilan.");
+      }
+      if (data.bill && installmentPayBill?.id === billId) {
+        setInstallmentPayBill(data.bill);
+        const rem = Math.max(0, Number(data.bill.amount || 0) - Number(data.bill.paidAmount || 0));
+        setInstallmentPayAmount(rem > 0 ? String(rem) : "");
+      }
+      notifyFinancialUpdateLocally();
+      onRefresh();
+    } catch (err: any) {
+      console.error(err);
+      alert(err.message || "Gagal membatalkan cicilan.");
+    }
+  };
+
   const handlePayMiscManualLocal = async (billId: string) => {
+    const targetBill = miscBills.find((b) => b.id === billId);
+    if (targetBill?.allowInstallment) {
+      handleOpenInstallmentPayModal(targetBill);
+      return;
+    }
+
     const confirmPay = window.confirm("Apakah Anda yakin ingin memproses pembayaran TUNAI manual (Teller) untuk tagihan ini?");
     if (!confirmPay) return;
-
-    const targetBill = miscBills.find((b) => b.id === billId);
     const nowIso = new Date().toISOString();
     const tempOrderId = `MISC-MANUAL-${Date.now()}`;
     const targetStudent = targetBill
@@ -1882,6 +1998,7 @@ export default function AdminPanel({
     setEditMiscAmount(String(bill.amount));
     setEditMiscIsMonthly(Boolean(bill.isMonthly));
     setEditMiscMonth(bill.month || "");
+    setEditMiscAllowInstallment(Boolean(bill.allowInstallment));
     setUpdateAllWithSameTitle(false);
     setIsEditMiscOpen(true);
   };
@@ -1912,7 +2029,8 @@ export default function AdminPanel({
           amount: amountNum,
           updateAllWithSameTitle,
           isMonthly: editMiscIsMonthly,
-          month: editMiscIsMonthly ? editMiscMonth : ""
+          month: editMiscIsMonthly ? editMiscMonth : "",
+          allowInstallment: editMiscAllowInstallment
         })
       });
       const data = await res.json();
@@ -3745,13 +3863,14 @@ export default function AdminPanel({
       );
       return;
     }
+    const remainingAmount = Math.max(0, Number(bill.amount || 0) - Number(bill.paidAmount || 0));
     const newItem = {
       id: `cart-misc-${bill.id}`,
       type: "misc" as const,
       student,
-      amount: bill.amount,
+      amount: bill.allowInstallment && remainingAmount > 0 ? remainingAmount : bill.amount,
       billId: bill.id,
-      notes: bill.title,
+      notes: bill.paidAmount && bill.paidAmount > 0 ? `Sisa ${bill.title}` : bill.title,
     };
     setPaymentCart((prev) => [...prev, newItem]);
   };
@@ -8276,18 +8395,33 @@ export default function AdminPanel({
                                         <tbody className="divide-y divide-slate-100">
                                           {studentMiscBills.map((bill) => {
                                             const isInCart = paymentCart.some((c) => c.type === "misc" && c.billId === bill.id);
+                                            const paidAmt = Math.max(0, Number(bill.paidAmount || 0));
+                                            const remAmt = Math.max(0, Number(bill.amount || 0) - paidAmt);
                                             return (
                                               <tr key={bill.id} className="hover:bg-slate-50/50">
                                                 <td className="py-3">
-                                                  <div className="font-extrabold text-slate-800 leading-snug">
-                                                    {bill.title}
+                                                  <div className="flex items-center gap-1.5 flex-wrap">
+                                                    <span className="font-extrabold text-slate-800 leading-snug">
+                                                      {bill.title}
+                                                    </span>
+                                                    {bill.allowInstallment && bill.status !== "paid" && (
+                                                      <span className="px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 border border-indigo-200 text-[8.5px] font-bold uppercase tracking-wide">
+                                                        Cicilan Bebas
+                                                      </span>
+                                                    )}
                                                   </div>
                                                   <div className="text-[9px] text-slate-400 font-mono mt-0.5">
                                                     Ref ID: {bill.id.substring(0, 8).toUpperCase()}...
                                                   </div>
                                                 </td>
                                                 <td className="py-3 font-mono font-bold text-slate-700">
-                                                  Rp {bill.amount.toLocaleString("id-ID")}
+                                                  <div>Rp {bill.amount.toLocaleString("id-ID")}</div>
+                                                  {bill.allowInstallment && bill.status !== "paid" && (
+                                                    <div className="text-[9px] font-sans font-semibold mt-0.5 flex flex-col gap-0.5">
+                                                      <span className="text-emerald-700">Terbayar: Rp {paidAmt.toLocaleString("id-ID")}</span>
+                                                      <span className="text-rose-600">Sisa: Rp {remAmt.toLocaleString("id-ID")}</span>
+                                                    </div>
+                                                  )}
                                                 </td>
                                                 <td className="py-3">
                                                   {bill.status === "paid" ? (
@@ -8297,6 +8431,10 @@ export default function AdminPanel({
                                                   ) : bill.status === "pending" ? (
                                                     <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[9px] font-extrabold bg-amber-50 text-amber-700 border border-amber-200 uppercase animate-pulse">
                                                       <Clock size={9} /> PENDING
+                                                    </span>
+                                                  ) : paidAmt > 0 ? (
+                                                    <span className="inline-flex items-center gap-0.5 text-indigo-700 font-bold bg-indigo-50 px-1.5 py-0.5 rounded text-[9px] border border-indigo-200">
+                                                      Dicicil ({bill.installments?.length || 1}x)
                                                     </span>
                                                   ) : (
                                                     <span className="inline-flex items-center gap-0.5 text-slate-600 font-bold bg-slate-100 px-1.5 py-0.5 rounded text-[9px] border border-slate-200">
@@ -8370,7 +8508,7 @@ export default function AdminPanel({
                                                           className="px-2 py-1 bg-emerald-600 hover:bg-emerald-750 text-white font-bold rounded text-[9px] uppercase tracking-wider flex items-center gap-1 transition-all cursor-pointer shadow-xs"
                                                         >
                                                           <CheckCircle size={9} />
-                                                          Bayar Tunai
+                                                          {bill.allowInstallment ? "Bayar / Cicil" : "Bayar Tunai"}
                                                         </button>
                                                       </>
                                                     )}
@@ -10720,12 +10858,31 @@ export default function AdminPanel({
                                       Sekali Bayar
                                     </span>
                                   )}
+                                  {bill.allowInstallment && (
+                                    <span className="px-1.5 py-0.5 bg-indigo-50 text-indigo-700 border border-indigo-200 rounded font-bold text-[9px] uppercase tracking-wide">
+                                      Cicilan Bebas
+                                    </span>
+                                  )}
                                   <span className="text-[10px] text-slate-400 font-mono">Ref ID: {bill.id.toUpperCase()}</span>
                                 </div>
                               </div>
                             </td>
                             <td className="px-5 py-4">
-                              <span className="font-mono font-bold text-slate-800">Rp {bill.amount.toLocaleString("id-ID")}</span>
+                              {(() => {
+                                const paidAmt = Math.max(0, Number(bill.paidAmount || 0));
+                                const remAmt = Math.max(0, Number(bill.amount || 0) - paidAmt);
+                                return (
+                                  <div className="flex flex-col gap-0.5">
+                                    <span className="font-mono font-bold text-slate-800">Rp {bill.amount.toLocaleString("id-ID")}</span>
+                                    {bill.allowInstallment && bill.status !== "paid" && (
+                                      <div className="text-[10px] font-sans leading-tight">
+                                        <span className="text-emerald-700 font-semibold block">Terbayar: Rp {paidAmt.toLocaleString("id-ID")}</span>
+                                        <span className="text-rose-600 font-bold block">Sisa: Rp {remAmt.toLocaleString("id-ID")}</span>
+                                      </div>
+                                    )}
+                                  </div>
+                                );
+                              })()}
                             </td>
                             <td className="px-5 py-4">
                               <div className="flex flex-col items-start gap-1">
@@ -10743,6 +10900,10 @@ export default function AdminPanel({
                                 ) : bill.status === "pending" ? (
                                   <span className="px-2 py-0.5 bg-amber-50 text-amber-700 border border-amber-200 rounded-md font-extrabold text-[9px] uppercase tracking-wider flex items-center gap-1 animate-pulse">
                                     <Clock size={10} /> PENDING
+                                  </span>
+                                ) : Number(bill.paidAmount || 0) > 0 ? (
+                                  <span className="px-2 py-0.5 bg-indigo-50 text-indigo-700 border border-indigo-200 rounded-md font-bold text-[9px] uppercase tracking-wider flex items-center gap-1">
+                                    Dicicil ({bill.installments?.length || 1}x)
                                   </span>
                                 ) : (
                                   <span className="px-2 py-0.5 bg-slate-100 text-slate-600 border border-slate-200 rounded-md font-bold text-[9px] uppercase tracking-wider flex items-center gap-1">
@@ -10779,7 +10940,7 @@ export default function AdminPanel({
                                       className="px-2.5 py-1 bg-emerald-600 hover:bg-emerald-750 text-white font-bold rounded-lg text-[10px] transition-all cursor-pointer flex items-center gap-1 shadow-2xs"
                                     >
                                       <CheckCircle size={11} />
-                                      <span>Bayar Tunai</span>
+                                      <span>{bill.allowInstallment ? "Bayar / Cicil" : "Bayar Tunai"}</span>
                                     </button>
                                     <button
                                       type="button"
@@ -11561,6 +11722,23 @@ export default function AdminPanel({
                       />
                     </div>
 
+                    <div className="bg-indigo-50/70 p-3 rounded-xl border border-indigo-100">
+                      <label className="flex items-start gap-2.5 cursor-pointer select-none">
+                        <input
+                          type="checkbox"
+                          checked={miscAllowInstallment}
+                          onChange={(e) => setMiscAllowInstallment(e.target.checked)}
+                          className="mt-0.5 rounded text-indigo-600 focus:ring-indigo-500 cursor-pointer h-3.5 w-3.5"
+                        />
+                        <div className="flex flex-col gap-0.5 text-left">
+                          <span className="font-bold text-slate-800 text-[11px]">Izinkan Cicilan Bebas (Angsuran Fleksibel)</span>
+                          <span className="text-[10px] text-slate-500 leading-tight">
+                            Siswa dan bendahara dapat membayar sebagian dengan nominal bebas hingga lunas.
+                          </span>
+                        </div>
+                      </label>
+                    </div>
+
                     <div className="flex gap-2.5 mt-4 border-t border-slate-150 pt-4">
                       <button
                         type="button"
@@ -11785,6 +11963,24 @@ export default function AdminPanel({
                           * Nominal tidak dapat diedit karena tagihan ini sudah lunas. Jika ingin mengubah nominal, silakan batalkan pembayaran terlebih dahulu atau aktifkan opsi Revisi Massal di bawah.
                         </p>
                       )}
+                    </div>
+
+                    <div className="bg-sky-50/70 p-3 rounded-xl border border-sky-100">
+                      <label className="flex items-start gap-2.5 cursor-pointer select-none">
+                        <input
+                          type="checkbox"
+                          checked={editMiscAllowInstallment}
+                          onChange={(e) => setEditMiscAllowInstallment(e.target.checked)}
+                          disabled={editingMiscBill.status === "paid" && !updateAllWithSameTitle}
+                          className="mt-0.5 rounded text-sky-600 focus:ring-sky-500 cursor-pointer h-3.5 w-3.5 disabled:opacity-50"
+                        />
+                        <div className="flex flex-col gap-0.5 text-left">
+                          <span className="font-bold text-slate-800 text-[11px]">Izinkan Cicilan Bebas (Nominal Bebas)</span>
+                          <span className="text-[10px] text-slate-500 leading-tight">
+                            Aktifkan agar tagihan yang belum lunas bisa dicicil dengan nominal bebas. Tagihan yang sudah lunas tidak akan diubah.
+                          </span>
+                        </div>
+                      </label>
                     </div>
 
                     <div className="bg-indigo-50/60 p-3.5 rounded-xl border border-indigo-100 flex flex-col gap-2 mt-1">
@@ -22368,6 +22564,192 @@ export default function AdminPanel({
           </motion.div>
         )}
       </div>
+
+      {/* MODAL PEMBAYARAN CICILAN BEBAS (TELLER) */}
+      {installmentPayBill && (() => {
+        const liveBill = miscBills.find((b) => b.id === installmentPayBill.id) || installmentPayBill;
+        const targetStudent =
+          studentsById.get(liveBill.studentId) ||
+          students.find((st) => st.id === liveBill.studentId);
+        const totalAmt = Math.max(0, Number(liveBill.amount || 0));
+        const paidAmt = Math.max(0, Number(liveBill.paidAmount || 0));
+        const remAmt = Math.max(0, totalAmt - paidAmt);
+        const progressPct = totalAmt > 0 ? Math.min(100, Math.round((paidAmt / totalAmt) * 100)) : 0;
+        const history = Array.isArray(liveBill.installments) ? liveBill.installments : [];
+
+        return (
+          <div
+            className="fixed inset-0 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center z-[110] p-4 font-sans text-left"
+            onClick={(e) => {
+              if (e.target === e.currentTarget && !isSubmittingInstallmentPay) {
+                setInstallmentPayBill(null);
+              }
+            }}
+          >
+            <div className="bg-white rounded-2xl w-full max-w-md border border-slate-200 shadow-2xl overflow-hidden max-h-[90vh] flex flex-col">
+              <div className="px-5 py-4 bg-slate-50 border-b border-slate-200 flex justify-between items-center shrink-0">
+                <div>
+                  <h4 className="font-extrabold text-slate-800 text-sm flex items-center gap-2">
+                    <Banknote size={16} className="text-emerald-600" />
+                    <span>Bayar Cicilan / Tunai (Teller)</span>
+                  </h4>
+                  <p className="text-[10px] text-slate-500 mt-0.5">
+                    {liveBill.title} &bull; {targetStudent?.name || "Siswa"} ({targetStudent?.class || "-"})
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  disabled={isSubmittingInstallmentPay}
+                  onClick={() => setInstallmentPayBill(null)}
+                  className="text-slate-400 hover:text-slate-600 font-bold text-lg cursor-pointer px-1"
+                >
+                  &times;
+                </button>
+              </div>
+
+              <div className="p-5 overflow-y-auto flex flex-col gap-4 text-xs">
+                <div className="bg-slate-50 p-3.5 rounded-xl border border-slate-200 flex flex-col gap-2">
+                  <div className="grid grid-cols-3 gap-2 text-center">
+                    <div className="bg-white p-2 rounded-lg border border-slate-200">
+                      <span className="block text-[9.5px] font-bold text-slate-500 uppercase">Total</span>
+                      <span className="block font-mono font-extrabold text-slate-800 mt-0.5 text-[11px]">
+                        Rp {totalAmt.toLocaleString("id-ID")}
+                      </span>
+                    </div>
+                    <div className="bg-emerald-50 p-2 rounded-lg border border-emerald-200">
+                      <span className="block text-[9.5px] font-bold text-emerald-700 uppercase">Terbayar</span>
+                      <span className="block font-mono font-extrabold text-emerald-800 mt-0.5 text-[11px]">
+                        Rp {paidAmt.toLocaleString("id-ID")}
+                      </span>
+                    </div>
+                    <div className="bg-rose-50 p-2 rounded-lg border border-rose-200">
+                      <span className="block text-[9.5px] font-bold text-rose-700 uppercase">Sisa</span>
+                      <span className="block font-mono font-extrabold text-rose-800 mt-0.5 text-[11px]">
+                        Rp {remAmt.toLocaleString("id-ID")}
+                      </span>
+                    </div>
+                  </div>
+                  <div className="w-full h-2 bg-slate-200 rounded-full overflow-hidden">
+                    <div
+                      className="h-full bg-emerald-500 transition-all"
+                      style={{ width: `${progressPct}%` }}
+                    />
+                  </div>
+                  <span className="text-[10px] text-slate-500 text-right font-semibold">
+                    Progres Pelunasan: {progressPct}%
+                  </span>
+                </div>
+
+                {remAmt > 0 ? (
+                  <form onSubmit={handleSubmitInstallmentPay} className="flex flex-col gap-3">
+                    <div className="flex flex-col gap-1.5">
+                      <label className="font-bold text-slate-700">Nominal Cicilan / Bayar (Rp):</label>
+                      <input
+                        type="number"
+                        min={1000}
+                        max={remAmt}
+                        step={500}
+                        value={installmentPayAmount}
+                        onChange={(e) => setInstallmentPayAmount(e.target.value)}
+                        placeholder={`Maksimal Rp ${remAmt.toLocaleString("id-ID")}`}
+                        className="w-full px-3 py-2.5 border border-slate-300 focus:border-emerald-500 focus:outline-none rounded-xl font-mono font-extrabold text-sm text-slate-900"
+                        required
+                      />
+                      <div className="flex flex-wrap gap-1.5 mt-0.5">
+                        {[100000, 200000, Math.round(remAmt / 2)].filter((v, idx, arr) => v > 0 && v < remAmt && arr.indexOf(v) === idx).map((preset) => (
+                          <button
+                            key={preset}
+                            type="button"
+                            onClick={() => setInstallmentPayAmount(String(preset))}
+                            className="px-2 py-1 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold rounded-lg text-[10px] cursor-pointer"
+                          >
+                            Rp {preset.toLocaleString("id-ID")}
+                          </button>
+                        ))}
+                        <button
+                          type="button"
+                          onClick={() => setInstallmentPayAmount(String(remAmt))}
+                          className="px-2 py-1 bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200 font-bold rounded-lg text-[10px] cursor-pointer"
+                        >
+                          Lunasi Sisa (Rp {remAmt.toLocaleString("id-ID")})
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="flex flex-col gap-1">
+                      <label className="font-bold text-slate-700">Catatan (Opsional):</label>
+                      <input
+                        type="text"
+                        value={installmentPayNote}
+                        onChange={(e) => setInstallmentPayNote(e.target.value)}
+                        placeholder="Misal: Cicilan tahap 1 tunai di TU"
+                        className="w-full px-3 py-2 border border-slate-200 focus:border-slate-400 focus:outline-none rounded-xl text-xs"
+                      />
+                    </div>
+
+                    <div className="flex gap-2 pt-2 border-t border-slate-100">
+                      <button
+                        type="button"
+                        disabled={isSubmittingInstallmentPay}
+                        onClick={() => setInstallmentPayBill(null)}
+                        className="flex-1 py-2.5 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold rounded-xl cursor-pointer"
+                      >
+                        Tutup
+                      </button>
+                      <button
+                        type="submit"
+                        disabled={isSubmittingInstallmentPay}
+                        className="flex-1 py-2.5 bg-emerald-600 hover:bg-emerald-700 disabled:bg-emerald-300 text-white font-bold rounded-xl cursor-pointer flex items-center justify-center gap-1.5 shadow-sm"
+                      >
+                        <CheckCircle size={14} />
+                        <span>{isSubmittingInstallmentPay ? "Memproses..." : "Simpan Pembayaran"}</span>
+                      </button>
+                    </div>
+                  </form>
+                ) : (
+                  <div className="p-3 bg-emerald-50 border border-emerald-200 rounded-xl text-emerald-800 font-bold text-center">
+                    Tagihan ini sudah lunas sepenuhnya.
+                  </div>
+                )}
+
+                {history.length > 0 && (
+                  <div className="border-t border-slate-200 pt-3 flex flex-col gap-2">
+                    <span className="font-extrabold text-[11px] text-slate-700 uppercase tracking-wide">
+                      Riwayat Cicilan Masuk ({history.length}x)
+                    </span>
+                    <div className="flex flex-col gap-1.5 max-h-40 overflow-y-auto">
+                      {history.map((inst, idx) => (
+                        <div
+                          key={inst.id || idx}
+                          className="flex items-center justify-between gap-2 p-2.5 bg-slate-50 border border-slate-200 rounded-lg"
+                        >
+                          <div className="flex flex-col">
+                            <span className="font-mono font-bold text-slate-800">
+                              #{idx + 1} &bull; Rp {Number(inst.amount || 0).toLocaleString("id-ID")}
+                            </span>
+                            <span className="text-[10px] text-slate-500">
+                              {inst.paymentMethod || "Manual"} &bull; {inst.paidAt ? new Date(inst.paidAt).toLocaleDateString("id-ID", { day: "numeric", month: "short", year: "numeric" }) : "-"}
+                              {inst.note ? ` • ${inst.note}` : ""}
+                            </span>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => handleCancelSingleInstallment(liveBill.id, inst.id)}
+                            className="px-2 py-1 bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 rounded font-bold text-[10px] cursor-pointer shrink-0"
+                            title="Batalkan cicilan ini"
+                          >
+                            Batal
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        );
+      })()}
 
       {/* GLOBAL KUITANSI (RECEIPT OVERLAY) POPUP */}
       {receiptToPrint && (

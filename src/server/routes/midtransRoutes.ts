@@ -1790,68 +1790,123 @@ export function createMidtransRouter(deps: MidtransRouterDeps): Router {
         }
         if (isSettled) {
           if (bill.status !== "paid") {
-            bill.status = "paid";
-            bill.paidAt = resolvedPaidAt;
-            bill.paymentMethod = actualPaymentType;
-            bill.orderId = targetOrderId;
-            if (targetTransactionId) bill.transactionId = targetTransactionId;
-            actionTaken = true;
+            const currentPaid = Number(bill.paidAmount || 0);
+            const remainingAmount = Math.max(0, Number(bill.amount) - currentPaid);
+            const existingMt = midtransTransactions.find(m => m.orderId === targetOrderId || m.orderId === cleanOrderId);
+            const settledAmount = Math.round(Number(statusData?.gross_amount || existingMt?.grossAmount || remainingAmount)) || remainingAmount;
 
-            const student = students.find(s => s.id === bill.studentId);
-            recordOrUpdateMidtransTransaction({
-              orderId: targetOrderId,
-              transactionId: targetTransactionId,
-              billType: "misc",
-              grossAmount: bill.amount,
-              studentName: student?.name,
-              studentNis: student?.nis,
-              description: bill.title,
-              transactionStatus: "settlement",
-              paymentType: actualPaymentType,
-              settlementTime: resolvedPaidAt
-            });
+            let appliedAmount = settledAmount;
+            let isNowFullyPaid = true;
 
-            // Record in Kas BKU Bendahara if not already recorded
-            const existingKas = treasurerTransactions.find(t => (t.orderId && t.orderId === targetOrderId) || (targetTransactionId && t.transactionId === targetTransactionId));
-            if (!existingKas) {
-              const newKas: TreasurerTransaction = {
-                id: `trx-kas-mt-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-                type: "incoming",
-                category: bill.title || "Tagihan Non-SPP",
-                amount: Number(bill.amount) || 0,
-                description: `Pembayaran Online Midtrans: ${bill.title} (${student?.name || "Siswa"}) [Order: ${targetOrderId}]`,
-                date: resolvedPaidAt.substring(0, 10),
-                source: "custom",
-                studentName: student?.name,
-                studentId: student?.id,
-                nis: student?.nis,
-                createdBy: "Midtrans Gateway (Online)",
-                paymentMethod: "bank",
+            if (bill.allowInstallment || settledAmount < remainingAmount) {
+              if (!Array.isArray(bill.installments)) bill.installments = [];
+              const alreadyRecorded = bill.installments.some(inst =>
+                (inst.orderId && (inst.orderId === targetOrderId || inst.orderId === cleanOrderId)) ||
+                (targetTransactionId && inst.transactionId === targetTransactionId)
+              );
+              if (!alreadyRecorded) {
+                bill.installments.push({
+                  id: `inst-mt-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+                  amount: settledAmount,
+                  paidAt: resolvedPaidAt,
+                  paymentMethod: actualPaymentType,
+                  orderId: targetOrderId,
+                  transactionId: targetTransactionId
+                });
+                const totalPaidNow = Math.min(Number(bill.amount), currentPaid + settledAmount);
+                bill.paidAmount = totalPaidNow;
+                isNowFullyPaid = totalPaidNow >= Number(bill.amount);
+                bill.status = isNowFullyPaid ? "paid" : "unpaid";
+                bill.paidAt = resolvedPaidAt;
+                bill.paymentMethod = actualPaymentType;
+                bill.orderId = isNowFullyPaid ? targetOrderId : undefined;
+                if (isNowFullyPaid && targetTransactionId) bill.transactionId = targetTransactionId;
+                else if (!isNowFullyPaid) bill.transactionId = undefined;
+                actionTaken = true;
+              } else {
+                isNowFullyPaid = Number(bill.paidAmount || 0) >= Number(bill.amount);
+                actionTaken = true;
+                detailMessage = isNowFullyPaid
+                  ? `Tagihan Non-SPP "${bill.title}" sudah berstatus LUNAS.`
+                  : `Cicilan tagihan "${bill.title}" untuk order ${targetOrderId} sudah tercatat sebelumnya.`;
+              }
+            } else {
+              appliedAmount = Number(bill.amount);
+              bill.status = "paid";
+              bill.paidAmount = Number(bill.amount);
+              bill.paidAt = resolvedPaidAt;
+              bill.paymentMethod = actualPaymentType;
+              bill.orderId = targetOrderId;
+              if (targetTransactionId) bill.transactionId = targetTransactionId;
+              actionTaken = true;
+            }
+
+            if (actionTaken && !detailMessage) {
+              const student = students.find(s => s.id === bill.studentId);
+              const newRemaining = Math.max(0, Number(bill.amount) - Number(bill.paidAmount || 0));
+              const descLabel = isNowFullyPaid ? bill.title : `Cicilan ${bill.title}`;
+
+              recordOrUpdateMidtransTransaction({
                 orderId: targetOrderId,
                 transactionId: targetTransactionId,
-                fundingSource: "Kas Bank/Midtrans"
-              };
-              treasurerTransactions.unshift(newKas);
-              if (persistEntity) {
-                persistEntity("treasurerTransactions", newKas).catch(err => console.error("Error persisting Misc Kas:", err));
+                billType: "misc",
+                grossAmount: appliedAmount,
+                studentName: student?.name,
+                studentNis: student?.nis,
+                description: descLabel,
+                transactionStatus: "settlement",
+                paymentType: actualPaymentType,
+                settlementTime: resolvedPaidAt
+              });
+
+              // Record in Kas BKU Bendahara if not already recorded
+              const existingKas = treasurerTransactions.find(t => (t.orderId && t.orderId === targetOrderId) || (targetTransactionId && t.transactionId === targetTransactionId));
+              if (!existingKas) {
+                const newKas: TreasurerTransaction = {
+                  id: `trx-kas-mt-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+                  type: "incoming",
+                  category: bill.title || "Tagihan Non-SPP",
+                  amount: appliedAmount,
+                  description: `Pembayaran Online Midtrans: ${descLabel} (${student?.name || "Siswa"}) [Order: ${targetOrderId}]`,
+                  date: resolvedPaidAt.substring(0, 10),
+                  source: "custom",
+                  studentName: student?.name,
+                  studentId: student?.id,
+                  nis: student?.nis,
+                  createdBy: "Midtrans Gateway (Online)",
+                  paymentMethod: "bank",
+                  orderId: targetOrderId,
+                  transactionId: targetTransactionId,
+                  fundingSource: "Kas Bank/Midtrans"
+                };
+                treasurerTransactions.unshift(newKas);
+                if (persistEntity) {
+                  persistEntity("treasurerTransactions", newKas).catch(err => console.error("Error persisting Misc Kas:", err));
+                }
               }
+
+              if (persistEntity) {
+                persistEntity("miscBills", bill).catch(err => console.error("Error persisting settled Misc to MySQL:", err));
+              }
+
+              broadcastNotification({
+                id: `notif-misc-paid-mt-${Date.now()}-${bill.studentId}`,
+                studentId: bill.studentId,
+                title: isNowFullyPaid
+                  ? `Pembayaran Lain-lain Lunas ✅ (${bill.title})`
+                  : `Cicilan Diterima ✅ (${bill.title})`,
+                message: isNowFullyPaid
+                  ? `Pembayaran ${bill.title} a.n. ${student?.name || "Siswa"} sebesar Rp ${appliedAmount.toLocaleString("id-ID")} via ${actualPaymentType} telah LUNAS terverifikasi.`
+                  : `Cicilan ${bill.title} a.n. ${student?.name || "Siswa"} sebesar Rp ${appliedAmount.toLocaleString("id-ID")} via ${actualPaymentType} berhasil diterima. Sisa tagihan: Rp ${newRemaining.toLocaleString("id-ID")}.`,
+                type: "payment",
+                category: "pembayaran",
+                createdAt: new Date().toISOString()
+              });
+
+              detailMessage = isNowFullyPaid
+                ? `Tagihan Non-SPP "${bill.title}" berhasil di-settle LUNAS.`
+                : `Cicilan "${bill.title}" sebesar Rp ${appliedAmount.toLocaleString("id-ID")} berhasil tercatat (Sisa: Rp ${newRemaining.toLocaleString("id-ID")}).`;
             }
-
-            if (persistEntity) {
-              persistEntity("miscBills", bill).catch(err => console.error("Error persisting settled Misc to MySQL:", err));
-            }
-
-            broadcastNotification({
-              id: `notif-misc-paid-mt-${Date.now()}-${bill.studentId}`,
-              studentId: bill.studentId,
-              title: `Pembayaran Lain-lain Lunas ✅ (${bill.title})`,
-              message: `Pembayaran ${bill.title} a.n. ${student?.name || "Siswa"} sebesar Rp ${bill.amount.toLocaleString("id-ID")} via ${actualPaymentType} telah LUNAS terverifikasi.`,
-              type: "payment",
-              category: "pembayaran",
-              createdAt: new Date().toISOString()
-            });
-
-            detailMessage = `Tagihan Non-SPP "${bill.title}" berhasil di-settle LUNAS.`;
           } else {
             actionTaken = true;
             detailMessage = `Tagihan Non-SPP "${bill.title}" sudah berstatus LUNAS.`;
@@ -1864,7 +1919,7 @@ export function createMidtransRouter(deps: MidtransRouterDeps): Router {
             orderId: targetOrderId,
             transactionId: targetTransactionId,
             billType: "misc",
-            grossAmount: bill.amount,
+            grossAmount: Number(statusData?.gross_amount || bill.amount),
             transactionStatus: ts === "cancel" ? "cancel" : ts === "deny" ? "deny" : "expire",
             paymentType: actualPaymentType
           });
@@ -4226,9 +4281,11 @@ export function createMidtransRouter(deps: MidtransRouterDeps): Router {
       }
     });
     selectedMisc.forEach(m => {
-      const price = Math.max(0, Math.round(Number(m.amount || 0)));
+      const remaining = Math.max(0, Math.round(Number(m.amount || 0) - Number(m.paidAmount || 0)));
+      const price = remaining > 0 ? remaining : Math.max(0, Math.round(Number(m.amount || 0)));
       if (price > 0) {
-        itemDetails.push({ id: m.id.slice(0, 45), price, quantity: 1, name: m.title.slice(0, 45) });
+        const label = Number(m.paidAmount || 0) > 0 ? `Sisa ${m.title}` : m.title;
+        itemDetails.push({ id: m.id.slice(0, 45), price, quantity: 1, name: label.slice(0, 45) });
       }
     });
     selectedSavings.forEach((s, idx) => {
@@ -4361,18 +4418,47 @@ export function createMidtransRouter(deps: MidtransRouterDeps): Router {
     }
   });
 
-  // 12. Non-SPP SNAP Token Generator
+  // 12. Non-SPP SNAP Token Generator (supports full payment OR flexible installment)
   router.post("/pay-misc-snap", async (req, res) => {
     if (midtransConfig.isDisabled) {
       return res.status(400).json({ error: "Pembayaran online mandiri via Midtrans sedang dinonaktifkan sementara oleh Administrator sekolah." });
     }
-    const { billId } = req.body;
+    const { billId, installmentAmount } = req.body;
     const bill = miscBills.find(b => b.id === billId);
     if (!bill) return res.status(404).json({ error: "Tagihan tidak ditemukan." });
     if (bill.status === "paid") return res.status(400).json({ error: "Tagihan sudah lunas." });
 
     const student = students.find(s => s.id === bill.studentId);
     if (!student) return res.status(404).json({ error: "Siswa tidak ditemukan." });
+
+    const currentPaid = Number(bill.paidAmount || 0);
+    const remainingAmount = Math.max(0, Math.round(Number(bill.amount) - currentPaid));
+    if (remainingAmount <= 0) {
+      return res.status(400).json({ error: "Sisa tagihan sudah Rp 0 (lunas)." });
+    }
+
+    let chargeAmount = remainingAmount;
+    const hasCustomAmount = installmentAmount !== undefined && installmentAmount !== null && String(installmentAmount).trim() !== "";
+    if (hasCustomAmount) {
+      const parsed = Math.round(Number(installmentAmount));
+      if (isNaN(parsed) || parsed <= 0) {
+        return res.status(400).json({ error: "Nominal cicilan harus berupa angka positif." });
+      }
+      if (!bill.allowInstallment && parsed < remainingAmount) {
+        return res.status(400).json({ error: "Tagihan ini tidak mendukung pembayaran cicilan." });
+      }
+      if (parsed > remainingAmount) {
+        return res.status(400).json({ error: `Nominal cicilan tidak boleh melebihi sisa tagihan (Rp ${remainingAmount.toLocaleString("id-ID")}).` });
+      }
+      const minOnline = Math.min(1000, remainingAmount);
+      if (parsed < minOnline) {
+        return res.status(400).json({ error: `Nominal minimal pembayaran online adalah Rp ${minOnline.toLocaleString("id-ID")}.` });
+      }
+      chargeAmount = parsed;
+    }
+
+    const isPartialInstallment = chargeAmount < remainingAmount || currentPaid > 0;
+    const itemName = isPartialInstallment ? `Cicilan ${bill.title}` : bill.title;
 
     const studentNis = (student.nis ? String(student.nis).trim() : student.id.replace(/^std-/, '')).replace(/[^a-zA-Z0-9]/g, '');
     const shortBillId = compressMiscBillIdForMidtrans(bill.id);
@@ -4395,6 +4481,7 @@ export function createMidtransRouter(deps: MidtransRouterDeps): Router {
         token: `mock-misc-token-${Date.now()}`,
         redirect_url: `https://app.sandbox.midtrans.com/snap/v2/vtweb/mock-misc-${Date.now()}`,
         orderId,
+        totalAmount: chargeAmount,
         isMock: true
       });
     }
@@ -4406,8 +4493,8 @@ export function createMidtransRouter(deps: MidtransRouterDeps): Router {
         : "https://app.sandbox.midtrans.com/snap/v1/transactions";
 
       const payload = {
-        transaction_details: { order_id: orderId, gross_amount: bill.amount },
-        item_details: [{ id: bill.id.slice(0, 45), price: bill.amount, quantity: 1, name: bill.title.slice(0, 45) }],
+        transaction_details: { order_id: orderId, gross_amount: chargeAmount },
+        item_details: [{ id: bill.id.slice(0, 45), price: chargeAmount, quantity: 1, name: itemName.slice(0, 45) }],
         customer_details: {
           first_name: student.name.slice(0, 45),
           email: student.email || `${student.nis || "siswa"}@smpmaarifnu.sch.id`,
@@ -4429,15 +4516,17 @@ export function createMidtransRouter(deps: MidtransRouterDeps): Router {
       recordOrUpdateMidtransTransaction({
         orderId,
         billType: "misc",
-        grossAmount: bill.amount,
+        grossAmount: chargeAmount,
         studentName: student.name,
         studentNis: student.nis,
-        description: bill.title,
+        description: itemName,
         transactionStatus: "pending",
         paymentType: "Midtrans Snap",
         rawResponse: {
           studentId: student.id,
-          relatedMiscIds: [bill.id]
+          relatedMiscIds: [bill.id],
+          installmentAmount: chargeAmount,
+          isInstallment: isPartialInstallment
         }
       });
 
@@ -4445,7 +4534,7 @@ export function createMidtransRouter(deps: MidtransRouterDeps): Router {
         token: data.token,
         redirect_url: data.redirect_url,
         orderId,
-        totalAmount: bill.amount,
+        totalAmount: chargeAmount,
         itemCount: 1,
         isMock: false,
         isSimulated: false

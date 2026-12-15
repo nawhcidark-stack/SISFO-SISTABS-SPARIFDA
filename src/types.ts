@@ -135,6 +135,16 @@ export interface SavingsTransaction {
   academicYear?: string; // e.g., "2026/2027"
 }
 
+export interface MiscBillInstallment {
+  id: string;
+  amount: number;
+  paidAt: string;
+  paymentMethod: string;
+  orderId?: string;
+  transactionId?: string;
+  note?: string;
+}
+
 export interface MiscBill {
   id: string;
   studentId: string;
@@ -148,6 +158,9 @@ export interface MiscBill {
   transactionId?: string;
   isMonthly?: boolean;
   month?: string;
+  allowInstallment?: boolean;
+  paidAmount?: number;
+  installments?: MiscBillInstallment[];
   isVoidedByAdmin?: boolean;
   voidedAt?: string;
   voidReason?: string;

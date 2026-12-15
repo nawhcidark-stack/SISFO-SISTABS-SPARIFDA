@@ -11589,9 +11589,9 @@ async function startServer() {
     res.json(miscBills);
   });
 
-  // Create miscellaneous bills (single, class, grade, or all, optional monthly)
+  // Create miscellaneous bills (single, class, grade, or all, optional monthly, optional flexible installment)
   app.post("/api/admin/create-misc-bill", (req, res) => {
-    const { studentId, targetType, targetClass, targetValue, title, amount, isMonthly, month, months, selectedMonths } = req.body;
+    const { studentId, targetType, targetClass, targetValue, title, amount, isMonthly, month, months, selectedMonths, allowInstallment } = req.body;
     if (!title || !amount || Number(amount) <= 0) {
       return res.status(400).json({ error: "Judul tagihan dan jumlah pembayaran harus diisi dengan benar." });
     }
@@ -11661,7 +11661,9 @@ async function startServer() {
             status: "unpaid",
             createdAt: new Date().toISOString(),
             isMonthly: true,
-            month: m
+            month: m,
+            allowInstallment: Boolean(allowInstallment),
+            paidAmount: 0
           };
           miscBills.push(bill);
           newBills.push(bill);
@@ -11697,7 +11699,9 @@ async function startServer() {
           status: "unpaid",
           createdAt: new Date().toISOString(),
           isMonthly: Boolean(isMonthly),
-          month: month || undefined
+          month: month || undefined,
+          allowInstallment: Boolean(allowInstallment),
+          paidAmount: 0
         };
         miscBills.push(bill);
         newBills.push(bill);
@@ -11819,7 +11823,7 @@ async function startServer() {
 
   // Update/Edit a miscellaneous bill details (Revisi Detail Tagihan)
   app.post("/api/admin/update-misc-bill", (req, res) => {
-    const { billId, title, amount, updateAllWithSameTitle, isMonthly, month } = req.body;
+    const { billId, title, amount, updateAllWithSameTitle, isMonthly, month, allowInstallment } = req.body;
     const bill = miscBills.find(b => b.id === billId);
     if (!bill) {
       return res.status(404).json({ error: "Tagihan tidak ditemukan." });
@@ -11849,20 +11853,23 @@ async function startServer() {
 
       miscBills.forEach(b => {
         if (b.title === originalTitle) {
-          if (b.status === "unpaid") {
+          if (b.status !== "paid") {
             b.title = newTitleClean;
             b.amount = amountNum;
             if (isMonthly !== undefined) b.isMonthly = isMonthly;
             if (month !== undefined) b.month = month;
+            if (allowInstallment !== undefined) b.allowInstallment = Boolean(allowInstallment);
             unpaidCount++;
             updatedBills.push(b);
           } else if (b.status === "paid") {
-            // For paid bills, we ONLY update the title for consistency, never change the amount already paid
-            b.title = newTitleClean;
-            if (isMonthly !== undefined) b.isMonthly = isMonthly;
-            if (month !== undefined) b.month = month;
+            // For paid bills, ONLY update title/monthly metadata if title changed; never change paid amount or installment mode
+            if (b.title !== newTitleClean || (isMonthly !== undefined && b.isMonthly !== isMonthly)) {
+              b.title = newTitleClean;
+              if (isMonthly !== undefined) b.isMonthly = isMonthly;
+              if (month !== undefined) b.month = month;
+              updatedBills.push(b);
+            }
             paidCount++;
-            updatedBills.push(b);
           }
         }
       });
@@ -11873,7 +11880,7 @@ async function startServer() {
       }
       return res.json({
         success: true,
-        message: `Berhasil memperbarui ${unpaidCount + paidCount} tagihan dengan judul "${originalTitle}" (Unpaid: ${unpaidCount}, Paid: ${paidCount}).`,
+        message: `Berhasil memperbarui ${unpaidCount} tagihan belum lunas dengan judul "${originalTitle}" (${paidCount} tagihan sudah Lunas dibiarkan).`,
         bill
       });
     } else {
@@ -11882,15 +11889,18 @@ async function startServer() {
       bill.amount = amountNum;
       if (isMonthly !== undefined) bill.isMonthly = isMonthly;
       if (month !== undefined) bill.month = month;
+      if (allowInstallment !== undefined && bill.status !== "paid") {
+        bill.allowInstallment = Boolean(allowInstallment);
+      }
       saveState();
       persistEntity("miscBills", bill).catch(err => console.error("Error updating miscBill in MySQL:", err));
       return res.json({ success: true, bill });
     }
   });
 
-  // Pay a miscellaneous bill manually (Teller)
+  // Pay a miscellaneous bill manually (Teller) — supports full payment OR flexible installment (cicilan bebas)
   app.post("/api/admin/pay-misc-manual", (req, res) => {
-    const { billId } = req.body;
+    const { billId, installmentAmount, note } = req.body;
     const bill = miscBills.find(b => b.id === billId);
     if (!bill) {
       return res.status(404).json({ error: "Tagihan tidak ditemukan." });
@@ -11899,48 +11909,95 @@ async function startServer() {
       return res.status(400).json({ error: "Tagihan sudah lunas." });
     }
 
-    const student = students.find(s => s.id === bill.studentId);
-    bill.status = "paid";
-    bill.paidAt = new Date().toISOString();
-    bill.paymentMethod = "Manual Teller (Sekolah)";
-    bill.orderId = `MISC-MANUAL-${Date.now()}`;
+    const currentPaid = Number(bill.paidAmount || 0);
+    const remainingAmount = Math.max(0, Number(bill.amount) - currentPaid);
+    if (remainingAmount <= 0) {
+      bill.status = "paid";
+      saveState();
+      persistEntity("miscBills", bill).catch(() => {});
+      return res.json({ success: true, bill });
+    }
 
-    // Log as Treasurer transaction!
-    const newTx: TreasurerTransaction = {
-      id: `tx-misc-${Date.now()}`,
-      type: "incoming",
-      category: "Operasional",
-      amount: bill.amount,
-      description: `Pembayaran ${bill.title} - ${student?.name || ""} (${student?.nis || ""})`,
-      date: new Date().toISOString().split("T")[0],
-      source: "custom",
-      studentName: student?.name,
-      nis: student?.nis,
-      createdBy: "Admin/Bendahara"
-    };
-    // Do not push to treasurerTransactions to avoid double counting under Operasional
-    // treasurerTransactions.push(newTx);
+    const hasCustomAmount = installmentAmount !== undefined && installmentAmount !== null && String(installmentAmount).trim() !== "";
+    let payAmount = remainingAmount;
+    if (hasCustomAmount) {
+      const parsed = Math.round(Number(installmentAmount));
+      if (isNaN(parsed) || parsed <= 0) {
+        return res.status(400).json({ error: "Nominal cicilan harus lebih dari Rp 0." });
+      }
+      if (!bill.allowInstallment && parsed < remainingAmount) {
+        return res.status(400).json({ error: "Tagihan ini tidak mendukung cicilan. Nominal harus sesuai sisa tagihan." });
+      }
+      if (parsed > remainingAmount) {
+        return res.status(400).json({ error: `Nominal cicilan tidak boleh melebihi sisa tagihan (Rp ${remainingAmount.toLocaleString("id-ID")}).` });
+      }
+      payAmount = parsed;
+    }
+
+    const student = students.find(s => s.id === bill.studentId);
+    const nowIso = new Date().toISOString();
+    const orderId = `MISC-MANUAL-${Date.now()}`;
+    const paymentMethod = "Manual Teller (Sekolah)";
+
+    let isNowFullyPaid = true;
+    let installmentRecord: any = null;
+
+    if (bill.allowInstallment || currentPaid > 0 || payAmount < remainingAmount) {
+      if (!Array.isArray(bill.installments)) bill.installments = [];
+      installmentRecord = {
+        id: `inst-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        amount: payAmount,
+        paidAt: nowIso,
+        paymentMethod,
+        orderId,
+        note: note ? String(note).trim() : undefined
+      };
+      bill.installments.push(installmentRecord);
+      const totalPaidNow = Math.min(Number(bill.amount), currentPaid + payAmount);
+      bill.paidAmount = totalPaidNow;
+      isNowFullyPaid = totalPaidNow >= Number(bill.amount);
+      bill.status = isNowFullyPaid ? "paid" : "unpaid";
+      bill.paidAt = nowIso;
+      bill.paymentMethod = paymentMethod;
+      bill.orderId = isNowFullyPaid ? orderId : undefined;
+    } else {
+      bill.status = "paid";
+      bill.paidAmount = Number(bill.amount);
+      bill.paidAt = nowIso;
+      bill.paymentMethod = paymentMethod;
+      bill.orderId = orderId;
+    }
+
+    const newRemaining = Math.max(0, Number(bill.amount) - Number(bill.paidAmount || 0));
+    const instNum = bill.installments ? bill.installments.length : 1;
 
     // Broadcast SSE notification (Khusus akun siswa yang bersangkutan)
     const notification: RealtimeNotification = {
       id: `notif-misc-paid-${Date.now()}`,
       studentId: bill.studentId,
-      title: `Pembayaran Lain-lain Lunas ✅ (${bill.title})`,
-      message: `Pembayaran ${bill.title} a.n. ${student?.name || "Siswa"} sebesar Rp ${bill.amount.toLocaleString("id-ID")} telah LUNAS diverifikasi oleh Admin Sekolah.`,
+      title: isNowFullyPaid
+        ? `Pembayaran Lain-lain Lunas ✅ (${bill.title})`
+        : `Cicilan ke-${instNum} Diterima ✅ (${bill.title})`,
+      message: isNowFullyPaid
+        ? `Pembayaran ${bill.title} a.n. ${student?.name || "Siswa"} sebesar Rp ${payAmount.toLocaleString("id-ID")} telah LUNAS diverifikasi oleh Admin Sekolah.`
+        : `Cicilan ke-${instNum} ${bill.title} a.n. ${student?.name || "Siswa"} sebesar Rp ${payAmount.toLocaleString("id-ID")} telah diterima. Total terbayar: Rp ${(bill.paidAmount || 0).toLocaleString("id-ID")}, sisa: Rp ${newRemaining.toLocaleString("id-ID")}.`,
       type: "payment",
       category: "pembayaran",
-      createdAt: new Date().toISOString()
+      createdAt: nowIso
     };
     broadcastNotification(notification);
 
     // Send automated WhatsApp confirmation if enabled
     if (whatsappConfig.enabled && whatsappConfig.notifyOnPayment && student && student.phone) {
+      const statusText = isNowFullyPaid
+        ? `Status: *LUNAS (PAID)*`
+        : `Status: *CICILAN KE-${instNum}* (Terbayar: Rp ${(bill.paidAmount || 0).toLocaleString("id-ID")} | Sisa: Rp ${newRemaining.toLocaleString("id-ID")})`;
       const waMsg = `Yth. Orang Tua / Wali Siswa dari *${student.name}* (NIS: ${student.nis}).\n\n` +
         `📢 *KUITANSI PEMBAYARAN DIGITAL*\n` +
-        `Pembayaran *${bill.title}* sebesar *Rp ${bill.amount.toLocaleString("id-ID")}* telah BERHASIL diterima & diverifikasi oleh teller sekolah pada ${new Date().toLocaleDateString('id-ID')} pukul ${new Date().toLocaleTimeString('id-ID')}.\n\n` +
-        `Metode Pembayaran: *${bill.paymentMethod}*\n` +
-        `No. Transaksi: *${bill.orderId}*\n` +
-        `Status: *LUNAS (PAID)*\n\n` +
+        `Pembayaran *${bill.title}* sebesar *Rp ${payAmount.toLocaleString("id-ID")}* telah BERHASIL diterima & diverifikasi oleh teller sekolah pada ${new Date().toLocaleDateString('id-ID')} pukul ${new Date().toLocaleTimeString('id-ID')}.\n\n` +
+        `Metode Pembayaran: *${paymentMethod}*\n` +
+        `No. Transaksi: *${orderId}*\n` +
+        `${statusText}\n\n` +
         `Terima kasih atas partisipasi aktif Anda.\n` +
         `-- SEKOLAH INSPIRATIF SMP MAARIF NU PANDAAN --`;
       sendWhatsappNotification(student.phone, waMsg).catch(err => console.error("Error sending auto payment WA:", err));
@@ -11948,7 +12005,7 @@ async function startServer() {
 
     saveState();
     persistEntity("miscBills", bill).catch(err => console.error("Error persisting paid miscBill to MySQL:", err));
-    res.json({ success: true, bill });
+    res.json({ success: true, bill, paidNow: payAmount, remainingAmount: newRemaining, installment: installmentRecord });
   });
 
   // Pay multiple miscellaneous bills manually in bulk (Teller)
@@ -12037,23 +12094,76 @@ async function startServer() {
     res.json(responsePayload);
   });
 
-  // Cancel/Void a paid miscellaneous bill payment (revert to unpaid)
+  // Cancel/Void a paid miscellaneous bill payment (supports cancelling a single installment OR full payment)
   app.post("/api/admin/cancel-misc-payment", (req, res) => {
-    const { billId } = req.body;
+    const { billId, installmentId } = req.body;
     const bill = miscBills.find(b => b.id === billId);
     if (!bill) {
       return res.status(404).json({ error: "Tagihan tidak ditemukan." });
     }
-    if (bill.status !== "paid") {
-      return res.status(400).json({ error: "Tagihan belum lunas, tidak dapat membatalkan pembayaran." });
+    const hasInstallments = Array.isArray(bill.installments) && bill.installments.length > 0;
+    if (bill.status !== "paid" && !(Number(bill.paidAmount || 0) > 0 || hasInstallments)) {
+      return res.status(400).json({ error: "Tagihan belum memiliki pembayaran, tidak dapat dibatalkan." });
     }
 
     const student = students.find(s => s.id === bill.studentId);
+
+    // If cancelling a specific installment entry (or latest installment on a partial bill)
+    if (installmentId && hasInstallments) {
+      const instIdx = bill.installments!.findIndex(x => x.id === installmentId);
+      if (instIdx === -1) {
+        return res.status(404).json({ error: "Data cicilan tidak ditemukan." });
+      }
+      const removedInst = bill.installments!.splice(instIdx, 1)[0];
+      const newTotalPaid = bill.installments!.reduce((sum, x) => sum + (Number(x.amount) || 0), 0);
+      bill.paidAmount = Math.min(Number(bill.amount), newTotalPaid);
+      bill.status = bill.paidAmount >= Number(bill.amount) ? "paid" : "unpaid";
+      if (bill.installments!.length > 0) {
+        const latest = bill.installments![bill.installments!.length - 1];
+        bill.paidAt = latest.paidAt;
+        bill.paymentMethod = latest.paymentMethod;
+        bill.orderId = bill.status === "paid" ? latest.orderId : undefined;
+      } else {
+        delete bill.paidAt;
+        delete bill.paymentMethod;
+        delete bill.orderId;
+        delete (bill as any).transactionId;
+      }
+
+      let refundSavTx: SavingsTransaction | null = null;
+      if (removedInst.paymentMethod === "Potong Tabungan" && student) {
+        student.savingsBalance += Number(removedInst.amount) || 0;
+        refundSavTx = {
+          id: `sav-tx-misc-refund-${Date.now()}`,
+          studentId: student.id,
+          type: "deposit",
+          amount: Number(removedInst.amount) || 0,
+          status: "success",
+          createdAt: new Date().toISOString(),
+          paymentMethod: "Potong Tabungan",
+          orderId: `REFUND-${removedInst.orderId || Date.now()}`,
+          notes: `[BATAL CICILAN] Pengembalian dana iuran: ${bill.title}`
+        };
+        savingsTransactions.push(refundSavTx);
+      }
+
+      saveState();
+      persistEntity("miscBills", bill).catch(err => console.error("Error persisting cancelled installment miscBill to MySQL:", err));
+      if (student && refundSavTx) {
+        persistEntity("students", student).catch(() => {});
+        persistEntity("savingsTransactions", refundSavTx).catch(() => {});
+      }
+      return res.json({ success: true, bill });
+    }
+
     const oldMethod = bill.paymentMethod;
     const oldOrderId = bill.orderId;
+    const prevPaidAmount = Number(bill.paidAmount || bill.amount || 0);
 
-    // Revert status
+    // Revert full status
     bill.status = "unpaid";
+    bill.paidAmount = 0;
+    bill.installments = [];
     delete bill.paidAt;
     delete bill.paymentMethod;
     delete bill.orderId;
@@ -12138,9 +12248,9 @@ async function startServer() {
     res.json({ success: true, bill });
   });
 
-  // Pay a miscellaneous bill using Student savings
+  // Pay a miscellaneous bill using Student savings (supports full OR flexible installment)
   app.post("/api/student/pay-misc-savings", (req, res) => {
-    const { studentId, billId } = req.body;
+    const { studentId, billId, installmentAmount } = req.body;
     const student = students.find(s => s.id === studentId);
     if (!student) {
       return res.status(404).json({ error: "Siswa tidak ditemukan." });
@@ -12155,54 +12265,91 @@ async function startServer() {
       return res.status(400).json({ error: "Tagihan sudah lunas." });
     }
 
-    if (student.savingsBalance < bill.amount) {
-      return res.status(400).json({ error: "Saldo tabungan tidak mencukupi untuk membayar tagihan ini." });
+    const currentPaid = Number(bill.paidAmount || 0);
+    const remainingAmount = Math.max(0, Number(bill.amount) - currentPaid);
+    if (remainingAmount <= 0) {
+      bill.status = "paid";
+      saveState();
+      persistEntity("miscBills", bill).catch(() => {});
+      return res.json({ success: true, student, bill });
+    }
+
+    const hasCustomAmount = installmentAmount !== undefined && installmentAmount !== null && String(installmentAmount).trim() !== "";
+    let payAmount = remainingAmount;
+    if (hasCustomAmount) {
+      const parsed = Math.round(Number(installmentAmount));
+      if (isNaN(parsed) || parsed <= 0) {
+        return res.status(400).json({ error: "Nominal cicilan harus lebih dari Rp 0." });
+      }
+      if (!bill.allowInstallment && parsed < remainingAmount) {
+        return res.status(400).json({ error: "Tagihan ini tidak mendukung cicilan." });
+      }
+      if (parsed > remainingAmount) {
+        return res.status(400).json({ error: `Nominal cicilan melebihi sisa tagihan (Rp ${remainingAmount.toLocaleString("id-ID")}).` });
+      }
+      payAmount = parsed;
+    }
+
+    if (student.savingsBalance < payAmount) {
+      return res.status(400).json({ error: "Saldo tabungan tidak mencukupi untuk membayar nominal ini." });
     }
 
     // Deduct savings
-    student.savingsBalance -= bill.amount;
+    student.savingsBalance -= payAmount;
+    const nowIso = new Date().toISOString();
+    const orderId = `MISC-SAVINGS-${Date.now()}`;
+    let isNowFullyPaid = true;
 
-    // Mark bill paid
-    bill.status = "paid";
-    bill.paidAt = new Date().toISOString();
-    bill.paymentMethod = "Potong Tabungan";
-    bill.orderId = `MISC-SAVINGS-${Date.now()}`;
+    if (bill.allowInstallment || currentPaid > 0 || payAmount < remainingAmount) {
+      if (!Array.isArray(bill.installments)) bill.installments = [];
+      bill.installments.push({
+        id: `inst-sav-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        amount: payAmount,
+        paidAt: nowIso,
+        paymentMethod: "Potong Tabungan",
+        orderId
+      });
+      const totalPaidNow = Math.min(Number(bill.amount), currentPaid + payAmount);
+      bill.paidAmount = totalPaidNow;
+      isNowFullyPaid = totalPaidNow >= Number(bill.amount);
+      bill.status = isNowFullyPaid ? "paid" : "unpaid";
+      bill.paidAt = nowIso;
+      bill.paymentMethod = "Potong Tabungan";
+      bill.orderId = isNowFullyPaid ? orderId : undefined;
+    } else {
+      bill.status = "paid";
+      bill.paidAmount = Number(bill.amount);
+      bill.paidAt = nowIso;
+      bill.paymentMethod = "Potong Tabungan";
+      bill.orderId = orderId;
+    }
+
+    const newRemaining = Math.max(0, Number(bill.amount) - Number(bill.paidAmount || 0));
+    const instNum = bill.installments ? bill.installments.length : 1;
 
     // Log savings transaction
     const savTx: SavingsTransaction = {
       id: `sav-tx-misc-${Date.now()}`,
       studentId: student.id,
       type: "withdrawal",
-      amount: bill.amount,
+      amount: payAmount,
       status: "success",
-      createdAt: new Date().toISOString(),
+      createdAt: nowIso,
       paymentMethod: "Potong Tabungan",
-      orderId: bill.orderId,
-      notes: `Bayar tagihan: ${bill.title}`
+      orderId,
+      notes: isNowFullyPaid ? `Bayar tagihan: ${bill.title}` : `Cicilan ke-${instNum} tagihan: ${bill.title}`
     };
     savingsTransactions.push(savTx);
 
-    // Log treasurer transaction
-    const newTx: TreasurerTransaction = {
-      id: `tx-misc-${Date.now()}`,
-      type: "incoming",
-      category: "Operasional",
-      amount: bill.amount,
-      description: `Pembayaran ${bill.title} (Potong Tabungan) - ${student.name} (${student.nis})`,
-      date: new Date().toISOString().split("T")[0],
-      source: "custom",
-      studentName: student.name,
-      nis: student.nis,
-      createdBy: "Potong Tabungan"
-    };
-    // Do not push to treasurerTransactions to avoid double counting under Operasional
-    // treasurerTransactions.push(newTx);
-
     // Send WA
     if (whatsappConfig.enabled && whatsappConfig.notifyOnPayment && student.phone) {
+      const statusLine = isNowFullyPaid
+        ? `Status: *LUNAS (PAID)*`
+        : `Status: *CICILAN KE-${instNum}* (Sisa tagihan: Rp ${newRemaining.toLocaleString("id-ID")})`;
       const waMsg = `Yth. Orang Tua / Wali Siswa dari *${student.name}* (NIS: ${student.nis}).\n\n` +
         `📢 *KUITANSI PEMBAYARAN DIGITAL*\n` +
-        `Pembayaran *${bill.title}* sebesar *Rp ${bill.amount.toLocaleString("id-ID")}* telah BERHASIL menggunakan saldo tabungan pada ${new Date().toLocaleDateString('id-ID')} pukul ${new Date().toLocaleTimeString('id-ID')}.\n\n` +
+        `Pembayaran *${bill.title}* sebesar *Rp ${payAmount.toLocaleString("id-ID")}* telah BERHASIL menggunakan saldo tabungan pada ${new Date().toLocaleDateString('id-ID')} pukul ${new Date().toLocaleTimeString('id-ID')}.\n` +
+        `${statusLine}\n` +
         `Sisa Saldo Tabungan Anda: *Rp ${student.savingsBalance.toLocaleString("id-ID")}*\n\n` +
         `Terima kasih atas partisipasi aktif Anda.\n` +
         `-- SEKOLAH INSPIRATIF SMP MAARIF NU PANDAAN --`;
@@ -12213,11 +12360,15 @@ async function startServer() {
     const notification: RealtimeNotification = {
       id: `notif-misc-paid-sav-${Date.now()}`,
       studentId: student.id,
-      title: `Pembayaran Lain-lain Lunas ✅ (${bill.title})`,
-      message: `Pembayaran ${bill.title} a.n. ${student.name} sebesar Rp ${bill.amount.toLocaleString("id-ID")} via Potong Tabungan telah LUNAS. Sisa saldo tabungan: Rp ${student.savingsBalance.toLocaleString("id-ID")}.`,
+      title: isNowFullyPaid
+        ? `Pembayaran Lain-lain Lunas ✅ (${bill.title})`
+        : `Cicilan ke-${instNum} Berhasil ✅ (${bill.title})`,
+      message: isNowFullyPaid
+        ? `Pembayaran ${bill.title} a.n. ${student.name} sebesar Rp ${payAmount.toLocaleString("id-ID")} via Potong Tabungan telah LUNAS. Sisa saldo tabungan: Rp ${student.savingsBalance.toLocaleString("id-ID")}.`
+        : `Cicilan ke-${instNum} ${bill.title} a.n. ${student.name} sebesar Rp ${payAmount.toLocaleString("id-ID")} via Potong Tabungan berhasil. Sisa tagihan: Rp ${newRemaining.toLocaleString("id-ID")}.`,
       type: "payment",
       category: "pembayaran",
-      createdAt: new Date().toISOString()
+      createdAt: nowIso
     };
     broadcastNotification(notification);
 
@@ -12225,7 +12376,7 @@ async function startServer() {
     persistEntity("miscBills", bill).catch(err => console.error("Error persisting paid miscBill to MySQL:", err));
     persistEntity("students", student).catch(err => console.error("Error persisting student savings to MySQL:", err));
     persistEntity("savingsTransactions", savTx).catch(err => console.error("Error persisting misc savings tx to MySQL:", err));
-    res.json({ success: true, student, bill });
+    res.json({ success: true, student, bill, paidNow: payAmount, remainingAmount: newRemaining });
   });
 
 
@@ -15080,42 +15231,96 @@ async function startServer() {
       if (bill) {
         if (isSettled) {
           if (bill.status !== "paid") {
-            bill.status = "paid";
-            bill.paidAt = resolvedPaidAt;
-            bill.paymentMethod = actualPaymentType;
-            bill.orderId = targetOrderId;
-            if (targetTransactionId) bill.transactionId = targetTransactionId;
-            actionTaken = true;
-            persistEntity("miscBills", bill).catch(err => console.error("Error persisting Misc to MySQL:", err));
+            const currentPaid = Number(bill.paidAmount || 0);
+            const remainingAmount = Math.max(0, Number(bill.amount) - currentPaid);
+            const mtMatch = midtransTransactions.find(m => m.orderId === targetOrderId || m.orderId === cleanOrderId);
+            const settledAmount = Math.round(Number(statusData?.gross_amount || mtMatch?.grossAmount || remainingAmount)) || remainingAmount;
 
-            const student = students.find(s => s.id === bill.studentId);
-            detailMessage = `Tagihan ${bill.title} (${student?.name || "Siswa"}) - Rp ${bill.amount.toLocaleString("id-ID")}` + (targetTransactionId ? ` [TxID: ${targetTransactionId}]` : "");
+            let appliedAmount = settledAmount;
+            let isNowFullyPaid = true;
 
-            const notification: RealtimeNotification = {
-              id: `notif-misc-auto-${Date.now()}`,
-              studentId: bill.studentId,
-              title: `Pembayaran ${bill.title} Terverifikasi (Auto-Sync)`,
-              message: `Pembayaran ${bill.title} ${student?.name || ""} sebesar Rp ${bill.amount.toLocaleString("id-ID")} via ${paymentType} telah LUNAS terverifikasi.`,
-              type: "payment",
-              createdAt: new Date().toISOString()
-            };
-            broadcastNotification(notification);
+            if (bill.allowInstallment || settledAmount < remainingAmount) {
+              if (!Array.isArray(bill.installments)) bill.installments = [];
+              const alreadyRecorded = bill.installments.some(inst =>
+                (inst.orderId && (inst.orderId === targetOrderId || inst.orderId === cleanOrderId)) ||
+                (targetTransactionId && inst.transactionId === targetTransactionId)
+              );
+              if (!alreadyRecorded) {
+                bill.installments.push({
+                  id: `inst-mt-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+                  amount: settledAmount,
+                  paidAt: resolvedPaidAt,
+                  paymentMethod: actualPaymentType,
+                  orderId: targetOrderId,
+                  transactionId: targetTransactionId
+                });
+                const totalPaidNow = Math.min(Number(bill.amount), currentPaid + settledAmount);
+                bill.paidAmount = totalPaidNow;
+                isNowFullyPaid = totalPaidNow >= Number(bill.amount);
+                bill.status = isNowFullyPaid ? "paid" : "unpaid";
+                bill.paidAt = resolvedPaidAt;
+                bill.paymentMethod = actualPaymentType;
+                bill.orderId = isNowFullyPaid ? targetOrderId : undefined;
+                if (isNowFullyPaid && targetTransactionId) bill.transactionId = targetTransactionId;
+                else if (!isNowFullyPaid) bill.transactionId = undefined;
+                actionTaken = true;
+              } else {
+                isNowFullyPaid = Number(bill.paidAmount || 0) >= Number(bill.amount);
+              }
+            } else {
+              appliedAmount = Number(bill.amount);
+              bill.status = "paid";
+              bill.paidAmount = Number(bill.amount);
+              bill.paidAt = resolvedPaidAt;
+              bill.paymentMethod = actualPaymentType;
+              bill.orderId = targetOrderId;
+              if (targetTransactionId) bill.transactionId = targetTransactionId;
+              actionTaken = true;
+            }
 
-            if (whatsappConfig.enabled && whatsappConfig.notifyOnPayment && student && student.phone) {
-              const waMsg = `Yth. Orang Tua / Wali Siswa dari *${student.name}* (NIS: ${student.nis}).\n\n` +
-                `📢 *KUITANSI PEMBAYARAN ONLINE*\n` +
-                `Pembayaran *${bill.title}* sebesar *Rp ${bill.amount.toLocaleString("id-ID")}* via ${paymentType} telah BERHASIL divalidasi.\n\n` +
-                `• Metode Pembayaran: *${bill.paymentMethod}*\n` +
-                `• No. Order ID: *${bill.orderId}*\n` +
-                (targetTransactionId ? `• Transaction ID Midtrans: *${targetTransactionId}*\n` : '') +
-                `• Status: *LUNAS (PAID)*\n\n` +
-                `-- SEKOLAH INSPIRATIF SMP MAARIF NU PANDAAN --`;
-              sendWhatsappNotification(student.phone, waMsg).catch(err => console.error("Error sending WA:", err));
+            if (actionTaken) {
+              persistEntity("miscBills", bill).catch(err => console.error("Error persisting Misc to MySQL:", err));
+
+              const student = students.find(s => s.id === bill.studentId);
+              const newRemaining = Math.max(0, Number(bill.amount) - Number(bill.paidAmount || 0));
+              detailMessage = isNowFullyPaid
+                ? `Tagihan ${bill.title} (${student?.name || "Siswa"}) - Rp ${appliedAmount.toLocaleString("id-ID")} LUNAS` + (targetTransactionId ? ` [TxID: ${targetTransactionId}]` : "")
+                : `Cicilan ${bill.title} (${student?.name || "Siswa"}) - Rp ${appliedAmount.toLocaleString("id-ID")} (Sisa: Rp ${newRemaining.toLocaleString("id-ID")})`;
+
+              const notification: RealtimeNotification = {
+                id: `notif-misc-auto-${Date.now()}`,
+                studentId: bill.studentId,
+                title: isNowFullyPaid
+                  ? `Pembayaran ${bill.title} Terverifikasi (Auto-Sync)`
+                  : `Cicilan ${bill.title} Terverifikasi ✅`,
+                message: isNowFullyPaid
+                  ? `Pembayaran ${bill.title} ${student?.name || ""} sebesar Rp ${appliedAmount.toLocaleString("id-ID")} via ${paymentType} telah LUNAS terverifikasi.`
+                  : `Cicilan ${bill.title} ${student?.name || ""} sebesar Rp ${appliedAmount.toLocaleString("id-ID")} via ${paymentType} telah diterima. Sisa tagihan: Rp ${newRemaining.toLocaleString("id-ID")}.`,
+                type: "payment",
+                createdAt: new Date().toISOString()
+              };
+              broadcastNotification(notification);
+
+              if (whatsappConfig.enabled && whatsappConfig.notifyOnPayment && student && student.phone) {
+                const statusLine = isNowFullyPaid
+                  ? `• Status: *LUNAS (PAID)*`
+                  : `• Status: *CICILAN DITERIMA* (Terbayar: Rp ${(bill.paidAmount || 0).toLocaleString("id-ID")} | Sisa: Rp ${newRemaining.toLocaleString("id-ID")})`;
+                const waMsg = `Yth. Orang Tua / Wali Siswa dari *${student.name}* (NIS: ${student.nis}).\n\n` +
+                  `📢 *KUITANSI PEMBAYARAN ONLINE*\n` +
+                  `Pembayaran *${bill.title}* sebesar *Rp ${appliedAmount.toLocaleString("id-ID")}* via ${paymentType} telah BERHASIL divalidasi.\n\n` +
+                  `• Metode Pembayaran: *${actualPaymentType}*\n` +
+                  `• No. Order ID: *${targetOrderId}*\n` +
+                  (targetTransactionId ? `• Transaction ID Midtrans: *${targetTransactionId}*\n` : '') +
+                  `${statusLine}\n\n` +
+                  `-- SEKOLAH INSPIRATIF SMP MAARIF NU PANDAAN --`;
+                sendWhatsappNotification(student.phone, waMsg).catch(err => console.error("Error sending WA:", err));
+              }
             }
           }
         } else if (isExpired) {
           if (bill.status === "pending") {
             bill.status = "unpaid";
+            bill.orderId = undefined;
             actionTaken = true;
             persistEntity("miscBills", bill).catch(err => console.error("Error persisting reset Misc to MySQL:", err));
             detailMessage = `Tagihan ${bill.title} kedaluwarsa/batal, dikembalikan ke status Belum Bayar.`;

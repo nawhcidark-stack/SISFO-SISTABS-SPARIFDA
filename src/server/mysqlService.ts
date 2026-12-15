@@ -830,6 +830,9 @@ CREATE TABLE IF NOT EXISTS \`misc_bills\` (
   \`transaction_id\` VARCHAR(100) DEFAULT NULL,
   \`is_monthly\` TINYINT(1) DEFAULT 0,
   \`month\` VARCHAR(32) DEFAULT NULL,
+  \`allow_installment\` TINYINT(1) DEFAULT 0,
+  \`paid_amount\` DECIMAL(15,2) DEFAULT 0,
+  \`installments\` LONGTEXT DEFAULT NULL,
   \`is_voided_by_admin\` TINYINT(1) DEFAULT 0,
   \`voided_at\` VARCHAR(64) DEFAULT NULL,
   \`void_reason\` VARCHAR(255) DEFAULT NULL,
@@ -1576,7 +1579,8 @@ ${COMPLETE_TABLES_SQL.trim()}
   if (miscBills.length > 0) {
     out += `\n-- Data Tagihan Non-SPP / Lainnya (${miscBills.length} baris)\n`;
     for (const m of miscBills) {
-      out += `INSERT INTO \`misc_bills\` (\`id\`, \`student_id\`, \`title\`, \`amount\`, \`status\`, \`created_at\`, \`paid_at\`, \`payment_method\`, \`order_id\`, \`transaction_id\`, \`is_monthly\`, \`month\`, \`is_voided_by_admin\`, \`voided_at\`, \`void_reason\`) VALUES (${sqlEscape(m.id)}, ${sqlEscape(m.studentId)}, ${sqlEscape(m.title)}, ${sqlEscape(m.amount || 0)}, ${sqlEscape(m.status || 'unpaid')}, ${sqlEscape(m.createdAt)}, ${sqlEscape(m.paidAt)}, ${sqlEscape(m.paymentMethod)}, ${sqlEscape(m.orderId)}, ${sqlEscape(m.transactionId)}, ${sqlEscape(m.isMonthly ? 1 : 0)}, ${sqlEscape(m.month)}, ${sqlEscape(m.isVoidedByAdmin ? 1 : 0)}, ${sqlEscape(m.voidedAt)}, ${sqlEscape(m.voidReason)}) ON DUPLICATE KEY UPDATE \`amount\`=VALUES(\`amount\`), \`paid_at\`=IF(VALUES(\`is_voided_by_admin\`)=1, VALUES(\`paid_at\`), IF(\`status\`='paid' AND VALUES(\`status\`)!='paid', \`paid_at\`, COALESCE(VALUES(\`paid_at\`), \`paid_at\`))), \`payment_method\`=IF(VALUES(\`is_voided_by_admin\`)=1, VALUES(\`payment_method\`), IF(\`status\`='paid' AND VALUES(\`status\`)!='paid', \`payment_method\`, COALESCE(VALUES(\`payment_method\`), \`payment_method\`))), \`order_id\`=IF(VALUES(\`is_voided_by_admin\`)=1, VALUES(\`order_id\`), IF(\`status\`='paid' AND VALUES(\`status\`)!='paid', \`order_id\`, COALESCE(VALUES(\`order_id\`), \`order_id\`))), \`transaction_id\`=IF(VALUES(\`is_voided_by_admin\`)=1, VALUES(\`transaction_id\`), IF(\`status\`='paid' AND VALUES(\`status\`)!='paid', \`transaction_id\`, COALESCE(VALUES(\`transaction_id\`), \`transaction_id\`))), \`status\`=IF(VALUES(\`is_voided_by_admin\`)=1, VALUES(\`status\`), IF(\`status\`='paid' AND VALUES(\`status\`)!='paid', 'paid', VALUES(\`status\`))), \`is_monthly\`=VALUES(\`is_monthly\`), \`month\`=VALUES(\`month\`), \`is_voided_by_admin\`=VALUES(\`is_voided_by_admin\`), \`voided_at\`=VALUES(\`voided_at\`), \`void_reason\`=VALUES(\`void_reason\`);\n`;
+      const instJson = Array.isArray(m.installments) && m.installments.length > 0 ? JSON.stringify(m.installments) : null;
+      out += `INSERT INTO \`misc_bills\` (\`id\`, \`student_id\`, \`title\`, \`amount\`, \`status\`, \`created_at\`, \`paid_at\`, \`payment_method\`, \`order_id\`, \`transaction_id\`, \`is_monthly\`, \`month\`, \`allow_installment\`, \`paid_amount\`, \`installments\`, \`is_voided_by_admin\`, \`voided_at\`, \`void_reason\`) VALUES (${sqlEscape(m.id)}, ${sqlEscape(m.studentId)}, ${sqlEscape(m.title)}, ${sqlEscape(m.amount || 0)}, ${sqlEscape(m.status || 'unpaid')}, ${sqlEscape(m.createdAt)}, ${sqlEscape(m.paidAt)}, ${sqlEscape(m.paymentMethod)}, ${sqlEscape(m.orderId)}, ${sqlEscape(m.transactionId)}, ${sqlEscape(m.isMonthly ? 1 : 0)}, ${sqlEscape(m.month)}, ${sqlEscape(m.allowInstallment ? 1 : 0)}, ${sqlEscape(Number(m.paidAmount) || 0)}, ${sqlEscape(instJson)}, ${sqlEscape(m.isVoidedByAdmin ? 1 : 0)}, ${sqlEscape(m.voidedAt)}, ${sqlEscape(m.voidReason)}) ON DUPLICATE KEY UPDATE \`amount\`=VALUES(\`amount\`), \`paid_at\`=IF(VALUES(\`is_voided_by_admin\`)=1, VALUES(\`paid_at\`), IF(\`status\`='paid' AND VALUES(\`status\`)!='paid', \`paid_at\`, COALESCE(VALUES(\`paid_at\`), \`paid_at\`))), \`payment_method\`=IF(VALUES(\`is_voided_by_admin\`)=1, VALUES(\`payment_method\`), IF(\`status\`='paid' AND VALUES(\`status\`)!='paid', \`payment_method\`, COALESCE(VALUES(\`payment_method\`), \`payment_method\`))), \`order_id\`=IF(VALUES(\`is_voided_by_admin\`)=1, VALUES(\`order_id\`), IF(\`status\`='paid' AND VALUES(\`status\`)!='paid', \`order_id\`, COALESCE(VALUES(\`order_id\`), \`order_id\`))), \`transaction_id\`=IF(VALUES(\`is_voided_by_admin\`)=1, VALUES(\`transaction_id\`), IF(\`status\`='paid' AND VALUES(\`status\`)!='paid', \`transaction_id\`, COALESCE(VALUES(\`transaction_id\`), \`transaction_id\`))), \`status\`=IF(VALUES(\`is_voided_by_admin\`)=1, VALUES(\`status\`), IF(\`status\`='paid' AND VALUES(\`status\`)!='paid', 'paid', VALUES(\`status\`))), \`is_monthly\`=VALUES(\`is_monthly\`), \`month\`=VALUES(\`month\`), \`allow_installment\`=VALUES(\`allow_installment\`), \`paid_amount\`=VALUES(\`paid_amount\`), \`installments\`=VALUES(\`installments\`), \`is_voided_by_admin\`=VALUES(\`is_voided_by_admin\`), \`voided_at\`=VALUES(\`voided_at\`), \`void_reason\`=VALUES(\`void_reason\`);\n`;
     }
   }
 
@@ -2371,23 +2375,35 @@ async function pullDataFromMysqlOnce(): Promise<{
     // 3. Misc Bills
     if (hasTable('misc_bills')) {
       const [rows]: any = await connection.query('SELECT * FROM `misc_bills`');
-      resultData.miscBills = rows.map((r: any) => ({
-        id: r.id,
-        studentId: r.student_id,
-        title: r.title,
-        amount: Number(r.amount) || 0,
-        status: r.status || 'unpaid',
-        createdAt: r.created_at || new Date().toISOString(),
-        paidAt: r.paid_at || undefined,
-        paymentMethod: r.payment_method || undefined,
-        orderId: r.order_id || undefined,
-        transactionId: r.transaction_id || undefined,
-        isMonthly: Boolean(r.is_monthly),
-        month: r.month || undefined,
-        isVoidedByAdmin: Boolean(r.is_voided_by_admin),
-        voidedAt: r.voided_at || undefined,
-        voidReason: r.void_reason || undefined
-      }));
+      resultData.miscBills = rows.map((r: any) => {
+        let parsedInstallments: any[] | undefined = undefined;
+        if (r.installments) {
+          try {
+            const p = typeof r.installments === 'string' ? JSON.parse(r.installments) : r.installments;
+            if (Array.isArray(p) && p.length > 0) parsedInstallments = p;
+          } catch (_) {}
+        }
+        return {
+          id: r.id,
+          studentId: r.student_id,
+          title: r.title,
+          amount: Number(r.amount) || 0,
+          status: r.status || 'unpaid',
+          createdAt: r.created_at || new Date().toISOString(),
+          paidAt: r.paid_at || undefined,
+          paymentMethod: r.payment_method || undefined,
+          orderId: r.order_id || undefined,
+          transactionId: r.transaction_id || undefined,
+          isMonthly: Boolean(r.is_monthly),
+          month: r.month || undefined,
+          allowInstallment: Boolean(r.allow_installment),
+          paidAmount: Number(r.paid_amount) || 0,
+          installments: parsedInstallments,
+          isVoidedByAdmin: Boolean(r.is_voided_by_admin),
+          voidedAt: r.voided_at || undefined,
+          voidReason: r.void_reason || undefined
+        };
+      });
       counts.miscBills = resultData.miscBills.length;
     }
 
@@ -3183,6 +3199,17 @@ export async function ensureAllMysqlTablesExist(): Promise<{ success: boolean; m
         if (!tColNames.has('void_reason')) {
           await connection.query(`ALTER TABLE \`${tName}\` ADD COLUMN \`void_reason\` VARCHAR(255) DEFAULT NULL`);
         }
+        if (tName === 'misc_bills') {
+          if (!tColNames.has('allow_installment')) {
+            await connection.query("ALTER TABLE `misc_bills` ADD COLUMN `allow_installment` TINYINT(1) DEFAULT 0");
+          }
+          if (!tColNames.has('paid_amount')) {
+            await connection.query("ALTER TABLE `misc_bills` ADD COLUMN `paid_amount` DECIMAL(15,2) DEFAULT 0");
+          }
+          if (!tColNames.has('installments')) {
+            await connection.query("ALTER TABLE `misc_bills` ADD COLUMN `installments` LONGTEXT DEFAULT NULL");
+          }
+        }
       } catch (e: any) {
         console.warn(`[MySQL Column Check Warning on ${tName}]:`, e.message || e);
       }
@@ -3494,19 +3521,24 @@ async function directSaveEntityToMysqlOnce(entityType: string, data: any): Promi
       const mTransactionId = m.transactionId || (m as any).transaction_id || null;
       const mIsMonthly = m.isMonthly || (m as any).is_monthly ? 1 : 0;
       const mMonth = m.month || null;
+      const mAllowInstallment = m.allowInstallment || (m as any).allow_installment ? 1 : 0;
+      const mPaidAmount = Number(m.paidAmount ?? (m as any).paid_amount ?? 0) || 0;
+      const mInstallments = Array.isArray(m.installments) && m.installments.length > 0
+        ? JSON.stringify(m.installments)
+        : (typeof (m as any).installments === 'string' ? (m as any).installments : null);
       const mIsVoided = m.isVoidedByAdmin ? 1 : 0;
       const mVoidedAt = m.voidedAt || null;
       const mVoidReason = m.voidReason || null;
 
       const [updateResult]: any = await connection.query(`
         UPDATE \`misc_bills\`
-        SET \`title\`=?, \`amount\`=?, \`status\`=?, \`paid_at\`=?, \`payment_method\`=?, \`order_id\`=?, \`transaction_id\`=?, \`is_monthly\`=?, \`month\`=?, \`is_voided_by_admin\`=?, \`voided_at\`=?, \`void_reason\`=?
+        SET \`title\`=?, \`amount\`=?, \`status\`=?, \`paid_at\`=?, \`payment_method\`=?, \`order_id\`=?, \`transaction_id\`=?, \`is_monthly\`=?, \`month\`=?, \`allow_installment\`=?, \`paid_amount\`=?, \`installments\`=?, \`is_voided_by_admin\`=?, \`voided_at\`=?, \`void_reason\`=?
         WHERE \`id\`=? OR (
           (\`student_id\`=? OR \`student_id\`=(SELECT \`id\` FROM \`students\` WHERE \`nis\`=? LIMIT 1) OR \`student_id\`=CONCAT('std-', ?))
           AND LOWER(\`title\`)=LOWER(?)
         )
       `, [
-        mTitle, mAmount, mStatus, mPaidAt, mPaymentMethod, mOrderId, mTransactionId, mIsMonthly, mMonth, mIsVoided, mVoidedAt, mVoidReason,
+        mTitle, mAmount, mStatus, mPaidAt, mPaymentMethod, mOrderId, mTransactionId, mIsMonthly, mMonth, mAllowInstallment, mPaidAmount, mInstallments, mIsVoided, mVoidedAt, mVoidReason,
         m.id, mStudentId, mStudentId, mStudentId, mTitle
       ]);
 
@@ -3515,17 +3547,20 @@ async function directSaveEntityToMysqlOnce(entityType: string, data: any): Promi
           INSERT INTO \`misc_bills\` (
             \`id\`, \`student_id\`, \`title\`, \`amount\`, \`status\`, \`created_at\`, \`paid_at\`,
             \`payment_method\`, \`order_id\`, \`transaction_id\`, \`is_monthly\`, \`month\`,
+            \`allow_installment\`, \`paid_amount\`, \`installments\`,
             \`is_voided_by_admin\`, \`voided_at\`, \`void_reason\`
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
           ON DUPLICATE KEY UPDATE
             \`title\`=VALUES(\`title\`), \`amount\`=VALUES(\`amount\`), \`status\`=VALUES(\`status\`),
             \`paid_at\`=VALUES(\`paid_at\`), \`payment_method\`=VALUES(\`payment_method\`), \`order_id\`=VALUES(\`order_id\`),
             \`transaction_id\`=VALUES(\`transaction_id\`), \`is_monthly\`=VALUES(\`is_monthly\`), \`month\`=VALUES(\`month\`),
+            \`allow_installment\`=VALUES(\`allow_installment\`), \`paid_amount\`=VALUES(\`paid_amount\`), \`installments\`=VALUES(\`installments\`),
             \`is_voided_by_admin\`=VALUES(\`is_voided_by_admin\`), \`voided_at\`=VALUES(\`voided_at\`), \`void_reason\`=VALUES(\`void_reason\`)
         `, [
           m.id, mStudentId, mTitle, mAmount, mStatus,
           mCreatedAt, mPaidAt, mPaymentMethod,
           mOrderId, mTransactionId, mIsMonthly, mMonth,
+          mAllowInstallment, mPaidAmount, mInstallments,
           mIsVoided, mVoidedAt, mVoidReason
         ]);
       }
@@ -4590,19 +4625,24 @@ async function directSaveEntitiesBatchToMysqlOnce(entityType: string, items: any
           const mTransactionId = m.transactionId || (m as any).transaction_id || null;
           const mIsMonthly = m.isMonthly || (m as any).is_monthly ? 1 : 0;
           const mMonth = m.month || null;
+          const mAllowInstallment = m.allowInstallment || (m as any).allow_installment ? 1 : 0;
+          const mPaidAmount = Number(m.paidAmount ?? (m as any).paid_amount ?? 0) || 0;
+          const mInstallments = Array.isArray(m.installments) && m.installments.length > 0
+            ? JSON.stringify(m.installments)
+            : (typeof (m as any).installments === 'string' ? (m as any).installments : null);
           const mIsVoided = m.isVoidedByAdmin ? 1 : 0;
           const mVoidedAt = m.voidedAt || null;
           const mVoidReason = m.voidReason || null;
 
           const [updateResult]: any = await connection.query(`
             UPDATE \`misc_bills\`
-            SET \`title\`=?, \`amount\`=?, \`status\`=?, \`paid_at\`=?, \`payment_method\`=?, \`order_id\`=?, \`transaction_id\`=?, \`is_monthly\`=?, \`month\`=?, \`is_voided_by_admin\`=?, \`voided_at\`=?, \`void_reason\`=?
+            SET \`title\`=?, \`amount\`=?, \`status\`=?, \`paid_at\`=?, \`payment_method\`=?, \`order_id\`=?, \`transaction_id\`=?, \`is_monthly\`=?, \`month\`=?, \`allow_installment\`=?, \`paid_amount\`=?, \`installments\`=?, \`is_voided_by_admin\`=?, \`voided_at\`=?, \`void_reason\`=?
             WHERE \`id\`=? OR (
               (\`student_id\`=? OR \`student_id\`=(SELECT \`id\` FROM \`students\` WHERE \`nis\`=? LIMIT 1) OR \`student_id\`=CONCAT('std-', ?))
               AND LOWER(\`title\`)=LOWER(?)
             )
           `, [
-            mTitle, mAmount, mStatus, mPaidAt, mPaymentMethod, mOrderId, mTransactionId, mIsMonthly, mMonth, mIsVoided, mVoidedAt, mVoidReason,
+            mTitle, mAmount, mStatus, mPaidAt, mPaymentMethod, mOrderId, mTransactionId, mIsMonthly, mMonth, mAllowInstallment, mPaidAmount, mInstallments, mIsVoided, mVoidedAt, mVoidReason,
             m.id, mStudentId, mStudentId, mStudentId, mTitle
           ]);
 
@@ -4611,17 +4651,20 @@ async function directSaveEntitiesBatchToMysqlOnce(entityType: string, items: any
               INSERT INTO \`misc_bills\` (
                 \`id\`, \`student_id\`, \`title\`, \`amount\`, \`status\`, \`created_at\`, \`paid_at\`,
                 \`payment_method\`, \`order_id\`, \`transaction_id\`, \`is_monthly\`, \`month\`,
+                \`allow_installment\`, \`paid_amount\`, \`installments\`,
                 \`is_voided_by_admin\`, \`voided_at\`, \`void_reason\`
-              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
               ON DUPLICATE KEY UPDATE
                 \`title\`=VALUES(\`title\`), \`amount\`=VALUES(\`amount\`), \`status\`=VALUES(\`status\`),
                 \`paid_at\`=VALUES(\`paid_at\`), \`payment_method\`=VALUES(\`payment_method\`), \`order_id\`=VALUES(\`order_id\`),
                 \`transaction_id\`=VALUES(\`transaction_id\`), \`is_monthly\`=VALUES(\`is_monthly\`), \`month\`=VALUES(\`month\`),
+                \`allow_installment\`=VALUES(\`allow_installment\`), \`paid_amount\`=VALUES(\`paid_amount\`), \`installments\`=VALUES(\`installments\`),
                 \`is_voided_by_admin\`=VALUES(\`is_voided_by_admin\`), \`voided_at\`=VALUES(\`voided_at\`), \`void_reason\`=VALUES(\`void_reason\`)
             `, [
               m.id, mStudentId, mTitle, mAmount, mStatus,
               mCreatedAt, mPaidAt, mPaymentMethod,
               mOrderId, mTransactionId, mIsMonthly, mMonth,
+              mAllowInstallment, mPaidAmount, mInstallments,
               mIsVoided, mVoidedAt, mVoidReason
             ]);
           }

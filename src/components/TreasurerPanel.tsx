@@ -16,6 +16,7 @@ import { SchoolIdentity, TreasurerTransaction, TeacherSalary, SalaryConfig, Home
 import { Pagination } from './Pagination';
 import TreasurerMysqlSettings from './TreasurerMysqlSettings';
 import KoperasiAdminPanel from './KoperasiAdminPanel';
+import AnnualClosingReportView from './AnnualClosingReportView';
 
 interface TreasurerPanelProps {
   schoolIdentity: SchoolIdentity;
@@ -951,7 +952,7 @@ export default function TreasurerPanel({
   onLogout,
   onRefresh
 }: TreasurerPanelProps) {
-  const [activeTab, setActiveTab] = useState<'dashboard' | 'kas_ledger' | 'koperasi' | 'password' | 'gaji_guru' | 'database_mysql'>('dashboard');
+  const [activeTab, setActiveTab] = useState<'dashboard' | 'kas_ledger' | 'tutup_buku' | 'koperasi' | 'password' | 'gaji_guru' | 'database_mysql'>('dashboard');
   const [showMoreMenu, setShowMoreMenu] = useState(false);
   const [transactions, setTransactions] = useState<TreasurerTransaction[]>([]);
   const [isLoading, setIsLoading] = useState(true);
@@ -2590,6 +2591,18 @@ export default function TreasurerPanel({
             </button>
             <button
               type="button"
+              onClick={() => setActiveTab('tutup_buku')}
+              className={`px-4 py-2 rounded-lg text-xs font-bold transition-all cursor-pointer flex items-center gap-1.5 ${
+                activeTab === 'tutup_buku'
+                  ? 'bg-indigo-700 text-white shadow-sm'
+                  : 'text-indigo-800 bg-indigo-50 hover:bg-indigo-100'
+              }`}
+            >
+              <FileSpreadsheet size={14} />
+              <span>Tutup Buku Tahunan</span>
+            </button>
+            <button
+              type="button"
               onClick={() => setActiveTab('koperasi')}
               className={`px-4 py-2 rounded-lg text-xs font-bold transition-all cursor-pointer flex items-center gap-1.5 ${
                 activeTab === 'koperasi'
@@ -4055,6 +4068,19 @@ export default function TreasurerPanel({
             />
           )}
 
+          {activeTab === 'tutup_buku' && (
+            <AnnualClosingReportView
+              transactions={transactions}
+              salaries={salaries}
+              schoolIdentity={schoolIdentity}
+              onRefresh={() => {
+                fetchTransactions();
+                fetchSalaries();
+              }}
+              isLoading={isLoading}
+            />
+          )}
+
           {activeTab === 'database_mysql' && (
             <TreasurerMysqlSettings schoolIdentity={schoolIdentity} />
           )}
@@ -4193,6 +4219,23 @@ export default function TreasurerPanel({
                   </div>
                   <span className="text-[11px] font-semibold text-slate-800 text-center leading-tight mt-1.5 line-clamp-2 max-w-[85px]">
                     Cetak Buku Kas
+                  </span>
+                </button>
+
+                {/* 2b. Laporan Tutup Buku Tahunan */}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setActiveTab('tutup_buku');
+                    setShowMoreMenu(false);
+                  }}
+                  className="flex flex-col items-center justify-start text-center p-2 rounded-2xl active:scale-90 transition-transform cursor-pointer group"
+                >
+                  <div className="w-14 h-14 rounded-2xl bg-gradient-to-br from-violet-600 to-indigo-700 shadow-md shadow-violet-500/20 flex items-center justify-center text-white text-2xl group-hover:scale-105 transition-transform">
+                    📑
+                  </div>
+                  <span className="text-[11px] font-semibold text-slate-800 text-center leading-tight mt-1.5 line-clamp-2 max-w-[85px]">
+                    Tutup Buku Tahunan
                   </span>
                 </button>
 

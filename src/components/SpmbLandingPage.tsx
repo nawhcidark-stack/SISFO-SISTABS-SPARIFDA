@@ -180,9 +180,81 @@ export default function SpmbLandingPage({
     formattedString: string;
   } | null>(null);
 
+  // Helper: Format Alamat Gabung Otomatis dari Dusun, RT, RW, Desa, Kecamatan
+  const formatCombinedAddress = (dusun?: string, rt?: string, rw?: string, village?: string, district?: string) => {
+    const cleanDusun = (dusun || '').trim();
+    const cleanRt = (rt || '').replace(/\D/g, '');
+    const cleanRw = (rw || '').replace(/\D/g, '');
+    const cleanVillage = (village || '').trim();
+    const cleanDistrict = (district || '').trim();
+
+    const formattedRt = cleanRt ? `RT. ${cleanRt.padStart(3, '0')}` : '';
+    const formattedRw = cleanRw ? `RW. ${cleanRw.padStart(3, '0')}` : '';
+
+    let rtRwPart = '';
+    if (formattedRt && formattedRw) {
+      rtRwPart = `${formattedRt}, ${formattedRw}`;
+    } else if (formattedRt) {
+      rtRwPart = formattedRt;
+    } else if (formattedRw) {
+      rtRwPart = formattedRw;
+    }
+
+    const parts: string[] = [];
+    if (cleanDusun && rtRwPart) {
+      parts.push(`${cleanDusun} ${rtRwPart}`);
+    } else if (cleanDusun) {
+      parts.push(cleanDusun);
+    } else if (rtRwPart) {
+      parts.push(rtRwPart);
+    }
+
+    if (cleanVillage) parts.push(cleanVillage);
+    if (cleanDistrict) parts.push(cleanDistrict);
+
+    return parts.join(', ');
+  };
+
   // Full Data Lengkap Siswa Form State
   const initializeFullFormData = (candidate: Partial<SpmbCandidate> | null | undefined): Partial<SpmbCandidate> => {
     if (!candidate) return {};
+    const ffd = ((candidate as any).fullFormData || {}) as Record<string, any>;
+    const resolvedAddress = candidate.address || ffd.address || '';
+    const resolvedDusun = candidate.dusun || ffd.dusun || '';
+    const resolvedRt = candidate.rt || ffd.rt || '';
+    const resolvedRw = candidate.rw || ffd.rw || '';
+    const resolvedVillage = candidate.village || ffd.village || '';
+    const resolvedDistrict = candidate.district || ffd.district || '';
+
+    const studentEffectiveAddress =
+      formatCombinedAddress(resolvedDusun, resolvedRt, resolvedRw, resolvedVillage, resolvedDistrict) ||
+      resolvedAddress.trim();
+
+    const resolveAddressSameAsStudent = (savedAddr: string, explicitFlag: unknown): boolean => {
+      if (typeof explicitFlag === 'boolean') return explicitFlag;
+      const trimmed = savedAddr.trim();
+      if (!trimmed) return true;
+      if (!studentEffectiveAddress) return false;
+      return trimmed.toLowerCase() === studentEffectiveAddress.trim().toLowerCase();
+    };
+
+    const savedFatherAddress = candidate.fatherAddress || ffd.fatherAddress || '';
+    const savedMotherAddress = candidate.motherAddress || ffd.motherAddress || '';
+    const savedGuardianAddress = candidate.guardianAddress || ffd.guardianAddress || '';
+
+    const fatherAddressSameAsStudent = resolveAddressSameAsStudent(
+      savedFatherAddress,
+      candidate.fatherAddressSameAsStudent ?? ffd.fatherAddressSameAsStudent
+    );
+    const motherAddressSameAsStudent = resolveAddressSameAsStudent(
+      savedMotherAddress,
+      candidate.motherAddressSameAsStudent ?? ffd.motherAddressSameAsStudent
+    );
+    const guardianAddressSameAsStudent = resolveAddressSameAsStudent(
+      savedGuardianAddress,
+      candidate.guardianAddressSameAsStudent ?? ffd.guardianAddressSameAsStudent
+    );
+
     return {
       ...candidate,
       nik: candidate.nik || '',
@@ -198,13 +270,13 @@ export default function SpmbLandingPage({
       religion: candidate.religion || 'Islam',
       livingWith: candidate.livingWith || 'Bersama Orang Tua',
       transportation: candidate.transportation || 'Sepeda Motor',
-      address: candidate.address || (candidate as any).fullFormData?.address || '',
-      dusun: candidate.dusun || (candidate as any).fullFormData?.dusun || '',
-      rt: candidate.rt || (candidate as any).fullFormData?.rt || '',
-      rw: candidate.rw || (candidate as any).fullFormData?.rw || '',
-      village: candidate.village || (candidate as any).fullFormData?.village || '',
-      district: candidate.district || (candidate as any).fullFormData?.district || '',
-      city: toProperCase(candidate.city || (candidate as any).fullFormData?.city || 'Pasuruan'),
+      address: resolvedAddress,
+      dusun: resolvedDusun,
+      rt: resolvedRt,
+      rw: resolvedRw,
+      village: resolvedVillage,
+      district: resolvedDistrict,
+      city: toProperCase(candidate.city || ffd.city || 'Pasuruan'),
       postalCode: candidate.postalCode || '67156',
       distanceToSchool: candidate.distanceToSchool || 'Kurang dari 1 km',
       travelTime: candidate.travelTime || 'Kurang dari 15 menit',
@@ -212,6 +284,12 @@ export default function SpmbLandingPage({
       siblingsCount: candidate.siblingsCount ?? 0,
       height: candidate.height || undefined,
       weight: candidate.weight || undefined,
+      fatherAddress: fatherAddressSameAsStudent ? studentEffectiveAddress : savedFatherAddress,
+      fatherAddressSameAsStudent,
+      motherAddress: motherAddressSameAsStudent ? studentEffectiveAddress : savedMotherAddress,
+      motherAddressSameAsStudent,
+      guardianAddress: guardianAddressSameAsStudent ? studentEffectiveAddress : savedGuardianAddress,
+      guardianAddressSameAsStudent,
     };
   };
 
@@ -273,40 +351,12 @@ export default function SpmbLandingPage({
     return `https://wa.me/${clean}?text=${encodeURIComponent(defaultMsg)}`;
   };
 
-  // Helper: Format Alamat Gabung Otomatis dari Dusun, RT, RW, Desa, Kecamatan
-  const formatCombinedAddress = (dusun?: string, rt?: string, rw?: string, village?: string, district?: string) => {
-    const cleanDusun = (dusun || '').trim();
-    const cleanRt = (rt || '').replace(/\D/g, '');
-    const cleanRw = (rw || '').replace(/\D/g, '');
-    const cleanVillage = (village || '').trim();
-    const cleanDistrict = (district || '').trim();
-
-    const formattedRt = cleanRt ? `RT. ${cleanRt.padStart(3, '0')}` : '';
-    const formattedRw = cleanRw ? `RW. ${cleanRw.padStart(3, '0')}` : '';
-
-    let rtRwPart = '';
-    if (formattedRt && formattedRw) {
-      rtRwPart = `${formattedRt}, ${formattedRw}`;
-    } else if (formattedRt) {
-      rtRwPart = formattedRt;
-    } else if (formattedRw) {
-      rtRwPart = formattedRw;
-    }
-
-    const parts: string[] = [];
-    if (cleanDusun && rtRwPart) {
-      parts.push(`${cleanDusun} ${rtRwPart}`);
-    } else if (cleanDusun) {
-      parts.push(cleanDusun);
-    } else if (rtRwPart) {
-      parts.push(rtRwPart);
-    }
-
-    if (cleanVillage) parts.push(cleanVillage);
-    if (cleanDistrict) parts.push(cleanDistrict);
-
-    return parts.join(', ');
-  };
+  // Helper: Alamat efektif calon murid (sinkron otomatis dari Data Awal / Rincian Alamat Bagian A)
+  const effectiveStudentAddress =
+    formatCombinedAddress(fullForm.dusun, fullForm.rt, fullForm.rw, fullForm.village, fullForm.district) ||
+    (fullForm.address || '').trim() ||
+    (activeCandidate?.address || '').trim() ||
+    '';
 
   // Helper: Format Tanggal Lahir (dd/mm/yyyy)
   const formatDisplayDate = (dateString?: string) => {
@@ -1323,6 +1373,9 @@ export default function SpmbLandingPage({
     if (!fullForm.fatherOccupation?.trim()) missingFields.push("Pekerjaan Ayah");
     if (!fullForm.fatherIncome?.trim()) missingFields.push("Penghasilan Bulanan Ayah");
     if (!fullForm.fatherPhone?.trim() && !fullForm.phone?.trim() && !activeCandidate.phone?.trim()) missingFields.push("No. WhatsApp / HP Ayah/Ortu");
+    if (fullForm.fatherAddressSameAsStudent === false && !fullForm.fatherAddress?.trim()) {
+      missingFields.push("Alamat Tinggal Ayah (Isi Manual)");
+    }
 
     // Data Ibu
     if (!fullForm.motherName?.trim()) missingFields.push("Nama Lengkap Ibu");
@@ -1338,6 +1391,9 @@ export default function SpmbLandingPage({
     if (!fullForm.motherOccupation?.trim()) missingFields.push("Pekerjaan Ibu");
     if (!fullForm.motherIncome?.trim()) missingFields.push("Penghasilan Bulanan Ibu");
     if (!fullForm.motherPhone?.trim() && !fullForm.phone?.trim() && !activeCandidate.phone?.trim()) missingFields.push("No. WhatsApp / HP Ibu");
+    if (fullForm.motherAddressSameAsStudent === false && !fullForm.motherAddress?.trim()) {
+      missingFields.push("Alamat Tinggal Ibu (Isi Manual)");
+    }
 
     if (hasGuardian) {
       if (!fullForm.guardianName?.trim()) missingFields.push("Nama Lengkap Wali");
@@ -1349,6 +1405,9 @@ export default function SpmbLandingPage({
       }
       if (!fullForm.guardianOccupation?.trim()) missingFields.push("Pekerjaan Wali");
       if (!fullForm.guardianPhone?.trim()) missingFields.push("No. HP / WA Wali");
+      if (fullForm.guardianAddressSameAsStudent === false && !fullForm.guardianAddress?.trim()) {
+        missingFields.push("Alamat Tinggal Wali (Isi Manual)");
+      }
     }
 
     if (missingFields.length > 0) {
@@ -1373,6 +1432,11 @@ export default function SpmbLandingPage({
       fullForm.village,
       fullForm.district
     );
+    const effectiveAddress = combinedAddress || (fullForm.address || '').trim() || (activeCandidate.address || '').trim();
+    const isFatherAddressSame = fullForm.fatherAddressSameAsStudent !== false;
+    const isMotherAddressSame = fullForm.motherAddressSameAsStudent !== false;
+    const isGuardianAddressSame = fullForm.guardianAddressSameAsStudent !== false;
+
     const dataToSave = {
       ...fullForm,
       nik: effectiveNik || fullForm.nik || '',
@@ -1397,14 +1461,21 @@ export default function SpmbLandingPage({
       postalCode: fullForm.postalCode || '67156',
       fatherBirthPlace: toProperCase(fullForm.fatherBirthPlace || ''),
       fatherOccupation: toProperCase(fullForm.fatherOccupation || ''),
+      fatherAddressSameAsStudent: isFatherAddressSame,
+      fatherAddress: isFatherAddressSame ? effectiveAddress : toProperCase((fullForm.fatherAddress || '').trim()),
       motherBirthPlace: toProperCase(fullForm.motherBirthPlace || ''),
       motherOccupation: toProperCase(fullForm.motherOccupation || ''),
+      motherAddressSameAsStudent: isMotherAddressSame,
+      motherAddress: isMotherAddressSame ? effectiveAddress : toProperCase((fullForm.motherAddress || '').trim()),
       guardianBirthPlace: toProperCase(fullForm.guardianBirthPlace || ''),
       guardianOccupation: toProperCase(fullForm.guardianOccupation || ''),
-      guardianAddress: toProperCase(fullForm.guardianAddress || ''),
+      guardianAddressSameAsStudent: hasGuardian ? isGuardianAddressSame : true,
+      guardianAddress: hasGuardian
+        ? (isGuardianAddressSame ? effectiveAddress : toProperCase((fullForm.guardianAddress || '').trim()))
+        : '',
       guardianName: (fullForm.guardianName || '').toUpperCase(),
       hasGuardian,
-      address: combinedAddress || fullForm.address,
+      address: effectiveAddress,
       ...(!hasGuardian ? {
         guardianName: '',
         guardianNik: '',
@@ -1416,6 +1487,7 @@ export default function SpmbLandingPage({
         guardianPhone: '',
         guardianRelation: '',
         guardianAddress: '',
+        guardianAddressSameAsStudent: true,
         guardianStatus: '',
       } : {})
     };
@@ -4184,6 +4256,78 @@ export default function SpmbLandingPage({
                           />
                         </div>
                       </div>
+
+                      {/* Alamat Tinggal Ayah (Otomatis Link dari Data Awal / Alamat Murid + Opsi Isi Manual) */}
+                      <div className="p-3.5 rounded-2xl bg-slate-50 border border-slate-200 space-y-2.5">
+                        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                          <label className="text-[11px] font-bold text-slate-700 flex items-center gap-1.5">
+                            <MapPin size={13} className="text-emerald-600 shrink-0" />
+                            <span>Alamat Tinggal Ayah</span>
+                          </label>
+                          <div className="inline-flex rounded-xl bg-white border border-slate-200 p-0.5 self-start sm:self-auto">
+                            <button
+                              type="button"
+                              onClick={() => setFullForm({ ...fullForm, fatherAddressSameAsStudent: true })}
+                              className={`px-2.5 py-1 rounded-lg text-[10px] font-bold transition-all cursor-pointer ${
+                                fullForm.fatherAddressSameAsStudent !== false
+                                  ? 'bg-emerald-600 text-white shadow-2xs'
+                                  : 'text-slate-600 hover:bg-slate-100'
+                              }`}
+                            >
+                              Sama dengan Alamat Murid (Otomatis)
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const currentManual = (fullForm.fatherAddress || '').trim();
+                                const shouldClear =
+                                  !currentManual ||
+                                  currentManual.toLowerCase() === effectiveStudentAddress.trim().toLowerCase();
+                                setFullForm({
+                                  ...fullForm,
+                                  fatherAddressSameAsStudent: false,
+                                  fatherAddress: shouldClear ? '' : fullForm.fatherAddress,
+                                });
+                              }}
+                              className={`px-2.5 py-1 rounded-lg text-[10px] font-bold transition-all cursor-pointer ${
+                                fullForm.fatherAddressSameAsStudent === false
+                                  ? 'bg-amber-500 text-white shadow-2xs'
+                                  : 'text-slate-600 hover:bg-slate-100'
+                              }`}
+                            >
+                              Alamat Tidak Sama (Isi Manual)
+                            </button>
+                          </div>
+                        </div>
+
+                        {fullForm.fatherAddressSameAsStudent !== false ? (
+                          <div className="space-y-1">
+                            <input
+                              type="text"
+                              readOnly
+                              value={effectiveStudentAddress}
+                              placeholder="Otomatis mengikuti alamat data awal / alamat calon murid"
+                              className="w-full px-3 py-2 bg-emerald-50/70 border border-emerald-200 rounded-xl text-xs text-slate-800 font-medium cursor-not-allowed"
+                            />
+                            <p className="text-[10px] text-emerald-700 font-medium">
+                              Terhubung otomatis dari pengisian alamat data awal / rincian alamat murid. Pilih &quot;Alamat Tidak Sama (Isi Manual)&quot; jika berbeda.
+                            </p>
+                          </div>
+                        ) : (
+                          <div className="space-y-1">
+                            <input
+                              type="text"
+                              value={fullForm.fatherAddress || ''}
+                              onChange={(e) => setFullForm({ ...fullForm, fatherAddress: toProperCase(e.target.value) })}
+                              placeholder="Masukkan alamat lengkap tempat tinggal ayah (Otomatis Proper)"
+                              className="w-full px-3 py-2 bg-white border border-amber-300 rounded-xl text-xs text-slate-900 placeholder-slate-400 focus:ring-2 focus:ring-emerald-500"
+                            />
+                            <p className="text-[10px] text-amber-700 font-medium">
+                              Mode isi manual aktif. Tuliskan alamat lengkap tempat tinggal ayah kandung.
+                            </p>
+                          </div>
+                        )}
+                      </div>
                     </div>
 
                     {/* Section 3: Data Ibu Kandung */}
@@ -4303,6 +4447,78 @@ export default function SpmbLandingPage({
                             className="w-full px-3 py-2 bg-white border border-slate-300 rounded-xl text-xs text-slate-900 placeholder-slate-400 focus:ring-2 focus:ring-emerald-500"
                           />
                         </div>
+                      </div>
+
+                      {/* Alamat Tinggal Ibu (Otomatis Link dari Data Awal / Alamat Murid + Opsi Isi Manual) */}
+                      <div className="p-3.5 rounded-2xl bg-slate-50 border border-slate-200 space-y-2.5">
+                        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                          <label className="text-[11px] font-bold text-slate-700 flex items-center gap-1.5">
+                            <MapPin size={13} className="text-emerald-600 shrink-0" />
+                            <span>Alamat Tinggal Ibu</span>
+                          </label>
+                          <div className="inline-flex rounded-xl bg-white border border-slate-200 p-0.5 self-start sm:self-auto">
+                            <button
+                              type="button"
+                              onClick={() => setFullForm({ ...fullForm, motherAddressSameAsStudent: true })}
+                              className={`px-2.5 py-1 rounded-lg text-[10px] font-bold transition-all cursor-pointer ${
+                                fullForm.motherAddressSameAsStudent !== false
+                                  ? 'bg-emerald-600 text-white shadow-2xs'
+                                  : 'text-slate-600 hover:bg-slate-100'
+                              }`}
+                            >
+                              Sama dengan Alamat Murid (Otomatis)
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const currentManual = (fullForm.motherAddress || '').trim();
+                                const shouldClear =
+                                  !currentManual ||
+                                  currentManual.toLowerCase() === effectiveStudentAddress.trim().toLowerCase();
+                                setFullForm({
+                                  ...fullForm,
+                                  motherAddressSameAsStudent: false,
+                                  motherAddress: shouldClear ? '' : fullForm.motherAddress,
+                                });
+                              }}
+                              className={`px-2.5 py-1 rounded-lg text-[10px] font-bold transition-all cursor-pointer ${
+                                fullForm.motherAddressSameAsStudent === false
+                                  ? 'bg-amber-500 text-white shadow-2xs'
+                                  : 'text-slate-600 hover:bg-slate-100'
+                              }`}
+                            >
+                              Alamat Tidak Sama (Isi Manual)
+                            </button>
+                          </div>
+                        </div>
+
+                        {fullForm.motherAddressSameAsStudent !== false ? (
+                          <div className="space-y-1">
+                            <input
+                              type="text"
+                              readOnly
+                              value={effectiveStudentAddress}
+                              placeholder="Otomatis mengikuti alamat data awal / alamat calon murid"
+                              className="w-full px-3 py-2 bg-emerald-50/70 border border-emerald-200 rounded-xl text-xs text-slate-800 font-medium cursor-not-allowed"
+                            />
+                            <p className="text-[10px] text-emerald-700 font-medium">
+                              Terhubung otomatis dari pengisian alamat data awal / rincian alamat murid. Pilih &quot;Alamat Tidak Sama (Isi Manual)&quot; jika berbeda.
+                            </p>
+                          </div>
+                        ) : (
+                          <div className="space-y-1">
+                            <input
+                              type="text"
+                              value={fullForm.motherAddress || ''}
+                              onChange={(e) => setFullForm({ ...fullForm, motherAddress: toProperCase(e.target.value) })}
+                              placeholder="Masukkan alamat lengkap tempat tinggal ibu (Otomatis Proper)"
+                              className="w-full px-3 py-2 bg-white border border-amber-300 rounded-xl text-xs text-slate-900 placeholder-slate-400 focus:ring-2 focus:ring-emerald-500"
+                            />
+                            <p className="text-[10px] text-amber-700 font-medium">
+                              Mode isi manual aktif. Tuliskan alamat lengkap tempat tinggal ibu kandung.
+                            </p>
+                          </div>
+                        )}
                       </div>
                     </div>
 
@@ -4503,15 +4719,76 @@ export default function SpmbLandingPage({
                             </div>
                           </div>
 
-                          <div>
-                            <label className="block text-[11px] font-bold text-slate-700 mb-1">Alamat Tinggal Wali (Otomatis Proper)</label>
-                            <input
-                              type="text"
-                              value={fullForm.guardianAddress || ''}
-                              onChange={(e) => setFullForm({ ...fullForm, guardianAddress: toProperCase(e.target.value) })}
-                              placeholder="Kosongkan jika sama dengan alamat tinggal murid"
-                              className="w-full px-3 py-2 bg-white border border-slate-300 rounded-xl text-xs text-slate-900 placeholder-slate-400 focus:ring-2 focus:ring-emerald-500"
-                            />
+                          {/* Alamat Tinggal Wali (Otomatis Link dari Data Awal / Alamat Murid + Opsi Isi Manual) */}
+                          <div className="p-3.5 rounded-2xl bg-slate-50 border border-slate-200 space-y-2.5">
+                            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                              <label className="text-[11px] font-bold text-slate-700 flex items-center gap-1.5">
+                                <MapPin size={13} className="text-emerald-600 shrink-0" />
+                                <span>Alamat Tinggal Wali</span>
+                              </label>
+                              <div className="inline-flex rounded-xl bg-white border border-slate-200 p-0.5 self-start sm:self-auto">
+                                <button
+                                  type="button"
+                                  onClick={() => setFullForm({ ...fullForm, guardianAddressSameAsStudent: true })}
+                                  className={`px-2.5 py-1 rounded-lg text-[10px] font-bold transition-all cursor-pointer ${
+                                    fullForm.guardianAddressSameAsStudent !== false
+                                      ? 'bg-emerald-600 text-white shadow-2xs'
+                                      : 'text-slate-600 hover:bg-slate-100'
+                                  }`}
+                                >
+                                  Sama dengan Alamat Murid (Otomatis)
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    const currentManual = (fullForm.guardianAddress || '').trim();
+                                    const shouldClear =
+                                      !currentManual ||
+                                      currentManual.toLowerCase() === effectiveStudentAddress.trim().toLowerCase();
+                                    setFullForm({
+                                      ...fullForm,
+                                      guardianAddressSameAsStudent: false,
+                                      guardianAddress: shouldClear ? '' : fullForm.guardianAddress,
+                                    });
+                                  }}
+                                  className={`px-2.5 py-1 rounded-lg text-[10px] font-bold transition-all cursor-pointer ${
+                                    fullForm.guardianAddressSameAsStudent === false
+                                      ? 'bg-amber-500 text-white shadow-2xs'
+                                      : 'text-slate-600 hover:bg-slate-100'
+                                  }`}
+                                >
+                                  Alamat Tidak Sama (Isi Manual)
+                                </button>
+                              </div>
+                            </div>
+
+                            {fullForm.guardianAddressSameAsStudent !== false ? (
+                              <div className="space-y-1">
+                                <input
+                                  type="text"
+                                  readOnly
+                                  value={effectiveStudentAddress}
+                                  placeholder="Otomatis mengikuti alamat data awal / alamat calon murid"
+                                  className="w-full px-3 py-2 bg-emerald-50/70 border border-emerald-200 rounded-xl text-xs text-slate-800 font-medium cursor-not-allowed"
+                                />
+                                <p className="text-[10px] text-emerald-700 font-medium">
+                                  Terhubung otomatis dari pengisian alamat data awal / rincian alamat murid. Pilih &quot;Alamat Tidak Sama (Isi Manual)&quot; jika berbeda.
+                                </p>
+                              </div>
+                            ) : (
+                              <div className="space-y-1">
+                                <input
+                                  type="text"
+                                  value={fullForm.guardianAddress || ''}
+                                  onChange={(e) => setFullForm({ ...fullForm, guardianAddress: toProperCase(e.target.value) })}
+                                  placeholder="Masukkan alamat lengkap tempat tinggal wali (Otomatis Proper)"
+                                  className="w-full px-3 py-2 bg-white border border-amber-300 rounded-xl text-xs text-slate-900 placeholder-slate-400 focus:ring-2 focus:ring-emerald-500"
+                                />
+                                <p className="text-[10px] text-amber-700 font-medium">
+                                  Mode isi manual aktif. Tuliskan alamat lengkap tempat tinggal wali murid.
+                                </p>
+                              </div>
+                            )}
                           </div>
                         </div>
                       )}

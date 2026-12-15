@@ -3931,6 +3931,27 @@ export function createSpmbRouter(deps: SpmbRouterDeps): Router {
       if (incomingData.studentPhone !== undefined) {
         incomingData.studentPhone = String(incomingData.studentPhone || '').trim();
       }
+      const resolvedEffectiveAddr = String(incomingData.address || candidate.address || '').trim();
+      if (incomingData.fatherAddressSameAsStudent === true) {
+        incomingData.fatherAddress = resolvedEffectiveAddr;
+      } else if (incomingData.fatherAddress !== undefined) {
+        incomingData.fatherAddress = String(incomingData.fatherAddress || '').trim();
+      }
+      if (incomingData.motherAddressSameAsStudent === true) {
+        incomingData.motherAddress = resolvedEffectiveAddr;
+      } else if (incomingData.motherAddress !== undefined) {
+        incomingData.motherAddress = String(incomingData.motherAddress || '').trim();
+      }
+      const incomingHasGuardian = incomingData.hasGuardian !== undefined
+        ? Boolean(incomingData.hasGuardian)
+        : Boolean(incomingData.guardianName || candidate.guardianName);
+      if (!incomingHasGuardian) {
+        incomingData.guardianAddress = '';
+      } else if (incomingData.guardianAddressSameAsStudent === true) {
+        incomingData.guardianAddress = resolvedEffectiveAddr;
+      } else if (incomingData.guardianAddress !== undefined) {
+        incomingData.guardianAddress = String(incomingData.guardianAddress || '').trim();
+      }
 
       Object.assign(candidate, incomingData);
       if (candidate.fullName) {
@@ -5119,7 +5140,7 @@ export function createSpmbRouter(deps: SpmbRouterDeps): Router {
           fatherEducation: candidate.fatherEducation || "",
           fatherOccupation: candidate.fatherOccupation || "",
           fatherIncome: candidate.fatherIncome || "",
-          fatherAddress: candidate.fatherAddress || "",
+          fatherAddress: candidate.fatherAddress || candidate.address || "",
           fatherPhone: candidate.fatherPhone || "",
           fatherStatus: candidate.fatherStatus || "Hidup",
 
@@ -5131,7 +5152,7 @@ export function createSpmbRouter(deps: SpmbRouterDeps): Router {
           motherEducation: candidate.motherEducation || "",
           motherOccupation: candidate.motherOccupation || "",
           motherIncome: candidate.motherIncome || "",
-          motherAddress: candidate.motherAddress || "",
+          motherAddress: candidate.motherAddress || candidate.address || "",
           motherPhone: candidate.motherPhone || "",
           motherStatus: candidate.motherStatus || "Hidup",
 
@@ -5143,7 +5164,7 @@ export function createSpmbRouter(deps: SpmbRouterDeps): Router {
           guardianEducation: candidate.guardianEducation || "",
           guardianOccupation: candidate.guardianOccupation || "",
           guardianIncome: candidate.guardianIncome || "",
-          guardianAddress: candidate.guardianAddress || "",
+          guardianAddress: candidate.guardianAddress || (candidate.guardianName ? candidate.address || "" : ""),
           guardianPhone: candidate.guardianPhone || "",
           guardianStatus: candidate.guardianStatus || "",
           googleDriveLink: candidate.googleDriveLink || candidate.documentsFolder || (candidate.documentsFolderName ? `/uploads/berkas_murid/${candidate.documentsFolderName}` : ""),

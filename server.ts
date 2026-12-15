@@ -8960,20 +8960,6 @@ async function startServer() {
 
   // 1. GET: Ambil daftar Bank TP Bersama dengan filter & search
   app.get("/api/curriculum/shared-tps", (req, res) => {
-    // Sinkronisasi otomatis jika ada TP kurikulum guru yang belum ada di Bank TP Bersama
-    if (curriculumTpDescriptions.length > 0) {
-      const genuineFromCurriculum = generateSeedSharedTps(curriculumSubjects, curriculumTpDescriptions);
-      genuineFromCurriculum.forEach(gtp => {
-        const exists = sharedLearningObjectives.some(existing => 
-          existing.id === gtp.id || 
-          (existing.subjectId === gtp.subjectId && existing.gradeLevel === gtp.gradeLevel && existing.tpNumber === gtp.tpNumber && (existing.semester || '').toLowerCase() === (gtp.semester || '').toLowerCase())
-        );
-        if (!exists) {
-          sharedLearningObjectives.push(gtp);
-        }
-      });
-    }
-
     const { subjectId, subject, gradeLevel, className, semester, academicYear, status, search } = req.query;
     let list = [...sharedLearningObjectives];
 
@@ -9191,6 +9177,62 @@ async function startServer() {
     directDeleteEntityFromMysql("shared_learning_objective", id).catch(err => {
       console.warn("[MySQL] Direct delete shared TP error:", err);
     });
+
+    // Bersihkan juga slot TP terkait pada curriculumTpDescriptions (curriculum_tp_levels)
+    // agar TP yang sudah dihapus Waka Kurikulum tidak muncul kembali setelah refresh / restart server
+    const tpNum = Number(deleted.tpNumber);
+    if (tpNum >= 1 && tpNum <= 4) {
+      const field = `tp${tpNum}Name` as 'tp1Name' | 'tp2Name' | 'tp3Name' | 'tp4Name';
+      const delGrade = String(deleted.gradeLevel || '').trim();
+      const delSem = String(deleted.semester || '').trim().toLowerCase();
+      const delSubId = String(deleted.subjectId || '').trim().toLowerCase();
+      const delSubName = String(deleted.subjectName || '').trim().toLowerCase();
+      const delTitle = String(deleted.title || '').trim().toLowerCase();
+
+      const hasOtherSameSlot = sharedLearningObjectives.some(tp =>
+        String(tp.subjectId || '').trim().toLowerCase() === delSubId &&
+        String(tp.gradeLevel || '').trim() === delGrade &&
+        String(tp.semester || '').trim().toLowerCase() === delSem &&
+        Number(tp.tpNumber) === tpNum
+      );
+
+      for (let i = curriculumTpDescriptions.length - 1; i >= 0; i--) {
+        const desc = curriculumTpDescriptions[i];
+        if (String(desc.gradeLevel || '').trim() !== delGrade) continue;
+        if (String(desc.semester || 'Ganjil').trim().toLowerCase() !== delSem) continue;
+
+        let subRaw = desc.subject || '';
+        if (!subRaw && desc.id) {
+          const m = desc.id.match(/^tpl-\d+-([a-z0-9_]+)-(ganjil|genap)/i);
+          if (m) subRaw = m[1].replace(/_/g, ' ');
+        }
+        const rawLower = subRaw.trim().toLowerCase();
+        const descSubId = String(desc.subjectId || '').trim().toLowerCase();
+        const matchedSub = curriculumSubjects.find(s => {
+          const sName = s.name.toLowerCase();
+          return sName === rawLower || s.id.toLowerCase() === descSubId || (rawLower && (sName.includes(rawLower) || rawLower.includes(sName)));
+        });
+        const resolvedSubId = (matchedSub ? matchedSub.id : (descSubId || `mapel-${rawLower.replace(/[^a-z0-9]/g, '')}`)).toLowerCase();
+        const isSameSubject =
+          resolvedSubId === delSubId ||
+          (rawLower !== '' && delSubName !== '' && (delSubName.includes(rawLower) || rawLower.includes(delSubName)));
+
+        if (!isSameSubject) continue;
+
+        const currentSlotText = String(desc[field] || '').trim();
+        if (!currentSlotText) continue;
+
+        const titleMatches = currentSlotText.toLowerCase() === delTitle;
+        if (titleMatches || !hasOtherSameSlot) {
+          desc[field] = '';
+          desc.updatedAt = new Date().toISOString();
+          directSaveEntityToMysql("curriculum_tp", desc).catch(err => {
+            console.warn("[MySQL] Clear deleted TP slot in curriculum_tp error:", err);
+          });
+        }
+      }
+    }
+
     saveState();
 
     res.json({

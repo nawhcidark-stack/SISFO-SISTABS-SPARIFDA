@@ -943,6 +943,7 @@ export interface SpmbCandidate {
   fatherPhone?: string;
   fatherStatus?: string;
   fatherAddress?: string;
+  fatherAddressSameAsStudent?: boolean;
 
   motherName?: string;
   motherNik?: string;
@@ -954,6 +955,7 @@ export interface SpmbCandidate {
   motherPhone?: string;
   motherStatus?: string;
   motherAddress?: string;
+  motherAddressSameAsStudent?: boolean;
 
   guardianName?: string;
   guardianNik?: string;
@@ -965,6 +967,7 @@ export interface SpmbCandidate {
   guardianPhone?: string;
   guardianRelation?: string;
   guardianAddress?: string;
+  guardianAddressSameAsStudent?: boolean;
 
   // 3. Pembayaran Daftar Ulang & Perlengkapan (Midtrans / Tunai Teller)
   reRegistrationStatus: 'unpaid' | 'pending' | 'paid' | 'pending_cash_teller';

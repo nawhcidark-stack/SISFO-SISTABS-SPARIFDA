@@ -5185,13 +5185,36 @@ export default function AdminSpmbManagement({
                 </div>
 
                 <div className="p-4 rounded-2xl bg-slate-800/80 border border-slate-700/80 space-y-2">
-                  <h4 className="font-black text-emerald-400 text-xs uppercase">2. Data Orang Tua</h4>
+                  <h4 className="font-black text-emerald-400 text-xs uppercase">2. Data Orang Tua &amp; Wali</h4>
                   <div className="grid grid-cols-2 gap-2 text-slate-300">
                     <div><strong className="text-slate-400">Nama Ayah:</strong> {selectedCandidate.fatherName || '-'}</div>
                     <div><strong className="text-slate-400">Pekerjaan Ayah:</strong> {selectedCandidate.fatherOccupation || '-'}</div>
+                    <div className="col-span-2">
+                      <strong className="text-slate-400">Alamat Ayah:</strong>{' '}
+                      {selectedCandidate.fatherAddress || selectedCandidate.fullFormData?.fatherAddress || selectedCandidate.address || '-'}
+                    </div>
                     <div><strong className="text-slate-400">Nama Ibu:</strong> {selectedCandidate.motherName || '-'}</div>
                     <div><strong className="text-slate-400">Pekerjaan Ibu:</strong> {selectedCandidate.motherOccupation || '-'}</div>
+                    <div className="col-span-2">
+                      <strong className="text-slate-400">Alamat Ibu:</strong>{' '}
+                      {selectedCandidate.motherAddress || selectedCandidate.fullFormData?.motherAddress || selectedCandidate.address || '-'}
+                    </div>
                     <div className="col-span-2"><strong className="text-slate-400">No HP Orang Tua:</strong> {selectedCandidate.phone || selectedCandidate.fatherPhone || '-'}</div>
+                    {(selectedCandidate.hasGuardian || selectedCandidate.guardianName) && (
+                      <>
+                        <div className="col-span-2 pt-2 mt-1 border-t border-slate-700/70 font-bold text-amber-300 text-[11px] uppercase">
+                          Data Wali Murid
+                        </div>
+                        <div><strong className="text-slate-400">Nama Wali:</strong> {selectedCandidate.guardianName || '-'}</div>
+                        <div><strong className="text-slate-400">Hubungan:</strong> {selectedCandidate.guardianRelation || '-'}</div>
+                        <div><strong className="text-slate-400">Pekerjaan Wali:</strong> {selectedCandidate.guardianOccupation || '-'}</div>
+                        <div><strong className="text-slate-400">No HP Wali:</strong> {selectedCandidate.guardianPhone || '-'}</div>
+                        <div className="col-span-2">
+                          <strong className="text-slate-400">Alamat Wali:</strong>{' '}
+                          {selectedCandidate.guardianAddress || selectedCandidate.fullFormData?.guardianAddress || selectedCandidate.address || '-'}
+                        </div>
+                      </>
+                    )}
                   </div>
                 </div>
 

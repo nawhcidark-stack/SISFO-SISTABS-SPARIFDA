@@ -2656,12 +2656,12 @@ function applyDataFromMysql(pulledData: any) {
       curriculumSubjects.push(...pulledData.curriculumSubjects);
     }
 
-    if (Array.isArray(pulledData.curriculumTpDescriptions) && pulledData.curriculumTpDescriptions.length > 0) {
+    if (Array.isArray(pulledData.curriculumTpDescriptions)) {
       curriculumTpDescriptions.length = 0;
       curriculumTpDescriptions.push(...pulledData.curriculumTpDescriptions);
     }
 
-    if (Array.isArray(pulledData.sharedLearningObjectives) && pulledData.sharedLearningObjectives.length > 0) {
+    if (Array.isArray(pulledData.sharedLearningObjectives)) {
       const genuineTps = pulledData.sharedLearningObjectives.filter((tp: any) => {
         const isDummySeed = tp.id && tp.id.startsWith('tp-mapel-') && !tp.id.includes('ganjil') && !tp.id.includes('genap');
         return !isDummySeed;
@@ -2669,18 +2669,6 @@ function applyDataFromMysql(pulledData: any) {
       sharedLearningObjectives.length = 0;
       sharedLearningObjectives.push(...genuineTps);
     }
-
-    // Pastikan seluruh TP asli dari curriculumTpDescriptions selalu tersinkronisasi ke Bank TP Bersama
-    const genuineFromCurriculum = generateSeedSharedTps(curriculumSubjects, curriculumTpDescriptions);
-    genuineFromCurriculum.forEach(gtp => {
-      const exists = sharedLearningObjectives.some(existing => 
-        existing.id === gtp.id || 
-        (existing.subjectId === gtp.subjectId && existing.gradeLevel === gtp.gradeLevel && existing.tpNumber === gtp.tpNumber && (existing.semester || '').toLowerCase() === (gtp.semester || '').toLowerCase())
-      );
-      if (!exists) {
-        sharedLearningObjectives.push(gtp);
-      }
-    });
 
     // Authoritative savings balance updates
     applyAuthoritativeSavingsBalances(students);
@@ -2707,6 +2695,36 @@ function applyDataFromMysql(pulledData: any) {
       }
       if (pulledData.configs.backupConfig) Object.assign(backupConfig, pulledData.configs.backupConfig);
     }
+
+    // Hanya lakukan seeding awal Bank TP dari curriculumTpDescriptions apabila Bank TP masih benar-benar kosong
+    // DAN belum pernah ada penghapusan atau perubahan kode TP oleh Waka Kurikulum.
+    if (
+      sharedLearningObjectives.length === 0 &&
+      curriculumTpDescriptions.length > 0 &&
+      getDeletedTpTombstones().length === 0 &&
+      getReplacedTpCodes().length === 0
+    ) {
+      const genuineFromCurriculum = generateSeedSharedTps(curriculumSubjects, curriculumTpDescriptions);
+      if (genuineFromCurriculum.length > 0) {
+        sharedLearningObjectives.push(...genuineFromCurriculum);
+      }
+    }
+
+    // Jalankan pembersihan & rekonsiliasi TP otomatis saat sinkronisasi MySQL
+    // (hapus TP terhapus dari penilaian/curriculum_tp_levels, hapus duplikat ID TP lama setelah edit)
+    reconcileAndCleanDeletedAndDuplicateTps({ persistToMysql: true }).then((stats) => {
+      const totalCleaned =
+        stats.removedDummyTps +
+        stats.removedTombstonedTps +
+        stats.removedDuplicateTps +
+        stats.cleanedTpLevelSlots +
+        stats.cleanedAssessmentSlots;
+      if (totalCleaned > 0) {
+        console.log("[TP Reconcile Startup] Pembersihan otomatis selesai:", stats);
+      }
+    }).catch((err) => {
+      console.warn("[TP Reconcile Startup] Gagal membersihkan TP otomatis:", err);
+    });
 
     // Reconcile settled Midtrans transactions against SPP and Misc bills so any settled Midtrans record permanently keeps its bill PAID
     const reconciledSppFromMidtrans: SppBill[] = [];
@@ -2920,6 +2938,762 @@ async function sendWhatsappNotification(phoneNumber: string, message: string): P
     console.error("[WA ERROR] failed to send message:", error.message || error);
     return false;
   }
+}
+
+// =========================================================================
+// --- SHARED TP RECONCILIATION, TOMBSTONE & CLEANUP ENGINE (MODULE-LEVEL) ---
+// =========================================================================
+interface DeletedTpTombstone {
+  id?: string;
+  code?: string;
+  subjectId: string;
+  subjectName: string;
+  gradeLevel: string;
+  semester: string;
+  tpNumber?: number;
+  title: string;
+  deletedAt: string;
+}
+
+interface ReplacedTpCodeRecord {
+  oldCode: string;
+  newCode: string;
+  targetId: string;
+  subjectId: string;
+  gradeLevel: string;
+  semester: string;
+  replacedAt: string;
+}
+
+interface TpCleanupStats {
+  removedDummyTps: number;
+  removedTombstonedTps: number;
+  removedDuplicateTps: number;
+  cleanedTpLevelSlots: number;
+  cleanedAssessmentRecords: number;
+  cleanedAssessmentSlots: number;
+}
+
+function normalizeTpText(v?: string | null): string {
+  return String(v || '').trim().replace(/\s+/g, ' ').toLowerCase();
+}
+
+function extractGradeDigit(v?: string | null): string {
+  const s = String(v || '').trim();
+  const m = s.match(/\d+/);
+  return m ? m[0] : s;
+}
+
+function extractTpNumberFromCode(code?: string | null): number | null {
+  const clean = String(code || '').trim();
+  if (!clean) return null;
+  const m = clean.match(/\.(\d+)$/);
+  if (!m) return null;
+  const n = Number(m[1]);
+  return Number.isFinite(n) && n >= 1 && n <= 20 ? n : null;
+}
+
+function extractDescSubjectName(desc: CurriculumTpDescription): string {
+  let subRaw = String(desc?.subject || '').trim();
+  if (!subRaw && desc?.id) {
+    const m = desc.id.match(/^tpl-\d+-([a-z0-9_]+)-(ganjil|genap)/i);
+    if (m) {
+      subRaw = m[1].replace(/_/g, ' ');
+    }
+  }
+  return subRaw.trim();
+}
+
+function resolveCanonicalTpSubject(subjectId?: string | null, subjectName?: string | null): { id: string; name: string; code: string } {
+  const rawId = String(subjectId || '').trim().toLowerCase();
+  const rawName = String(subjectName || '').trim().toLowerCase();
+
+  const matched = curriculumSubjects.find(s => {
+    const sId = String(s.id || '').trim().toLowerCase();
+    const sName = String(s.name || '').trim().toLowerCase();
+    const sCode = String(s.code || '').trim().toLowerCase();
+    if (rawId && sId === rawId) return true;
+    if (rawName && (sName === rawName || sCode === rawName || sId === rawName)) return true;
+    if (rawName.length >= 3 && sName.length >= 3 && (sName.includes(rawName) || rawName.includes(sName))) return true;
+    return false;
+  });
+
+  if (matched) {
+    return { id: matched.id, name: matched.name, code: matched.code };
+  }
+
+  const fallbackId = rawId || `mapel-${rawName.replace(/[^a-z0-9]/g, '') || 'umum'}`;
+  const fallbackName = String(subjectName || subjectId || 'Mata Pelajaran').trim();
+  const fallbackCode = fallbackName.slice(0, 4).toUpperCase();
+  return { id: fallbackId, name: fallbackName, code: fallbackCode };
+}
+
+function getTpScopeKey(subjectId?: string | null, subjectName?: string | null, gradeLevel?: string | null, semester?: string | null): string {
+  const canonical = resolveCanonicalTpSubject(subjectId, subjectName);
+  const g = extractGradeDigit(gradeLevel || '7');
+  const sem = String(semester || 'Ganjil').trim().toLowerCase();
+  return `${canonical.id.toLowerCase()}|${g}|${sem}`;
+}
+
+function isSameTpSubjectRef(
+  a: { subjectId?: string; subjectName?: string; subject?: string },
+  b: { subjectId?: string; subjectName?: string; subject?: string }
+): boolean {
+  const ca = resolveCanonicalTpSubject(a.subjectId, a.subjectName || a.subject);
+  const cb = resolveCanonicalTpSubject(b.subjectId, b.subjectName || b.subject);
+  if (ca.id.toLowerCase() === cb.id.toLowerCase()) return true;
+  const na = normalizeTpText(ca.name);
+  const nb = normalizeTpText(cb.name);
+  if (na && nb && (na === nb || (na.length >= 3 && nb.length >= 3 && (na.includes(nb) || nb.includes(na))))) {
+    return true;
+  }
+  return false;
+}
+
+function getDeletedTpTombstones(): DeletedTpTombstone[] {
+  if (!Array.isArray((curriculumConfig as any).deletedSharedTps)) {
+    (curriculumConfig as any).deletedSharedTps = [];
+  }
+  return (curriculumConfig as any).deletedSharedTps as DeletedTpTombstone[];
+}
+
+function getReplacedTpCodes(): ReplacedTpCodeRecord[] {
+  if (!Array.isArray((curriculumConfig as any).replacedSharedTpCodes)) {
+    (curriculumConfig as any).replacedSharedTpCodes = [];
+  }
+  return (curriculumConfig as any).replacedSharedTpCodes as ReplacedTpCodeRecord[];
+}
+
+function recordDeletedTpTombstone(tp: Partial<SharedLearningObjective>) {
+  const list = getDeletedTpTombstones();
+  const canonical = resolveCanonicalTpSubject(tp.subjectId, tp.subjectName);
+  const gradeLevel = extractGradeDigit(tp.gradeLevel || '7');
+  const semester = String(tp.semester || 'Ganjil').trim();
+  const cleanCode = String(tp.code || '').trim().toUpperCase();
+  const cleanTitle = String(tp.title || '').trim();
+  const nowIso = new Date().toISOString();
+
+  const existsIdx = list.findIndex(item =>
+    isSameTpSubjectRef(item, { subjectId: canonical.id, subjectName: canonical.name }) &&
+    extractGradeDigit(item.gradeLevel) === gradeLevel &&
+    String(item.semester || 'Ganjil').trim().toLowerCase() === semester.toLowerCase() &&
+    ((cleanCode && String(item.code || '').trim().toUpperCase() === cleanCode) ||
+     (cleanTitle && normalizeTpText(item.title) === normalizeTpText(cleanTitle)))
+  );
+
+  const entry: DeletedTpTombstone = {
+    id: tp.id,
+    code: cleanCode || undefined,
+    subjectId: canonical.id,
+    subjectName: canonical.name,
+    gradeLevel,
+    semester,
+    tpNumber: tp.tpNumber !== undefined ? Number(tp.tpNumber) : undefined,
+    title: cleanTitle,
+    deletedAt: nowIso
+  };
+
+  if (existsIdx > -1) {
+    list[existsIdx] = entry;
+  } else {
+    list.unshift(entry);
+    if (list.length > 500) list.length = 500;
+  }
+}
+
+function recordReplacedTpCode(oldCode: string, newCode: string, tp: SharedLearningObjective) {
+  const cleanOld = String(oldCode || '').trim().toUpperCase();
+  const cleanNew = String(newCode || '').trim().toUpperCase();
+  if (!cleanOld || !cleanNew || cleanOld === cleanNew) return;
+
+  const list = getReplacedTpCodes();
+  const canonical = resolveCanonicalTpSubject(tp.subjectId, tp.subjectName);
+  const gradeLevel = extractGradeDigit(tp.gradeLevel || '7');
+  const semester = String(tp.semester || 'Ganjil').trim();
+  const nowIso = new Date().toISOString();
+
+  const existingIdx = list.findIndex(r =>
+    r.oldCode.toUpperCase() === cleanOld &&
+    isSameTpSubjectRef(r, { subjectId: canonical.id, subjectName: canonical.name }) &&
+    extractGradeDigit(r.gradeLevel) === gradeLevel &&
+    String(r.semester || 'Ganjil').trim().toLowerCase() === semester.toLowerCase()
+  );
+
+  const rec: ReplacedTpCodeRecord = {
+    oldCode: cleanOld,
+    newCode: cleanNew,
+    targetId: tp.id,
+    subjectId: canonical.id,
+    gradeLevel,
+    semester,
+    replacedAt: nowIso
+  };
+
+  if (existingIdx > -1) {
+    list[existingIdx] = rec;
+  } else {
+    list.unshift(rec);
+    if (list.length > 500) list.length = 500;
+  }
+}
+
+function clearMatchingTombstonesForTp(tp: Partial<SharedLearningObjective>) {
+  const list = getDeletedTpTombstones();
+  if (list.length === 0) return;
+  const canonical = resolveCanonicalTpSubject(tp.subjectId, tp.subjectName);
+  const gradeLevel = extractGradeDigit(tp.gradeLevel || '7');
+  const semLower = String(tp.semester || 'Ganjil').trim().toLowerCase();
+  const cleanCode = String(tp.code || '').trim().toUpperCase();
+  const normTitle = normalizeTpText(tp.title);
+
+  for (let i = list.length - 1; i >= 0; i--) {
+    const item = list[i];
+    const sameScope =
+      isSameTpSubjectRef(item, { subjectId: canonical.id, subjectName: canonical.name }) &&
+      extractGradeDigit(item.gradeLevel) === gradeLevel &&
+      String(item.semester || 'Ganjil').trim().toLowerCase() === semLower;
+    if (!sameScope) continue;
+
+    const codeMatch = Boolean(cleanCode && item.code && item.code.trim().toUpperCase() === cleanCode);
+    const titleMatch = Boolean(normTitle.length >= 5 && normalizeTpText(item.title) === normTitle);
+    const idMatch = Boolean(tp.id && item.id && tp.id === item.id);
+    if (codeMatch || titleMatch || idMatch) {
+      list.splice(i, 1);
+    }
+  }
+}
+
+function matchesDeletedTpTombstone(candidate: {
+  id?: string;
+  code?: string;
+  subjectId?: string;
+  subjectName?: string;
+  subject?: string;
+  gradeLevel?: string;
+  semester?: string;
+  title?: string;
+}): boolean {
+  const list = getDeletedTpTombstones();
+  if (list.length === 0) return false;
+  const candGrade = extractGradeDigit(candidate.gradeLevel || '');
+  const candSem = String(candidate.semester || 'Ganjil').trim().toLowerCase();
+  const candCode = String(candidate.code || '').trim().toUpperCase();
+  const candTitle = normalizeTpText(candidate.title);
+
+  return list.some(t => {
+    if (candidate.id && t.id && candidate.id === t.id) return true;
+    const sameSubject = isSameTpSubjectRef(t, candidate);
+    const sameGrade = !candGrade || !t.gradeLevel || extractGradeDigit(t.gradeLevel) === candGrade;
+    const sameSem = !candSem || !t.semester || String(t.semester).trim().toLowerCase() === candSem;
+    if (!sameSubject || !sameGrade || !sameSem) return false;
+    if (candCode && t.code && t.code.trim().toUpperCase() === candCode) return true;
+    if (candTitle.length >= 5 && normalizeTpText(t.title) === candTitle) return true;
+    return false;
+  });
+}
+
+function findReplacedCodeRecord(candidate: {
+  code?: string;
+  subjectId?: string;
+  subjectName?: string;
+  subject?: string;
+  gradeLevel?: string;
+  semester?: string;
+}): ReplacedTpCodeRecord | undefined {
+  const cleanCode = String(candidate.code || '').trim().toUpperCase();
+  if (!cleanCode) return undefined;
+  const list = getReplacedTpCodes();
+  const candGrade = extractGradeDigit(candidate.gradeLevel || '7');
+  const candSem = String(candidate.semester || 'Ganjil').trim().toLowerCase();
+
+  return list.find(r =>
+    r.oldCode.toUpperCase() === cleanCode &&
+    isSameTpSubjectRef(r, candidate) &&
+    extractGradeDigit(r.gradeLevel) === candGrade &&
+    String(r.semester || 'Ganjil').trim().toLowerCase() === candSem
+  );
+}
+
+function parseTpNumVal(v: any): number | null {
+  if (v === undefined || v === null || v === "") return null;
+  const n = Number(v);
+  return isNaN(n) ? null : n;
+}
+
+function calcTpScoreTopLevel(tugas: any, uh: any): number | null {
+  const t = parseTpNumVal(tugas);
+  const u = parseTpNumVal(uh);
+  if (t === null && u === null) return null;
+  if (t !== null && u !== null) return Math.round((t * 0.7) + (u * 0.3));
+  if (t !== null) return Math.round(t);
+  if (u !== null) return Math.round(u);
+  return null;
+}
+
+function recalculateAssessmentScoresTopLevel(ass: MerdekaAssessment) {
+  const tp1 = calcTpScoreTopLevel(ass.tp1Tugas1, ass.tp1Uh);
+  ass.nilaiTp1 = tp1 !== null ? tp1 : (ass.tp1Grade !== undefined ? Number(ass.tp1Grade) : undefined);
+
+  const tp2 = calcTpScoreTopLevel(ass.tp2Tugas1, ass.tp2Uh);
+  ass.nilaiTp2 = tp2 !== null ? tp2 : (ass.tp2Grade !== undefined ? Number(ass.tp2Grade) : undefined);
+
+  const tp3 = calcTpScoreTopLevel(ass.tp3Tugas1, ass.tp3Uh);
+  ass.nilaiTp3 = tp3 !== null ? tp3 : (ass.tp3Grade !== undefined ? Number(ass.tp3Grade) : undefined);
+
+  const tp4 = calcTpScoreTopLevel(ass.tp4Tugas1, ass.tp4Uh);
+  ass.nilaiTp4 = tp4 !== null ? tp4 : (ass.tp4Grade !== undefined ? Number(ass.tp4Grade) : undefined);
+
+  const validTps = [ass.nilaiTp1, ass.nilaiTp2, ass.nilaiTp3, ass.nilaiTp4].filter(
+    (x): x is number => x !== undefined && x !== null && !isNaN(x)
+  );
+  const avgTp = validTps.length > 0 ? Math.round(validTps.reduce((a, b) => a + b, 0) / validTps.length) : 0;
+  ass.nilaiRataTp = avgTp;
+
+  const koku = Number(ass.nilaiKokurikuler) || 0;
+  const pts = Number(ass.nilaiPts) || 0;
+  const pas = Number(ass.nilaiPas) || 0;
+
+  const finalMapel = Math.round(((avgTp * 3) + koku + pts + pas) / 6);
+  ass.nilaiAkhirMapel = finalMapel;
+  ass.nilaiFormatif = avgTp;
+  ass.nilaiSumatifLM = pts;
+  ass.nilaiSAS = pas;
+  ass.nilaiRapor = finalMapel;
+  ass.updatedAt = new Date().toISOString();
+}
+
+function clearAssessmentTpSlot(ass: MerdekaAssessment, slot: 1 | 2 | 3 | 4): boolean {
+  const idKey = `tp${slot}Id` as keyof MerdekaAssessment;
+  const nameKey = `tp${slot}Name` as keyof MerdekaAssessment;
+  const t1Key = `tp${slot}Tugas1` as keyof MerdekaAssessment;
+  const t2Key = `tp${slot}Tugas2` as keyof MerdekaAssessment;
+  const uhKey = `tp${slot}Uh` as keyof MerdekaAssessment;
+  const nilaiKey = `nilaiTp${slot}` as keyof MerdekaAssessment;
+  const gradeKey = `tp${slot}Grade` as keyof MerdekaAssessment;
+
+  const hasAny =
+    Boolean(ass[idKey]) ||
+    String(ass[nameKey] || '').trim().length > 0 ||
+    ass[t1Key] !== undefined ||
+    ass[t2Key] !== undefined ||
+    ass[uhKey] !== undefined ||
+    ass[nilaiKey] !== undefined ||
+    ass[gradeKey] !== undefined;
+
+  if (!hasAny) return false;
+
+  (ass as any)[idKey] = undefined;
+  (ass as any)[nameKey] = '';
+  (ass as any)[t1Key] = undefined;
+  (ass as any)[t2Key] = undefined;
+  (ass as any)[uhKey] = undefined;
+  (ass as any)[nilaiKey] = undefined;
+  (ass as any)[gradeKey] = undefined;
+  return true;
+}
+
+function rebuildLegacyTpDescriptionsMap() {
+  const rebuilt: Record<string, any> = {};
+  const sorted = [...curriculumTpDescriptions].sort((a, b) =>
+    String(a.updatedAt || '').localeCompare(String(b.updatedAt || ''))
+  );
+  sorted.forEach(tp => {
+    if (!tp) return;
+    const subName = extractDescSubjectName(tp);
+    if (!subName) return;
+    const subKey = subName.trim().toLowerCase();
+    const grade = extractGradeDigit(tp.gradeLevel || '7');
+    const semKey = String(tp.semester || 'Ganjil').trim().toLowerCase();
+    const yearKey = String(tp.academicYear || '2026/2027').trim().toLowerCase();
+    const cleanEntry = { ...tp, subject: subName, isLocked: false };
+    rebuilt[`tingkat_${grade}_${subKey}_${semKey}_${yearKey}`] = cleanEntry;
+    rebuilt[`tingkat_${grade}_${subKey}`] = cleanEntry;
+    rebuilt[subKey] = cleanEntry;
+  });
+  (curriculumConfig as any).tpDescriptions = rebuilt;
+}
+
+async function reconcileAndCleanDeletedAndDuplicateTps(options?: {
+  persistToMysql?: boolean;
+  deletedTargets?: SharedLearningObjective[];
+}): Promise<TpCleanupStats> {
+  const persistToMysql = options?.persistToMysql !== false;
+  const deletedTargets = options?.deletedTargets || [];
+  const nowIso = new Date().toISOString();
+
+  const stats: TpCleanupStats = {
+    removedDummyTps: 0,
+    removedTombstonedTps: 0,
+    removedDuplicateTps: 0,
+    cleanedTpLevelSlots: 0,
+    cleanedAssessmentRecords: 0,
+    cleanedAssessmentSlots: 0
+  };
+
+  const mysqlTpIdsToDelete = new Set<string>();
+  const replacedCodes = getReplacedTpCodes();
+
+  // --- PHASE 1: Bersihkan dummy, tombstone, kode lama (replaced), dan duplikat di sharedLearningObjectives ---
+  for (let i = sharedLearningObjectives.length - 1; i >= 0; i--) {
+    const tp = sharedLearningObjectives[i];
+    const isDummySeed = Boolean(tp.id && tp.id.startsWith('tp-mapel-') && !tp.id.includes('ganjil') && !tp.id.includes('genap'));
+    if (isDummySeed) {
+      sharedLearningObjectives.splice(i, 1);
+      if (tp.id) mysqlTpIdsToDelete.add(tp.id);
+      stats.removedDummyTps++;
+      continue;
+    }
+
+    if (matchesDeletedTpTombstone(tp)) {
+      sharedLearningObjectives.splice(i, 1);
+      if (tp.id) mysqlTpIdsToDelete.add(tp.id);
+      stats.removedTombstonedTps++;
+      continue;
+    }
+  }
+
+  // Hapus TP ber-ID/kode lama yang sudah diganti oleh Waka Kurikulum jika TP penggantinya masih aktif
+  for (let i = sharedLearningObjectives.length - 1; i >= 0; i--) {
+    const tp = sharedLearningObjectives[i];
+    const replacedRec = findReplacedCodeRecord(tp);
+    if (!replacedRec) continue;
+    if (tp.id === replacedRec.targetId) continue;
+
+    const targetStillExists = sharedLearningObjectives.some(other =>
+      other.id !== tp.id &&
+      (other.id === replacedRec.targetId ||
+        (getTpScopeKey(other.subjectId, other.subjectName, other.gradeLevel, other.semester) ===
+          getTpScopeKey(tp.subjectId, tp.subjectName, tp.gradeLevel, tp.semester) &&
+          String(other.code || '').trim().toUpperCase() === replacedRec.newCode.toUpperCase()))
+    );
+
+    if (targetStillExists) {
+      sharedLearningObjectives.splice(i, 1);
+      if (tp.id) mysqlTpIdsToDelete.add(tp.id);
+      stats.removedDuplicateTps++;
+    }
+  }
+
+  // Deduplikasi baris dalam scope (subject, gradeLevel, semester) yang sama kode ATAU sama judul
+  // (sering terjadi ketika kode/ID TP diedit tetapi baris auto-generated tp-mapel-... ikut tersimpan di MySQL)
+  const scoreTpCandidate = (tp: SharedLearningObjective): number => {
+    let score = 0;
+    const isReplacedOld = Boolean(findReplacedCodeRecord(tp));
+    if (!isReplacedOld) score += 10000;
+
+    const canonical = resolveCanonicalTpSubject(tp.subjectId, tp.subjectName);
+    const defaultAutoCode = `TP-${canonical.code}-${extractGradeDigit(tp.gradeLevel)}.${Number(tp.tpNumber) || 1}`.toUpperCase();
+    const isAutoId = String(tp.id || '').startsWith('tp-mapel-');
+    const isDefaultCode = String(tp.code || '').trim().toUpperCase() === defaultAutoCode;
+
+    // Jika salah satu sudah diedit (custom code atau bukan auto-id default), prioritaskan hasil edit Waka!
+    if (!isDefaultCode) score += 5000;
+    if (!isAutoId) score += 1000;
+
+    const ts = Date.parse(tp.updatedAt || tp.createdAt || '') || 0;
+    score += Math.floor(ts / 1000000);
+    return score;
+  };
+
+  const groupsByScope = new Map<string, SharedLearningObjective[]>();
+  sharedLearningObjectives.forEach(tp => {
+    const key = getTpScopeKey(tp.subjectId, tp.subjectName, tp.gradeLevel, tp.semester);
+    const arr = groupsByScope.get(key) || [];
+    arr.push(tp);
+    groupsByScope.set(key, arr);
+  });
+
+  const idsToDropAsDup = new Set<string>();
+  const redirectedIdMap = new Map<string, SharedLearningObjective>();
+
+  groupsByScope.forEach((groupTps) => {
+    if (groupTps.length <= 1) return;
+    const sorted = [...groupTps].sort((a, b) => scoreTpCandidate(b) - scoreTpCandidate(a));
+    const kept: SharedLearningObjective[] = [];
+
+    for (const cand of sorted) {
+      const candCode = String(cand.code || '').trim().toUpperCase();
+      const candTitle = normalizeTpText(cand.title);
+
+      const dupOf = kept.find(k => {
+        const kCode = String(k.code || '').trim().toUpperCase();
+        const kTitle = normalizeTpText(k.title);
+        if (candCode && kCode && candCode === kCode) return true;
+        if (candTitle.length >= 5 && kTitle === candTitle) return true;
+        return false;
+      });
+
+      if (dupOf) {
+        idsToDropAsDup.add(cand.id);
+        redirectedIdMap.set(cand.id, dupOf);
+      } else {
+        kept.push(cand);
+      }
+    }
+  });
+
+  if (idsToDropAsDup.size > 0) {
+    for (let i = sharedLearningObjectives.length - 1; i >= 0; i--) {
+      if (idsToDropAsDup.has(sharedLearningObjectives[i].id)) {
+        const removed = sharedLearningObjectives.splice(i, 1)[0];
+        mysqlTpIdsToDelete.add(removed.id);
+        stats.removedDuplicateTps++;
+      }
+    }
+  }
+
+  // Bangun index aktif terbaru
+  const activeByScope = new Map<string, SharedLearningObjective[]>();
+  const activeById = new Map<string, SharedLearningObjective>();
+  sharedLearningObjectives.forEach(tp => {
+    activeById.set(tp.id, tp);
+    const key = getTpScopeKey(tp.subjectId, tp.subjectName, tp.gradeLevel, tp.semester);
+    const arr = activeByScope.get(key) || [];
+    arr.push(tp);
+    activeByScope.set(key, arr);
+  });
+
+  const tombstones = getDeletedTpTombstones();
+  const tombstonesByScope = new Map<string, DeletedTpTombstone[]>();
+  tombstones.forEach(t => {
+    const key = getTpScopeKey(t.subjectId, t.subjectName, t.gradeLevel, t.semester);
+    const arr = tombstonesByScope.get(key) || [];
+    arr.push(t);
+    tombstonesByScope.set(key, arr);
+  });
+
+  // --- PHASE 2: Sinkronkan curriculumTpDescriptions (curriculum_tp_levels) & curriculumConfig.tpDescriptions ---
+  const modifiedTpDescs: CurriculumTpDescription[] = [];
+  const descByScope = new Map<string, CurriculumTpDescription[]>();
+
+  curriculumTpDescriptions.forEach(desc => {
+    const subName = extractDescSubjectName(desc);
+    const scopeKey = getTpScopeKey(desc.subjectId, subName, desc.gradeLevel, desc.semester);
+    const arr = descByScope.get(scopeKey) || [];
+    arr.push(desc);
+    descByScope.set(scopeKey, arr);
+
+    const activeInScope = activeByScope.get(scopeKey) || [];
+    const tombstonesInScope = tombstonesByScope.get(scopeKey) || [];
+    const deletedTargetsInScope = deletedTargets.filter(d =>
+      getTpScopeKey(d.subjectId, d.subjectName, d.gradeLevel, d.semester) === scopeKey
+    );
+
+    let descChanged = false;
+    ([1, 2, 3, 4] as const).forEach(num => {
+      const field = `tp${num}Name` as 'tp1Name' | 'tp2Name' | 'tp3Name' | 'tp4Name';
+      const currentText = String(desc[field] || '').trim();
+      const normCurrent = normalizeTpText(currentText);
+
+      const activeForSlot = activeInScope.find(t => Number(t.tpNumber) === num);
+      const matchesActiveTitle = Boolean(
+        normCurrent.length >= 5 && activeInScope.some(t => normalizeTpText(t.title) === normCurrent)
+      );
+      const matchesDeleted =
+        Boolean(normCurrent && matchesDeletedTpTombstone({
+          subjectId: desc.subjectId,
+          subjectName: subName,
+          gradeLevel: desc.gradeLevel,
+          semester: desc.semester,
+          title: currentText
+        })) ||
+        deletedTargetsInScope.some(d =>
+          (normCurrent.length >= 5 && normalizeTpText(d.title) === normCurrent) ||
+          (Number(d.tpNumber) === num && !activeForSlot)
+        );
+
+      if (activeForSlot) {
+        if (currentText !== activeForSlot.title) {
+          desc[field] = activeForSlot.title;
+          descChanged = true;
+        }
+      } else if (currentText) {
+        // Tidak ada TP aktif di slot ini: bersihkan jika cocok dengan tombstone/deletedTargets,
+        // ATAU jika scope ini sudah dikelola Bank TP Bersama dan teksnya tidak cocok TP aktif manapun
+        const scopeManagedByBank = activeInScope.length > 0 || tombstonesInScope.length > 0 || deletedTargetsInScope.length > 0;
+        if (matchesDeleted || (scopeManagedByBank && !matchesActiveTitle)) {
+          desc[field] = '';
+          descChanged = true;
+          stats.cleanedTpLevelSlots++;
+        }
+      }
+    });
+
+    if (descChanged) {
+      desc.updatedAt = nowIso;
+      modifiedTpDescs.push(desc);
+    }
+  });
+
+  rebuildLegacyTpDescriptionsMap();
+
+  // --- PHASE 3: Bersihkan TP yang sudah dihapus Waka Kurikulum dari merdekaAssessments (Penilaian) ---
+  const hasBankData = sharedLearningObjectives.length > 0 || tombstones.length > 0 || deletedTargets.length > 0;
+  const modifiedAssessments: MerdekaAssessment[] = [];
+
+  merdekaAssessments.forEach(ass => {
+    const assGrade = extractGradeDigit(ass.className || '');
+    const assSem = String(ass.semester || (schoolIdentity as any).activeSemester || 'Ganjil').trim();
+    const scopeKey = getTpScopeKey(undefined, ass.subject, assGrade, assSem);
+    const activeInScope = activeByScope.get(scopeKey) || [];
+    const tombstonesInScope = tombstonesByScope.get(scopeKey) || [];
+    const descsInScope = descByScope.get(scopeKey) || [];
+    const deletedTargetsInScope = deletedTargets.filter(d =>
+      getTpScopeKey(d.subjectId, d.subjectName, d.gradeLevel, d.semester) === scopeKey
+    );
+
+    let assChanged = false;
+
+    ([1, 2, 3, 4] as const).forEach(num => {
+      const idKey = `tp${num}Id` as 'tp1Id' | 'tp2Id' | 'tp3Id' | 'tp4Id';
+      const nameKey = `tp${num}Name` as 'tp1Name' | 'tp2Name' | 'tp3Name' | 'tp4Name';
+      const t1Key = `tp${num}Tugas1` as keyof MerdekaAssessment;
+      const t2Key = `tp${num}Tugas2` as keyof MerdekaAssessment;
+      const uhKey = `tp${num}Uh` as keyof MerdekaAssessment;
+      const nilaiKey = `nilaiTp${num}` as keyof MerdekaAssessment;
+      const gradeKey = `tp${num}Grade` as keyof MerdekaAssessment;
+
+      const tpId = String((ass as any)[idKey] || '').trim();
+      const tpName = String((ass as any)[nameKey] || '').trim();
+      const normName = normalizeTpText(tpName);
+      const hasScores =
+        ass[t1Key] !== undefined ||
+        ass[t2Key] !== undefined ||
+        ass[uhKey] !== undefined ||
+        ass[nilaiKey] !== undefined ||
+        ass[gradeKey] !== undefined;
+
+      if (!tpId && !tpName && !hasScores) return;
+
+      // 1. Jika tpId merupakan ID duplikat yang baru saja digabungkan -> arahkan ke TP pemenang
+      if (tpId && redirectedIdMap.has(tpId)) {
+        const winner = redirectedIdMap.get(tpId)!;
+        (ass as any)[idKey] = winner.id;
+        (ass as any)[nameKey] = winner.title;
+        assChanged = true;
+        return;
+      }
+
+      // 2. Jika tpId masih aktif di Bank TP Bersama -> sinkronkan judul terbarunya
+      if (tpId && activeById.has(tpId)) {
+        const activeTp = activeById.get(tpId)!;
+        if (tpName !== activeTp.title) {
+          (ass as any)[nameKey] = activeTp.title;
+          assChanged = true;
+        }
+        return;
+      }
+
+      const activeForSlot = activeInScope.find(t => Number(t.tpNumber) === num);
+      const activeByTitle = normName.length >= 5
+        ? activeInScope.find(t => normalizeTpText(t.title) === normName)
+        : undefined;
+
+      // 3. Cek apakah cocok secara eksplisit dengan target yang baru dihapus
+      const explicitlyDeleted = deletedTargetsInScope.some(d =>
+        (tpId && d.id === tpId) ||
+        (normName.length >= 5 && normalizeTpText(d.title) === normName) ||
+        (Number(d.tpNumber) === num && !activeForSlot && !activeByTitle)
+      );
+      if (explicitlyDeleted) {
+        if (clearAssessmentTpSlot(ass, num)) {
+          assChanged = true;
+          stats.cleanedAssessmentSlots++;
+        }
+        return;
+      }
+
+      // 4. Jika tpId menunjuk ke TP yang sudah tidak ada di Bank TP Bersama
+      if (tpId && hasBankData && !activeById.has(tpId)) {
+        if (activeByTitle) {
+          (ass as any)[idKey] = activeByTitle.id;
+          (ass as any)[nameKey] = activeByTitle.title;
+          assChanged = true;
+          return;
+        }
+        if (clearAssessmentTpSlot(ass, num)) {
+          assChanged = true;
+          stats.cleanedAssessmentSlots++;
+        }
+        return;
+      }
+
+      // 5. Jika nama TP cocok dengan tombstone penghapusan Waka Kurikulum (dan bukan TP aktif)
+      if (normName.length >= 5 && !activeByTitle && matchesDeletedTpTombstone({
+        subject: ass.subject,
+        gradeLevel: assGrade,
+        semester: assSem,
+        title: tpName
+      })) {
+        if (clearAssessmentTpSlot(ass, num)) {
+          assChanged = true;
+          stats.cleanedAssessmentSlots++;
+        }
+        return;
+      }
+
+      // 6. Jika TP sudah dihapus Waka sebelumnya (sebelum tombstone ada):
+      // - Ada TP aktif lain pada mapel/jenjang/semester ini (atau record curriculum_tp_levels sudah dikosongkan slot-nya)
+      // - Slot nomor ini TIDAK punya TP aktif di Bank TP Bersama
+      // - Dan nama TP pada penilaian tidak cocok dengan TP aktif manapun
+      if (!activeForSlot && !activeByTitle) {
+        const descHasEmptySlot = descsInScope.length > 0 && descsInScope.every(d => !String((d as any)[nameKey] || '').trim());
+        const tombstoneForSlot = tombstonesInScope.some(t => Number(t.tpNumber) === num);
+
+        if ((tpName && (activeInScope.length > 0 || descHasEmptySlot || tombstonesInScope.length > 0)) || tombstoneForSlot) {
+          if (clearAssessmentTpSlot(ass, num)) {
+            assChanged = true;
+            stats.cleanedAssessmentSlots++;
+          }
+          return;
+        }
+      }
+
+      // 7. Jika nama TP cocok dengan TP aktif di Bank TP Bersama namun belum punya tpId -> tautkan
+      if (!tpId && activeByTitle) {
+        (ass as any)[idKey] = activeByTitle.id;
+        assChanged = true;
+      }
+    });
+
+    if (assChanged) {
+      recalculateAssessmentScoresTopLevel(ass);
+      modifiedAssessments.push(ass);
+      stats.cleanedAssessmentRecords++;
+    }
+  });
+
+  // --- PHASE 4: Persist seluruh perubahan pembersihan ke MySQL ---
+  if (persistToMysql) {
+    if (mysqlTpIdsToDelete.size > 0) {
+      await directDeleteEntitiesBatchFromMysql("shared_learning_objective", Array.from(mysqlTpIdsToDelete)).catch(err => {
+        console.warn("[MySQL TP Reconcile] Gagal hapus duplikat/tombstone TP:", err);
+      });
+    }
+    for (const desc of modifiedTpDescs) {
+      await directSaveEntityToMysql("curriculum_tp", desc).catch(err => {
+        console.warn("[MySQL TP Reconcile] Gagal simpan pembersihan curriculum_tp:", err);
+      });
+    }
+    if (modifiedAssessments.length > 0) {
+      await directSaveEntitiesBatchToMysql("merdekaAssessments", modifiedAssessments).catch(err => {
+        console.warn("[MySQL TP Reconcile] Gagal simpan pembersihan merdekaAssessments:", err);
+      });
+    }
+    const anyChange =
+      mysqlTpIdsToDelete.size > 0 ||
+      modifiedTpDescs.length > 0 ||
+      modifiedAssessments.length > 0 ||
+      replacedCodes.length > 0 ||
+      tombstones.length > 0;
+    if (anyChange) {
+      await saveConfigToMysql("curriculumConfig", curriculumConfig).catch(err => {
+        console.warn("[MySQL TP Reconcile] Gagal simpan curriculumConfig:", err);
+      });
+    }
+  }
+
+  return stats;
 }
 
 async function startServer() {
@@ -8211,7 +8985,7 @@ async function startServer() {
       results.push(assessmentItem);
     });
 
-    // Simpan deskripsi TP ke curriculumConfig untuk mapel & kelas terkait
+    // Simpan deskripsi TP ke curriculumConfig untuk mapel & kelas terkait (abaikan TP yang sudah dihapus Waka Kurikulum)
     if (!(curriculumConfig as any).tpDescriptions) {
       (curriculumConfig as any).tpDescriptions = {};
     }
@@ -8219,17 +8993,27 @@ async function startServer() {
       if (item.subject && (item.tp1Name || item.tp2Name || item.tp3Name || item.tp4Name)) {
         const cleanSub = item.subject.trim().toLowerCase();
         const cleanClass = (item.className || "").trim().toLowerCase();
-        const cleanSem = (item.semester || (schoolIdentity as any).activeSemester || "Ganjil").trim().toLowerCase();
+        const itemGrade = extractGradeDigit(item.className || "");
+        const rawSem = item.semester || (schoolIdentity as any).activeSemester || "Ganjil";
+        const cleanSem = rawSem.trim().toLowerCase();
         const cleanYear = (item.academicYear || (schoolIdentity as any).activeAcademicYear || "2026/2027").trim().toLowerCase();
+        const filterTpName = (val?: string) => {
+          const text = String(val || "").trim();
+          if (!text) return "";
+          if (matchesDeletedTpTombstone({ subject: item.subject, gradeLevel: itemGrade, semester: rawSem, title: text })) {
+            return "";
+          }
+          return text;
+        };
         const tpEntry = {
           subject: item.subject,
           className: item.className || "",
-          semester: item.semester || "Ganjil",
+          semester: rawSem,
           academicYear: item.academicYear || "2026/2027",
-          tp1Name: item.tp1Name || "",
-          tp2Name: item.tp2Name || "",
-          tp3Name: item.tp3Name || "",
-          tp4Name: item.tp4Name || "",
+          tp1Name: filterTpName(item.tp1Name),
+          tp2Name: filterTpName(item.tp2Name),
+          tp3Name: filterTpName(item.tp3Name),
+          tp4Name: filterTpName(item.tp4Name),
           updatedAt: new Date().toISOString()
         };
         if (cleanClass) {
@@ -8942,17 +9726,24 @@ async function startServer() {
       list = list.filter(tp => String(tp.academicYear || '').trim().toLowerCase() === y);
     }
 
-    // Build legacy descMap for backward compatibility
-    const descMap: Record<string, any> = { ...((curriculumConfig as any).tpDescriptions || {}) };
-    curriculumTpDescriptions.forEach(tp => {
-      if (!tp || !tp.subject) return;
+    // Build authoritative descMap from curriculumTpDescriptions so deleted TPs never resurrect from stale curriculumConfig.tpDescriptions
+    const descMap: Record<string, any> = {};
+    const sortedDescs = [...curriculumTpDescriptions].sort((a, b) =>
+      String(a.updatedAt || '').localeCompare(String(b.updatedAt || ''))
+    );
+    sortedDescs.forEach(tp => {
+      if (!tp) return;
+      const subName = extractDescSubjectName(tp);
+      if (!subName) return;
       tp.isLocked = false;
-      const subKey = String(tp.subject || '').trim().toLowerCase();
+      const subKey = subName.trim().toLowerCase();
+      const grade = extractGradeDigit(tp.gradeLevel || '7');
       const semKey = String(tp.semester || "ganjil").trim().toLowerCase();
       const yearKey = String(tp.academicYear || "2026/2027").trim().toLowerCase();
-      const gradeKey = `tingkat_${tp.gradeLevel || '7'}_${subKey}_${semKey}_${yearKey}`;
-      descMap[gradeKey] = { ...tp, isLocked: false };
-      if (!descMap[subKey]) descMap[subKey] = { ...tp, isLocked: false };
+      const cleanEntry = { ...tp, subject: subName, isLocked: false };
+      descMap[`tingkat_${grade}_${subKey}_${semKey}_${yearKey}`] = cleanEntry;
+      descMap[`tingkat_${grade}_${subKey}`] = cleanEntry;
+      descMap[subKey] = cleanEntry;
     });
 
     const sanitizedList = list.map(tp => ({ ...tp, isLocked: false }));
@@ -9090,32 +9881,51 @@ async function startServer() {
       console.warn("[MySQL] Save curriculum_tp error:", err);
     });
 
-    // Otomatis sinkronisasi ke Bank TP Bersama (sharedLearningObjectives) & database MySQL
-    const newSharedTps = generateSeedSharedTps(curriculumSubjects, [tpRecord]);
-    newSharedTps.forEach(nst => {
-      const existIdx = sharedLearningObjectives.findIndex(item =>
-        item.id === nst.id ||
-        (item.subjectId === nst.subjectId && item.gradeLevel === nst.gradeLevel && item.tpNumber === nst.tpNumber && item.semester.toLowerCase() === nst.semester.toLowerCase())
-      );
+    // Sinkronisasi aman ke Bank TP Bersama (sharedLearningObjectives) & MySQL:
+    // JANGAN PERNAH menimpa ID/Kode TP yang sudah diedit Waka Kurikulum dan JANGAN menghidupkan kembali TP yang sudah dihapus!
+    const generatedCandidates = generateSeedSharedTps(curriculumSubjects, [tpRecord]);
+    const syncedSharedTps: SharedLearningObjective[] = [];
+    generatedCandidates.forEach(nst => {
+      // Abaikan jika TP ini sudah dihapus oleh Waka Kurikulum
+      if (matchesDeletedTpTombstone(nst)) return;
+
+      const nstScope = getTpScopeKey(nst.subjectId, nst.subjectName, nst.gradeLevel, nst.semester);
+      const nstNormTitle = normalizeTpText(nst.title);
+      const replacedRec = findReplacedCodeRecord(nst);
+
+      let existIdx = sharedLearningObjectives.findIndex(item => item.id === nst.id);
+      if (existIdx === -1 && replacedRec) {
+        existIdx = sharedLearningObjectives.findIndex(item => item.id === replacedRec.targetId);
+      }
+      if (existIdx === -1) {
+        existIdx = sharedLearningObjectives.findIndex(item =>
+          getTpScopeKey(item.subjectId, item.subjectName, item.gradeLevel, item.semester) === nstScope &&
+          (Number(item.tpNumber) === Number(nst.tpNumber) ||
+            (nstNormTitle.length >= 5 && normalizeTpText(item.title) === nstNormTitle))
+        );
+      }
+
       if (existIdx > -1) {
+        // Pertahankan ID, code, dan tpNumber asli hasil edit Waka Kurikulum — hanya perbarui rumusan judul!
         sharedLearningObjectives[existIdx] = {
           ...sharedLearningObjectives[existIdx],
           title: nst.title,
           updatedAt: nowIso
         };
-      } else {
+        syncedSharedTps.push(sharedLearningObjectives[existIdx]);
+      } else if (!replacedRec) {
         sharedLearningObjectives.push(nst);
+        syncedSharedTps.push(nst);
       }
     });
-    if (newSharedTps.length > 0) {
-      directSaveEntitiesBatchToMysql("shared_learning_objectives", newSharedTps).catch(err => {
+
+    if (syncedSharedTps.length > 0) {
+      directSaveEntitiesBatchToMysql("shared_learning_objectives", syncedSharedTps).catch(err => {
         console.warn("[MySQL] Batch sync shared_learning_objectives error:", err);
       });
     }
 
-    if (!(curriculumConfig as any).tpDescriptions) (curriculumConfig as any).tpDescriptions = {};
-    (curriculumConfig as any).tpDescriptions[`tingkat_${gradeLevel}_${cleanSubject.toLowerCase()}`] = tpRecord;
-    (curriculumConfig as any).tpDescriptions[cleanSubject.toLowerCase()] = tpRecord;
+    rebuildLegacyTpDescriptionsMap();
 
     saveConfigToMysql("curriculumConfig", curriculumConfig).catch(() => {});
     saveState();
@@ -9330,10 +10140,12 @@ async function startServer() {
       updatedAt: nowIso
     };
 
+    clearMatchingTombstonesForTp(newTp);
     sharedLearningObjectives.push(newTp);
     directSaveEntityToMysql("shared_learning_objective", newTp).catch(err => {
       console.warn("[MySQL] Direct save shared TP error:", err);
     });
+    saveConfigToMysql("curriculumConfig", curriculumConfig).catch(() => {});
     saveState();
 
     res.json({
@@ -9344,7 +10156,7 @@ async function startServer() {
   });
 
   // 3. PUT: Ubah TP Bersama (KHUSUS WAKA KURIKULUM / ADMIN)
-  app.put("/api/curriculum/shared-tps/:id", (req, res) => {
+  app.put("/api/curriculum/shared-tps/:id", async (req, res) => {
     const { id } = req.params;
     const {
       title,
@@ -9366,29 +10178,174 @@ async function startServer() {
       return res.status(403).json({ error: "Akses ditolak. Perubahan data master Bank TP Bersama hanya dapat dilakukan oleh Waka Kurikulum." });
     }
 
+    const oldCode = String(target.code || '').trim().toUpperCase();
+    const oldTitle = String(target.title || '').trim();
+    const oldTpNumber = Number(target.tpNumber) || 1;
+    const oldGrade = extractGradeDigit(target.gradeLevel || '7');
+    const oldSemester = String(target.semester || 'Ganjil').trim();
+    const oldScope = getTpScopeKey(target.subjectId, target.subjectName, oldGrade, oldSemester);
+
+    const nowIso = new Date().toISOString();
     if (title && typeof title === 'string') target.title = title.trim();
     if (code && typeof code === 'string') target.code = code.trim().toUpperCase();
-    if (tpNumber !== undefined) target.tpNumber = Number(tpNumber);
     if (status) target.status = status;
-    if (gradeLevel) target.gradeLevel = String(gradeLevel).trim();
+    if (gradeLevel) target.gradeLevel = extractGradeDigit(gradeLevel);
     if (semester) target.semester = semester;
     if (academicYear) target.academicYear = academicYear;
-    target.updatedAt = new Date().toISOString();
 
-    directSaveEntityToMysql("shared_learning_objective", target).catch(err => {
+    // Sinkronkan tpNumber secara cerdas: jika user mengubah kode TP (misal TP-MAT-7.1 -> TP-MAT-7.3)
+    // tanpa mengubah input tpNumber secara manual, ekstrak nomor urut dari akhiran kode baru
+    const explicitTpNum = tpNumber !== undefined && tpNumber !== null && tpNumber !== '' ? Number(tpNumber) : undefined;
+    if (explicitTpNum !== undefined && !isNaN(explicitTpNum) && explicitTpNum !== oldTpNumber) {
+      target.tpNumber = explicitTpNum;
+    } else if (target.code !== oldCode) {
+      const extractedNum = extractTpNumberFromCode(target.code);
+      if (extractedNum !== null) {
+        target.tpNumber = extractedNum;
+      } else if (explicitTpNum !== undefined && !isNaN(explicitTpNum)) {
+        target.tpNumber = explicitTpNum;
+      }
+    } else if (explicitTpNum !== undefined && !isNaN(explicitTpNum)) {
+      target.tpNumber = explicitTpNum;
+    }
+
+    target.updatedAt = nowIso;
+
+    // Catat kode/ID TP lama yang sudah diganti agar tidak pernah muncul kembali dari sinkronisasi atau cache lama
+    if (oldCode && target.code && oldCode !== target.code.toUpperCase()) {
+      recordReplacedTpCode(oldCode, target.code, target);
+    }
+    clearMatchingTombstonesForTp(target);
+
+    // Hapus baris duplikat (jika ada baris lain dengan kode lama, kode baru, atau judul sama pada scope ini)
+    const newScope = getTpScopeKey(target.subjectId, target.subjectName, target.gradeLevel, target.semester);
+    const normOldTitle = normalizeTpText(oldTitle);
+    const normNewTitle = normalizeTpText(target.title);
+    const dupIdsToDelete: string[] = [];
+
+    for (let i = sharedLearningObjectives.length - 1; i >= 0; i--) {
+      const other = sharedLearningObjectives[i];
+      if (other.id === target.id) continue;
+      const otherScope = getTpScopeKey(other.subjectId, other.subjectName, other.gradeLevel, other.semester);
+      if (otherScope !== oldScope && otherScope !== newScope) continue;
+
+      const otherCode = String(other.code || '').trim().toUpperCase();
+      const otherNormTitle = normalizeTpText(other.title);
+      const isDuplicate =
+        (oldCode && otherCode === oldCode) ||
+        (target.code && otherCode === target.code.toUpperCase()) ||
+        (normOldTitle.length >= 5 && otherNormTitle === normOldTitle) ||
+        (normNewTitle.length >= 5 && otherNormTitle === normNewTitle);
+
+      if (isDuplicate) {
+        sharedLearningObjectives.splice(i, 1);
+        dupIdsToDelete.push(other.id);
+      }
+    }
+
+    // Sinkronkan slot di curriculumTpDescriptions (bersihkan slot lama jika nomor TP berubah, perbarui slot baru)
+    const modifiedTpDescs: CurriculumTpDescription[] = [];
+    const hasOtherOnOldSlot = sharedLearningObjectives.some(tp =>
+      tp.id !== target.id &&
+      getTpScopeKey(tp.subjectId, tp.subjectName, tp.gradeLevel, tp.semester) === oldScope &&
+      Number(tp.tpNumber) === oldTpNumber
+    );
+
+    curriculumTpDescriptions.forEach(desc => {
+      const subName = extractDescSubjectName(desc);
+      const descScope = getTpScopeKey(desc.subjectId, subName, desc.gradeLevel, desc.semester);
+      let changed = false;
+
+      if (descScope === oldScope && oldTpNumber >= 1 && oldTpNumber <= 4) {
+        const oldField = `tp${oldTpNumber}Name` as 'tp1Name' | 'tp2Name' | 'tp3Name' | 'tp4Name';
+        const movedSlot = oldScope !== newScope || Number(target.tpNumber) !== oldTpNumber;
+        if (movedSlot && !hasOtherOnOldSlot) {
+          if (desc[oldField]) {
+            desc[oldField] = '';
+            changed = true;
+          }
+        }
+      }
+
+      if (descScope === newScope && Number(target.tpNumber) >= 1 && Number(target.tpNumber) <= 4) {
+        const newField = `tp${Number(target.tpNumber)}Name` as 'tp1Name' | 'tp2Name' | 'tp3Name' | 'tp4Name';
+        if (desc[newField] !== target.title) {
+          desc[newField] = target.title;
+          changed = true;
+        }
+      }
+
+      if (changed) {
+        desc.updatedAt = nowIso;
+        modifiedTpDescs.push(desc);
+      }
+    });
+
+    rebuildLegacyTpDescriptionsMap();
+
+    // Perbarui referensi TP pada merdekaAssessments jika TP ini sudah dipakai dalam penilaian
+    const affectedAssessments: MerdekaAssessment[] = [];
+    merdekaAssessments.forEach(ass => {
+      const assGrade = extractGradeDigit(ass.className || '');
+      const assSem = String(ass.semester || (schoolIdentity as any).activeSemester || 'Ganjil').trim();
+      const assScope = getTpScopeKey(undefined, ass.subject, assGrade, assSem);
+      if (assScope !== oldScope && assScope !== newScope) return;
+
+      let assChanged = false;
+      ([1, 2, 3, 4] as const).forEach(num => {
+        const idKey = `tp${num}Id` as 'tp1Id' | 'tp2Id' | 'tp3Id' | 'tp4Id';
+        const nameKey = `tp${num}Name` as 'tp1Name' | 'tp2Name' | 'tp3Name' | 'tp4Name';
+        const curId = String((ass as any)[idKey] || '').trim();
+        const curNormName = normalizeTpText((ass as any)[nameKey]);
+        const matchesId = curId === target.id || (curId && dupIdsToDelete.includes(curId));
+        const matchesOldTitle = normOldTitle.length >= 5 && curNormName === normOldTitle;
+
+        if (matchesId || matchesOldTitle) {
+          (ass as any)[idKey] = target.id;
+          (ass as any)[nameKey] = target.title;
+          assChanged = true;
+        }
+      });
+
+      if (assChanged) {
+        ass.updatedAt = nowIso;
+        affectedAssessments.push(ass);
+      }
+    });
+
+    await directSaveEntityToMysql("shared_learning_objective", target).catch(err => {
       console.warn("[MySQL] Direct update shared TP error:", err);
     });
+    if (dupIdsToDelete.length > 0) {
+      await directDeleteEntitiesBatchFromMysql("shared_learning_objective", dupIdsToDelete).catch(err => {
+        console.warn("[MySQL] Delete duplicate old-code TP error:", err);
+      });
+    }
+    for (const desc of modifiedTpDescs) {
+      await directSaveEntityToMysql("curriculum_tp", desc).catch(err => {
+        console.warn("[MySQL] Sync curriculum_tp after edit error:", err);
+      });
+    }
+    if (affectedAssessments.length > 0) {
+      await directSaveEntitiesBatchToMysql("merdekaAssessments", affectedAssessments).catch(err => {
+        console.warn("[MySQL] Sync assessments after TP edit error:", err);
+      });
+    }
+    await saveConfigToMysql("curriculumConfig", curriculumConfig).catch(() => {});
     saveState();
 
     res.json({
       success: true,
-      message: `Data TP [${target.code}] berhasil diperbarui oleh Waka Kurikulum.`,
-      tp: target
+      message: `Data TP [${target.code}] berhasil diperbarui oleh Waka Kurikulum${dupIdsToDelete.length > 0 ? ` (${dupIdsToDelete.length} duplikat kode lama dibersihkan)` : ''}.`,
+      tp: target,
+      removedDuplicates: dupIdsToDelete.length,
+      updatedAssessments: affectedAssessments.length
     });
   });
 
   // 4. DELETE: Hapus TP Bersama (KHUSUS WAKA KURIKULUM / ADMIN)
-  app.delete("/api/curriculum/shared-tps/:id", (req, res) => {
+  // Menghapus TP + duplikatnya, mencatat tombstone, serta membersihkan slot di curriculum_tp_levels & merdekaAssessments
+  app.delete("/api/curriculum/shared-tps/:id", async (req, res) => {
     const { id } = req.params;
     const { userRole } = req.query;
 
@@ -9402,70 +10359,62 @@ async function startServer() {
     }
 
     const deleted = sharedLearningObjectives.splice(idx, 1)[0];
-    directDeleteEntityFromMysql("shared_learning_objective", id).catch(err => {
+    const removedTps: SharedLearningObjective[] = [deleted];
+    const idsToDelete = new Set<string>([deleted.id]);
+
+    // Hapus juga baris duplikat (kode/judul sama pada scope sama) agar tidak tertinggal
+    const delScope = getTpScopeKey(deleted.subjectId, deleted.subjectName, deleted.gradeLevel, deleted.semester);
+    const delCode = String(deleted.code || '').trim().toUpperCase();
+    const delNormTitle = normalizeTpText(deleted.title);
+
+    for (let i = sharedLearningObjectives.length - 1; i >= 0; i--) {
+      const other = sharedLearningObjectives[i];
+      if (getTpScopeKey(other.subjectId, other.subjectName, other.gradeLevel, other.semester) !== delScope) continue;
+      const otherCode = String(other.code || '').trim().toUpperCase();
+      const otherNormTitle = normalizeTpText(other.title);
+      if ((delCode && otherCode === delCode) || (delNormTitle.length >= 5 && otherNormTitle === delNormTitle)) {
+        const extra = sharedLearningObjectives.splice(i, 1)[0];
+        removedTps.push(extra);
+        idsToDelete.add(extra.id);
+      }
+    }
+
+    removedTps.forEach(item => recordDeletedTpTombstone(item));
+
+    await directDeleteEntitiesBatchFromMysql("shared_learning_objective", Array.from(idsToDelete)).catch(err => {
       console.warn("[MySQL] Direct delete shared TP error:", err);
     });
 
-    // Bersihkan juga slot TP terkait pada curriculumTpDescriptions (curriculum_tp_levels)
-    // agar TP yang sudah dihapus Waka Kurikulum tidak muncul kembali setelah refresh / restart server
-    const tpNum = Number(deleted.tpNumber);
-    if (tpNum >= 1 && tpNum <= 4) {
-      const field = `tp${tpNum}Name` as 'tp1Name' | 'tp2Name' | 'tp3Name' | 'tp4Name';
-      const delGrade = String(deleted.gradeLevel || '').trim();
-      const delSem = String(deleted.semester || '').trim().toLowerCase();
-      const delSubId = String(deleted.subjectId || '').trim().toLowerCase();
-      const delSubName = String(deleted.subjectName || '').trim().toLowerCase();
-      const delTitle = String(deleted.title || '').trim().toLowerCase();
-
-      const hasOtherSameSlot = sharedLearningObjectives.some(tp =>
-        String(tp.subjectId || '').trim().toLowerCase() === delSubId &&
-        String(tp.gradeLevel || '').trim() === delGrade &&
-        String(tp.semester || '').trim().toLowerCase() === delSem &&
-        Number(tp.tpNumber) === tpNum
-      );
-
-      for (let i = curriculumTpDescriptions.length - 1; i >= 0; i--) {
-        const desc = curriculumTpDescriptions[i];
-        if (String(desc.gradeLevel || '').trim() !== delGrade) continue;
-        if (String(desc.semester || 'Ganjil').trim().toLowerCase() !== delSem) continue;
-
-        let subRaw = desc.subject || '';
-        if (!subRaw && desc.id) {
-          const m = desc.id.match(/^tpl-\d+-([a-z0-9_]+)-(ganjil|genap)/i);
-          if (m) subRaw = m[1].replace(/_/g, ' ');
-        }
-        const rawLower = subRaw.trim().toLowerCase();
-        const descSubId = String(desc.subjectId || '').trim().toLowerCase();
-        const matchedSub = curriculumSubjects.find(s => {
-          const sName = s.name.toLowerCase();
-          return sName === rawLower || s.id.toLowerCase() === descSubId || (rawLower && (sName.includes(rawLower) || rawLower.includes(sName)));
-        });
-        const resolvedSubId = (matchedSub ? matchedSub.id : (descSubId || `mapel-${rawLower.replace(/[^a-z0-9]/g, '')}`)).toLowerCase();
-        const isSameSubject =
-          resolvedSubId === delSubId ||
-          (rawLower !== '' && delSubName !== '' && (delSubName.includes(rawLower) || rawLower.includes(delSubName)));
-
-        if (!isSameSubject) continue;
-
-        const currentSlotText = String(desc[field] || '').trim();
-        if (!currentSlotText) continue;
-
-        const titleMatches = currentSlotText.toLowerCase() === delTitle;
-        if (titleMatches || !hasOtherSameSlot) {
-          desc[field] = '';
-          desc.updatedAt = new Date().toISOString();
-          directSaveEntityToMysql("curriculum_tp", desc).catch(err => {
-            console.warn("[MySQL] Clear deleted TP slot in curriculum_tp error:", err);
-          });
-        }
-      }
-    }
+    const cleanupStats = await reconcileAndCleanDeletedAndDuplicateTps({
+      persistToMysql: true,
+      deletedTargets: removedTps
+    });
 
     saveState();
 
     res.json({
       success: true,
-      message: `TP [${deleted.code}] berhasil dihapus dari Bank TP Bersama oleh Waka Kurikulum.`
+      message: `TP [${deleted.code}] berhasil dihapus dari Bank TP Bersama${cleanupStats.cleanedAssessmentRecords > 0 ? ` serta dibersihkan dari ${cleanupStats.cleanedAssessmentRecords} data penilaian` : ''}.`,
+      cleanupStats
+    });
+  });
+
+  // 4b. POST: Bersihkan TP yang sudah dihapus Waka Kurikulum (termasuk di penilaian) & duplikat ID TP lama
+  app.post("/api/curriculum/shared-tps/cleanup", async (req, res) => {
+    const { userRole } = req.body || {};
+    if (userRole && !['waka_kurikulum', 'admin', 'principal'].includes(String(userRole).toLowerCase())) {
+      return res.status(403).json({ error: "Akses ditolak. Pembersihan Bank TP hanya dapat dilakukan oleh Waka Kurikulum atau Admin." });
+    }
+
+    const stats = await reconcileAndCleanDeletedAndDuplicateTps({ persistToMysql: true });
+    saveState();
+
+    const totalRemovedTps = stats.removedDummyTps + stats.removedTombstonedTps + stats.removedDuplicateTps;
+    res.json({
+      success: true,
+      message: `Pembersihan TP selesai: ${totalRemovedTps} TP terhapus/duplikat dihapus, ${stats.cleanedTpLevelSlots} slot TP tingkat dibersihkan, dan ${stats.cleanedAssessmentRecords} data penilaian (${stats.cleanedAssessmentSlots} slot nilai TP) diperbarui.`,
+      stats,
+      remainingTps: sharedLearningObjectives.length
     });
   });
 
@@ -9542,13 +10491,27 @@ async function startServer() {
   });
 
   // 7. POST: Reset / Standarisasi Bank TP Bersama (Kurikulum Merdeka)
-  app.post("/api/curriculum/shared-tps/reset-defaults", (req, res) => {
-    const seeded = generateSeedSharedTps(curriculumSubjects, curriculumTpDescriptions);
+  app.post("/api/curriculum/shared-tps/reset-defaults", async (req, res) => {
+    const previousIds = sharedLearningObjectives.map(tp => tp.id);
+    const seeded = generateSeedSharedTps(curriculumSubjects, curriculumTpDescriptions).filter(
+      tp => !matchesDeletedTpTombstone(tp)
+    );
+    const newIdSet = new Set(seeded.map(tp => tp.id));
+    const staleIds = previousIds.filter(id => !newIdSet.has(id));
+
     sharedLearningObjectives.length = 0;
     sharedLearningObjectives.push(...seeded);
-    directSaveEntitiesBatchToMysql("shared_learning_objectives", seeded).catch(err => {
-      console.warn("[MySQL] Direct batch save reset shared TPs error:", err);
-    });
+
+    if (staleIds.length > 0) {
+      await directDeleteEntitiesBatchFromMysql("shared_learning_objective", staleIds).catch(err => {
+        console.warn("[MySQL] Delete stale shared TPs on reset error:", err);
+      });
+    }
+    if (seeded.length > 0) {
+      await directSaveEntitiesBatchToMysql("shared_learning_objectives", seeded).catch(err => {
+        console.warn("[MySQL] Direct batch save reset shared TPs error:", err);
+      });
+    }
     saveState();
 
     res.json({

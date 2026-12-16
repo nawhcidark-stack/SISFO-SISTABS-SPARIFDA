@@ -1984,7 +1984,7 @@ ${COMPLETE_TABLES_SQL.trim()}
   if (sharedTps.length > 0) {
     out += `\n-- Data Bank TP Bersama (${sharedTps.length} baris)\n`;
     for (const slo of sharedTps) {
-      out += `INSERT INTO \`shared_learning_objectives\` (\`id\`, \`code\`, \`subject_id\`, \`subject_name\`, \`grade_level\`, \`semester\`, \`academic_year\`, \`tp_number\`, \`title\`, \`creator_id\`, \`creator_name\`, \`creator_role\`, \`status\`, \`revision_requests\`, \`created_at\`, \`updated_at\`) VALUES (${sqlEscape(slo.id)}, ${sqlEscape(slo.code || '')}, ${sqlEscape(slo.subjectId || '')}, ${sqlEscape(slo.subjectName || '')}, ${sqlEscape(String(slo.gradeLevel || '7'))}, ${sqlEscape(slo.semester || 'Ganjil')}, ${sqlEscape(slo.academicYear || '2026/2027')}, ${sqlEscape(Number(slo.tpNumber) || 1)}, ${sqlEscape(slo.title || '')}, ${sqlEscape(slo.creatorId)}, ${sqlEscape(slo.creatorName || 'Admin Kurikulum')}, ${sqlEscape(slo.creatorRole || 'Admin / Guru Pengampu')}, ${sqlEscape(slo.status || 'Aktif')}, ${sqlEscape(slo.revisionRequests ? (typeof slo.revisionRequests === 'string' ? slo.revisionRequests : JSON.stringify(slo.revisionRequests)) : null)}, ${sqlEscape(slo.createdAt)}, ${sqlEscape(slo.updatedAt)}) ON DUPLICATE KEY UPDATE \`title\`=VALUES(\`title\`), \`status\`=VALUES(\`status\`), \`revision_requests\`=VALUES(\`revision_requests\`), \`updated_at\`=VALUES(\`updated_at\`);\n`;
+      out += `INSERT INTO \`shared_learning_objectives\` (\`id\`, \`code\`, \`subject_id\`, \`subject_name\`, \`grade_level\`, \`semester\`, \`academic_year\`, \`tp_number\`, \`title\`, \`creator_id\`, \`creator_name\`, \`creator_role\`, \`status\`, \`revision_requests\`, \`created_at\`, \`updated_at\`) VALUES (${sqlEscape(slo.id)}, ${sqlEscape(slo.code || '')}, ${sqlEscape(slo.subjectId || '')}, ${sqlEscape(slo.subjectName || '')}, ${sqlEscape(String(slo.gradeLevel || '7'))}, ${sqlEscape(slo.semester || 'Ganjil')}, ${sqlEscape(slo.academicYear || '2026/2027')}, ${sqlEscape(Number(slo.tpNumber) || 1)}, ${sqlEscape(slo.title || '')}, ${sqlEscape(slo.creatorId)}, ${sqlEscape(slo.creatorName || 'Admin Kurikulum')}, ${sqlEscape(slo.creatorRole || 'Admin / Guru Pengampu')}, ${sqlEscape(slo.status || 'Aktif')}, ${sqlEscape(slo.revisionRequests ? (typeof slo.revisionRequests === 'string' ? slo.revisionRequests : JSON.stringify(slo.revisionRequests)) : null)}, ${sqlEscape(slo.createdAt)}, ${sqlEscape(slo.updatedAt)}) ON DUPLICATE KEY UPDATE \`code\`=VALUES(\`code\`), \`subject_id\`=VALUES(\`subject_id\`), \`subject_name\`=VALUES(\`subject_name\`), \`grade_level\`=VALUES(\`grade_level\`), \`semester\`=VALUES(\`semester\`), \`academic_year\`=VALUES(\`academic_year\`), \`tp_number\`=VALUES(\`tp_number\`), \`title\`=VALUES(\`title\`), \`status\`=VALUES(\`status\`), \`revision_requests\`=VALUES(\`revision_requests\`), \`updated_at\`=VALUES(\`updated_at\`);\n`;
     }
   }
 
@@ -5204,7 +5204,15 @@ export async function directDeleteEntitiesBatchFromMysql(entityType: string, ids
       class_schedule: 'class_schedules',
       classschedules: 'class_schedules',
       notification: 'notifications',
-      notifications: 'notifications'
+      notifications: 'notifications',
+      curriculum_tp: 'curriculum_tp_levels',
+      curriculum_tp_levels: 'curriculum_tp_levels',
+      shared_learning_objective: 'shared_learning_objectives',
+      shared_learning_objectives: 'shared_learning_objectives',
+      sharedlearningobjective: 'shared_learning_objectives',
+      sharedlearningobjectives: 'shared_learning_objectives',
+      shared_tp: 'shared_learning_objectives',
+      shared_tps: 'shared_learning_objectives'
     };
 
     const tableName = tableMap[typeKey] || typeKey;
@@ -7927,7 +7935,7 @@ export async function restoreSupplementalTablesToMysql(
         if (!slo || !slo.id) continue;
         const sql = isMerge
           ? `${insertVerb} \`shared_learning_objectives\` (\`id\`, \`code\`, \`subject_id\`, \`subject_name\`, \`grade_level\`, \`semester\`, \`academic_year\`, \`tp_number\`, \`title\`, \`creator_id\`, \`creator_name\`, \`creator_role\`, \`status\`, \`revision_requests\`, \`created_at\`, \`updated_at\`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-          : `${insertVerb} \`shared_learning_objectives\` (\`id\`, \`code\`, \`subject_id\`, \`subject_name\`, \`grade_level\`, \`semester\`, \`academic_year\`, \`tp_number\`, \`title\`, \`creator_id\`, \`creator_name\`, \`creator_role\`, \`status\`, \`revision_requests\`, \`created_at\`, \`updated_at\`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON DUPLICATE KEY UPDATE \`title\`=VALUES(\`title\`), \`status\`=VALUES(\`status\`), \`revision_requests\`=VALUES(\`revision_requests\`), \`updated_at\`=VALUES(\`updated_at\`)`;
+          : `${insertVerb} \`shared_learning_objectives\` (\`id\`, \`code\`, \`subject_id\`, \`subject_name\`, \`grade_level\`, \`semester\`, \`academic_year\`, \`tp_number\`, \`title\`, \`creator_id\`, \`creator_name\`, \`creator_role\`, \`status\`, \`revision_requests\`, \`created_at\`, \`updated_at\`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON DUPLICATE KEY UPDATE \`code\`=VALUES(\`code\`), \`subject_id\`=VALUES(\`subject_id\`), \`subject_name\`=VALUES(\`subject_name\`), \`grade_level\`=VALUES(\`grade_level\`), \`semester\`=VALUES(\`semester\`), \`academic_year\`=VALUES(\`academic_year\`), \`tp_number\`=VALUES(\`tp_number\`), \`title\`=VALUES(\`title\`), \`status\`=VALUES(\`status\`), \`revision_requests\`=VALUES(\`revision_requests\`), \`updated_at\`=VALUES(\`updated_at\`)`;
         const [r]: any = await connection.query(sql, [
           String(slo.id), String(slo.code || ''), String(slo.subjectId || ''), String(slo.subjectName || ''),
           String(slo.gradeLevel || '7'), String(slo.semester || 'Ganjil'), String(slo.academicYear || '2026/2027'),

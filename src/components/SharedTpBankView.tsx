@@ -49,6 +49,7 @@ export const SharedTpBankView: React.FC<SharedTpBankViewProps> = ({
 
   const [tps, setTps] = useState<SharedLearningObjective[]>([]);
   const [isLoading, setIsLoading] = useState<boolean>(true);
+  const [isCleaningUp, setIsCleaningUp] = useState<boolean>(false);
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [filterSubject, setFilterSubject] = useState<string>(initialSubject || 'all');
   const [filterGrade, setFilterGrade] = useState<string>(resolvedInitialGrade);
@@ -306,7 +307,8 @@ export const SharedTpBankView: React.FC<SharedTpBankViewProps> = ({
       });
 
       if (res.ok) {
-        showToast('success', `TP [${formCode}] berhasil diperbarui.`);
+        const data = await res.json();
+        showToast('success', data.message || `TP [${formCode}] berhasil diperbarui.`);
         setShowEditModal(false);
         fetchSharedTps();
       } else {
@@ -320,7 +322,7 @@ export const SharedTpBankView: React.FC<SharedTpBankViewProps> = ({
 
   // Delete TP (Waka Kurikulum)
   const handleDeleteTp = async (tp: SharedLearningObjective) => {
-    if (!confirm(`Hapus TP "${tp.code}: ${tp.title.slice(0, 40)}..." dari Bank TP Bersama?\n\nPerhatian: Guru lain tidak akan dapat lagi memilih TP ini untuk penilaian.`)) {
+    if (!confirm(`Hapus TP "${tp.code}: ${tp.title.slice(0, 40)}..." dari Bank TP Bersama?\n\nPerhatian: TP ini juga akan dibersihkan dari data penilaian yang masih memakainya agar tidak muncul kembali.`)) {
       return;
     }
 
@@ -329,7 +331,8 @@ export const SharedTpBankView: React.FC<SharedTpBankViewProps> = ({
         method: 'DELETE'
       });
       if (res.ok) {
-        showToast('success', `TP [${tp.code}] berhasil dihapus dari Bank Bersama.`);
+        const data = await res.json();
+        showToast('success', data.message || `TP [${tp.code}] berhasil dihapus dari Bank Bersama.`);
         fetchSharedTps();
       } else {
         const err = await res.json();
@@ -433,6 +436,33 @@ export const SharedTpBankView: React.FC<SharedTpBankViewProps> = ({
     }
   };
 
+  // Bersihkan TP terhapus (termasuk di penilaian) & duplikat ID TP lama (Waka Kurikulum)
+  const handleCleanupTps = async () => {
+    if (!confirm('Bersihkan seluruh TP yang sudah dihapus Waka Kurikulum (termasuk yang masih terpakai di penilaian) serta hapus duplikat ID TP lama hasil edit?')) {
+      return;
+    }
+    setIsCleaningUp(true);
+    try {
+      const res = await fetch('/api/curriculum/shared-tps/cleanup', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ userRole: 'waka_kurikulum' })
+      });
+      if (res.ok) {
+        const data = await res.json();
+        showToast('success', data.message || 'Pembersihan TP terhapus & duplikat selesai.');
+        fetchSharedTps();
+      } else {
+        const err = await res.json();
+        showToast('error', err.error || 'Gagal membersihkan data TP.');
+      }
+    } catch (err: any) {
+      showToast('error', err.message || 'Terjadi kesalahan saat membersihkan data TP.');
+    } finally {
+      setIsCleaningUp(false);
+    }
+  };
+
   return (
     <div className={`space-y-5 text-left ${embedded ? '' : 'p-2'}`}>
       {/* Toast Notification */}
@@ -488,15 +518,27 @@ export const SharedTpBankView: React.FC<SharedTpBankViewProps> = ({
 
         <div className="flex items-center gap-2 flex-wrap">
           {isWaka && (
-            <button
-              type="button"
-              onClick={handleResetDefaults}
-              className="px-3.5 py-2 bg-slate-800/80 hover:bg-slate-800 text-slate-200 border border-slate-700 rounded-xl font-bold text-xs flex items-center gap-1.5 transition-all cursor-pointer shadow-xs"
-              title="Reset ke acuan standar Kurikulum Merdeka"
-            >
-              <RefreshCw size={13} />
-              <span>Standarisasi TP</span>
-            </button>
+            <>
+              <button
+                type="button"
+                onClick={handleCleanupTps}
+                disabled={isCleaningUp}
+                className="px-3.5 py-2 bg-rose-600/90 hover:bg-rose-500 disabled:opacity-50 text-white border border-rose-400/40 rounded-xl font-bold text-xs flex items-center gap-1.5 transition-all cursor-pointer shadow-xs"
+                title="Bersihkan TP yang sudah dihapus (termasuk di penilaian) dan duplikat ID TP lama"
+              >
+                <Sparkles size={13} />
+                <span>{isCleaningUp ? 'Membersihkan...' : 'Bersihkan TP & Duplikat'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={handleResetDefaults}
+                className="px-3.5 py-2 bg-slate-800/80 hover:bg-slate-800 text-slate-200 border border-slate-700 rounded-xl font-bold text-xs flex items-center gap-1.5 transition-all cursor-pointer shadow-xs"
+                title="Reset ke acuan standar Kurikulum Merdeka"
+              >
+                <RefreshCw size={13} />
+                <span>Standarisasi TP</span>
+              </button>
+            </>
           )}
 
           <button
@@ -1051,16 +1093,40 @@ export const SharedTpBankView: React.FC<SharedTpBankViewProps> = ({
             </div>
 
             <form onSubmit={handleSaveEditTp} className="space-y-3.5">
-              <div className="grid grid-cols-2 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                 <div>
                   <label className="block text-[10px] font-black uppercase text-slate-500 mb-1">
-                    Kode TP
+                    Kode / ID TP
                   </label>
                   <input
                     type="text"
                     required
                     value={formCode}
-                    onChange={(e) => setFormCode(e.target.value)}
+                    onChange={(e) => {
+                      const nextCode = e.target.value;
+                      setFormCode(nextCode);
+                      const m = nextCode.trim().match(/\.(\d+)$/);
+                      if (m) {
+                        const parsed = Number(m[1]);
+                        if (parsed >= 1 && parsed <= 20) {
+                          setFormTpNumber(parsed);
+                        }
+                      }
+                    }}
+                    className="w-full py-2 px-2.5 bg-slate-50 border border-slate-200 rounded-xl text-xs font-bold text-slate-800"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[10px] font-black uppercase text-slate-500 mb-1">
+                    Nomor Urut TP
+                  </label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={20}
+                    required
+                    value={formTpNumber}
+                    onChange={(e) => setFormTpNumber(Math.max(1, Number(e.target.value) || 1))}
                     className="w-full py-2 px-2.5 bg-slate-50 border border-slate-200 rounded-xl text-xs font-bold text-slate-800"
                   />
                 </div>

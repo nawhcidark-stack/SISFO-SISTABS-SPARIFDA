@@ -4886,7 +4886,7 @@ Wassalamualaikum Wr. Wb.
           { id: 'finance', label: 'Keuangan', icon: '💳' },
           { id: 'perkembangan', label: 'Perkembangan', icon: '📈' },
           { id: 'poin_pelanggaran', label: 'Poin Pelanggaran', icon: '⚠️' },
-          { id: 'kokurikuler', label: 'Nilai Kokurikuler', icon: '⭐' },
+          { id: 'kokurikuler', label: 'Penilaian', icon: '⭐' },
           { id: 'leger_nilai', label: 'Leger Nilai', icon: '📑', highlight: true },
           { id: 'ujian_online', label: 'Buat Soal CBT', icon: '📝', highlight: true },
           { id: 'buku_induk', label: 'Buku Induk', icon: '📗' },
@@ -5157,7 +5157,7 @@ Wassalamualaikum Wr. Wb.
                     ? 'bg-purple-600 text-white shadow-md'
                     : 'text-purple-700 bg-purple-50 hover:bg-purple-100'
                 }`}
-                title="Input Nilai Kokurikuler Kelas Binaan"
+                title="Penilaian Kelas Binaan"
               >
                 <span className="text-sm shrink-0 w-5 text-center">⭐</span>
                 <span
@@ -5167,7 +5167,7 @@ Wassalamualaikum Wr. Wb.
                       : 'max-w-[180px] opacity-100 translate-x-0 ml-2'
                   }`}
                 >
-                  Nilai Kokurikuler
+                  Penilaian
                 </span>
               </button>
 
@@ -10320,7 +10320,7 @@ Wassalamualaikum Wr. Wb.
                     ⭐
                   </div>
                   <span className="text-[11px] font-semibold text-slate-800 text-center leading-tight mt-1.5 line-clamp-2 max-w-[85px]">
-                    Kokurikuler
+                    Penilaian
                   </span>
                 </button>
 

@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
-import { Student, AttendanceLog, HomeroomTeacher, SchoolIdentity, SppBill, StudentDevelopmentLog, StudentInfractionLog, StudentCounselingLog, ClassAnnouncement, ClassMeetingLog, isSppBillOverdue, MiscBill, sortSppBills, ClassSchedule, SubjectTeacher, SavingsTransaction, SharedLearningObjective } from '../types';
+import { Student, AttendanceLog, HomeroomTeacher, SchoolIdentity, SppBill, StudentDevelopmentLog, StudentInfractionLog, StudentCounselingLog, ClassAnnouncement, ClassMeetingLog, isSppBillOverdue, MiscBill, getMiscBillPaidAmount, getMiscBillRemainingAmount, sortSppBills, ClassSchedule, SubjectTeacher, SavingsTransaction, SharedLearningObjective } from '../types';
 import { isSameSubject, normClass, isSameClass, toMasterSubjectName, normalizeSubject } from '../utils/subjectMatcher';
 import { motion, AnimatePresence } from 'motion/react';
 import * as XLSX from 'xlsx';
@@ -1178,9 +1178,9 @@ export default function HomeroomPanel({
     const studentIdsSet = new Set(classStudents.map(s => s.id));
     const activeMiscBills = (miscBills || []).filter(b => studentIdsSet.has(b.studentId));
 
-    const totalMiscTarget = activeMiscBills.reduce((sum, b) => sum + b.amount, 0);
-    const totalMiscPaid = activeMiscBills.filter(b => b.status === "paid").reduce((sum, b) => sum + b.amount, 0);
-    const totalMiscUnpaid = activeMiscBills.filter(b => b.status !== "paid").reduce((sum, b) => sum + b.amount, 0);
+    const totalMiscTarget = activeMiscBills.reduce((sum, b) => sum + (b.amount || 0), 0);
+    const totalMiscPaid = activeMiscBills.reduce((sum, b) => sum + getMiscBillPaidAmount(b), 0);
+    const totalMiscUnpaid = activeMiscBills.reduce((sum, b) => sum + getMiscBillRemainingAmount(b), 0);
 
     const groupedMiscMap: { [title: string]: { targetCount: number, paidCount: number, targetNominal: number, paidNominal: number } } = {};
     activeMiscBills.forEach((bill) => {
@@ -1194,10 +1194,11 @@ export default function HomeroomPanel({
         };
       }
       groupedMiscMap[title].targetCount += 1;
-      groupedMiscMap[title].targetNominal += bill.amount;
-      if (bill.status === "paid") {
+      groupedMiscMap[title].targetNominal += (bill.amount || 0);
+      const paidAmt = getMiscBillPaidAmount(bill);
+      groupedMiscMap[title].paidNominal += paidAmt;
+      if (bill.status === "paid" || getMiscBillRemainingAmount(bill) === 0) {
         groupedMiscMap[title].paidCount += 1;
-        groupedMiscMap[title].paidNominal += bill.amount;
       }
     });
 
@@ -1209,9 +1210,9 @@ export default function HomeroomPanel({
 
     const studentMiscDetails = classStudents.map(student => {
       const sBills = activeMiscBills.filter(b => b.studentId === student.id);
-      const totalBilled = sBills.reduce((sum, b) => sum + b.amount, 0);
-      const totalPaid = sBills.filter(b => b.status === "paid").reduce((sum, b) => sum + b.amount, 0);
-      const totalUnpaid = sBills.filter(b => b.status !== "paid").reduce((sum, b) => sum + b.amount, 0);
+      const totalBilled = sBills.reduce((sum, b) => sum + (b.amount || 0), 0);
+      const totalPaid = sBills.reduce((sum, b) => sum + getMiscBillPaidAmount(b), 0);
+      const totalUnpaid = sBills.reduce((sum, b) => sum + getMiscBillRemainingAmount(b), 0);
       return {
         student,
         bills: sBills,
@@ -4222,7 +4223,7 @@ export default function HomeroomPanel({
       maximumFractionDigits: 0
     }).format(totalUnpaid);
 
-    const totalUnpaidMisc = unpaidMisc.reduce((acc, curr) => acc + curr.amount, 0);
+    const totalUnpaidMisc = unpaidMisc.reduce((acc, curr) => acc + getMiscBillRemainingAmount(curr), 0);
     const formattedUnpaidMisc = new Intl.NumberFormat('id-ID', {
       style: 'currency',
       currency: 'IDR',
@@ -4239,7 +4240,14 @@ export default function HomeroomPanel({
     }).format(totalAllUnpaid);
 
     const monthsStr = sortSppBills(unpaidBills).map(b => `${b.month} ${b.year}`).join(', ');
-    const miscsStr = unpaidMisc.map(b => `${b.title} (${new Intl.NumberFormat('id-ID', { style: 'currency', currency: 'IDR', minimumFractionDigits: 0 }).format(b.amount)})`).join(', ');
+    const fmtIdrShort = (val: number) => new Intl.NumberFormat('id-ID', { style: 'currency', currency: 'IDR', minimumFractionDigits: 0 }).format(val || 0);
+    const miscsStr = unpaidMisc.map(b => {
+      const paid = getMiscBillPaidAmount(b);
+      const rem = getMiscBillRemainingAmount(b);
+      return paid > 0
+        ? `${b.title} (Sisa ${fmtIdrShort(rem)} dari ${fmtIdrShort(b.amount)})`
+        : `${b.title} (${fmtIdrShort(rem)})`;
+    }).join(', ');
     const schoolName = schoolIdentity?.name || "SMP Maarif";
 
     let billDetails = '';
@@ -4754,8 +4762,8 @@ Wassalamualaikum Wr. Wb.
         totalInArrearsCount++;
       }
 
-      const sMiscBills = (miscBills || []).filter(b => b.studentId === student.id && b.status !== 'paid');
-      const unpaidMiscSum = sMiscBills.reduce((acc, curr) => acc + curr.amount, 0);
+      const sMiscBills = (miscBills || []).filter(b => b.studentId === student.id && getMiscBillRemainingAmount(b) > 0);
+      const unpaidMiscSum = sMiscBills.reduce((acc, curr) => acc + getMiscBillRemainingAmount(curr), 0);
       totalUnpaidMisc += unpaidMiscSum;
       if (sMiscBills.length > 0) {
         totalInArrearsMiscCount++;
@@ -7105,8 +7113,10 @@ Wassalamualaikum Wr. Wb.
                             const paidBills = sortSppBills(bills.filter(b => b.studentId === student.id && b.status === 'paid'));
 
                             const studentMiscBills = (miscBills || []).filter(b => b.studentId === student.id);
-                            const unpaidMisc = studentMiscBills.filter(b => b.status !== 'paid');
-                            const totalUnpaidMisc = unpaidMisc.reduce((sum, b) => sum + b.amount, 0);
+                            const unpaidMisc = studentMiscBills.filter(b => getMiscBillRemainingAmount(b) > 0);
+                            const totalUnpaidMisc = unpaidMisc.reduce((sum, b) => sum + getMiscBillRemainingAmount(b), 0);
+                            const totalPartialPaidMisc = unpaidMisc.reduce((sum, b) => sum + getMiscBillPaidAmount(b), 0);
+                            const hasInstallmentProgress = unpaidMisc.some(b => getMiscBillPaidAmount(b) > 0);
 
                             return (
                               <tr key={student.id} className="hover:bg-slate-50/30 transition-colors">
@@ -7143,13 +7153,30 @@ Wassalamualaikum Wr. Wb.
                                     </span>
                                   ) : (
                                     <div className="flex flex-col gap-1">
-                                      <span className="inline-flex items-center gap-1 text-[10px] font-bold text-indigo-600 bg-indigo-50 border border-indigo-100 px-2 py-0.5 rounded-full w-max">
-                                        ⚠️ {unpaidMisc.length} Tertunda
+                                      <span className={`inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded-full w-max border ${
+                                        hasInstallmentProgress
+                                          ? 'text-amber-700 bg-amber-50 border-amber-200'
+                                          : 'text-indigo-600 bg-indigo-50 border-indigo-100'
+                                      }`}>
+                                        {hasInstallmentProgress ? `⏳ ${unpaidMisc.length} Belum Lunas (Cicilan)` : `⚠️ ${unpaidMisc.length} Tertunda`}
                                       </span>
                                       <span className="font-mono text-indigo-700 font-semibold text-[10.5px]">
-                                        Total: {new Intl.NumberFormat('id-ID', { style: 'currency', currency: 'IDR', minimumFractionDigits: 0 }).format(totalUnpaidMisc)}
+                                        Sisa: {new Intl.NumberFormat('id-ID', { style: 'currency', currency: 'IDR', minimumFractionDigits: 0 }).format(totalUnpaidMisc)}
                                       </span>
-                                      <span className="text-[9px] text-slate-500 font-medium truncate max-w-[150px]" title={unpaidMisc.map(b => b.title).join(', ')}>
+                                      {totalPartialPaidMisc > 0 && (
+                                        <span className="font-mono text-emerald-600 font-semibold text-[9.5px]">
+                                          Terbayar: {new Intl.NumberFormat('id-ID', { style: 'currency', currency: 'IDR', minimumFractionDigits: 0 }).format(totalPartialPaidMisc)}
+                                        </span>
+                                      )}
+                                      <span
+                                        className="text-[9px] text-slate-500 font-medium truncate max-w-[180px]"
+                                        title={unpaidMisc.map(b => {
+                                          const paid = getMiscBillPaidAmount(b);
+                                          const rem = getMiscBillRemainingAmount(b);
+                                          const fmt = (n: number) => new Intl.NumberFormat('id-ID', { style: 'currency', currency: 'IDR', minimumFractionDigits: 0 }).format(n);
+                                          return paid > 0 ? `${b.title} (Sisa ${fmt(rem)} / Terbayar ${fmt(paid)})` : `${b.title} (${fmt(rem)})`;
+                                        }).join(', ')}
+                                      >
                                         Iuran: {unpaidMisc.map(b => b.title).join(', ')}
                                       </span>
                                     </div>
@@ -7226,8 +7253,8 @@ Wassalamualaikum Wr. Wb.
                         const paidBills = sortSppBills(bills.filter(b => b.studentId === student.id && b.status === 'paid'));
 
                         const studentMiscBills = (miscBills || []).filter(b => b.studentId === student.id);
-                        const unpaidMisc = studentMiscBills.filter(b => b.status !== 'paid');
-                        const totalUnpaidMisc = unpaidMisc.reduce((sum, b) => sum + b.amount, 0);
+                        const unpaidMisc = studentMiscBills.filter(b => getMiscBillRemainingAmount(b) > 0);
+                        const totalUnpaidMisc = unpaidMisc.reduce((sum, b) => sum + getMiscBillRemainingAmount(b), 0);
 
                         return (
                           <div key={student.id} className="bg-slate-50/50 border border-slate-200 rounded-xl p-4 flex flex-col gap-3">
@@ -7268,7 +7295,7 @@ Wassalamualaikum Wr. Wb.
                                 </span>
                               </div>
                               <div>
-                                <span className="block text-[8px] font-extrabold text-slate-400 uppercase tracking-wider">Total Belum Bayar</span>
+                                <span className="block text-[8px] font-extrabold text-slate-400 uppercase tracking-wider">Total Sisa Belum Bayar</span>
                                 {overdueBills.length === 0 && unpaidMisc.length === 0 ? (
                                   <span className="block font-mono font-bold text-xs text-emerald-600 mt-1">Rp 0</span>
                                 ) : (
@@ -7294,7 +7321,14 @@ Wassalamualaikum Wr. Wb.
                               <div className="bg-indigo-50/40 border border-indigo-100/60 rounded-lg p-2 text-left">
                                 <span className="block text-[8px] font-black text-indigo-500 uppercase tracking-wider mb-0.5">Iuran Lain-lain Belum Lunas:</span>
                                 <p className="text-[9.5px] text-indigo-650 font-semibold leading-relaxed">
-                                  {unpaidMisc.map(b => `${b.title} (${new Intl.NumberFormat('id-ID', { style: 'currency', currency: 'IDR', minimumFractionDigits: 0 }).format(b.amount)})`).join(', ')}
+                                  {unpaidMisc.map(b => {
+                                    const paid = getMiscBillPaidAmount(b);
+                                    const rem = getMiscBillRemainingAmount(b);
+                                    const fmt = (n: number) => new Intl.NumberFormat('id-ID', { style: 'currency', currency: 'IDR', minimumFractionDigits: 0 }).format(n);
+                                    return paid > 0
+                                      ? `${b.title} (Sisa ${fmt(rem)} | Terbayar ${fmt(paid)})`
+                                      : `${b.title} (${fmt(rem)})`;
+                                  }).join(', ')}
                                 </p>
                               </div>
                             )}

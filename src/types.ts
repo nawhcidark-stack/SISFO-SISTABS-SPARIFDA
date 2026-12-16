@@ -167,6 +167,22 @@ export interface MiscBill {
   academicYear?: string; // e.g., "2026/2027"
 }
 
+export function getMiscBillPaidAmount(bill: MiscBill): number {
+  const total = Number(bill.amount || 0);
+  if (bill.status === 'paid') return total;
+  const installmentsSum = Array.isArray(bill.installments)
+    ? bill.installments.reduce((sum, inst) => sum + (Number(inst?.amount) || 0), 0)
+    : 0;
+  const rawPaid = Math.max(Number(bill.paidAmount || 0), installmentsSum);
+  return Math.min(Math.max(0, rawPaid), total);
+}
+
+export function getMiscBillRemainingAmount(bill: MiscBill): number {
+  if (bill.status === 'paid') return 0;
+  const total = Number(bill.amount || 0);
+  return Math.max(0, total - getMiscBillPaidAmount(bill));
+}
+
 export interface VoidedPaymentRecord {
   id: string;
   billId?: string;

@@ -4,7 +4,7 @@ import {
   Wallet, CreditCard, Sparkles, ExternalLink, Calendar, 
   ShieldCheck, UserCheck, Layers, AlertCircle
 } from 'lucide-react';
-import { Student, SppBill, MiscBill, SavingsTransaction, SchoolIdentity, isSppBillOverdue, sortSppBills } from '../types';
+import { Student, SppBill, MiscBill, getMiscBillPaidAmount, getMiscBillRemainingAmount, SavingsTransaction, SchoolIdentity, isSppBillOverdue, sortSppBills } from '../types';
 
 export interface StudentFinancialRecapModalProps {
   isOpen: boolean;
@@ -94,12 +94,12 @@ export const StudentFinancialRecapModal: React.FC<StudentFinancialRecapModalProp
 
   // Misc bills for student
   const studentMiscBills = miscBills.filter(b => b.studentId === student.id);
-  const paidMiscBills = studentMiscBills.filter(b => b.status === 'paid');
-  const unpaidMiscBills = studentMiscBills.filter(b => b.status !== 'paid');
+  const paidMiscBills = studentMiscBills.filter(b => getMiscBillRemainingAmount(b) === 0);
+  const unpaidMiscBills = studentMiscBills.filter(b => getMiscBillRemainingAmount(b) > 0);
 
   const totalMiscBilled = studentMiscBills.reduce((sum, b) => sum + (b.amount || 0), 0);
-  const totalMiscPaid = paidMiscBills.reduce((sum, b) => sum + (b.amount || 0), 0);
-  const totalMiscUnpaid = unpaidMiscBills.reduce((sum, b) => sum + (b.amount || 0), 0);
+  const totalMiscPaid = studentMiscBills.reduce((sum, b) => sum + getMiscBillPaidAmount(b), 0);
+  const totalMiscUnpaid = studentMiscBills.reduce((sum, b) => sum + getMiscBillRemainingAmount(b), 0);
 
   // Savings
   const currentSavings = student.savingsBalance || 0;
@@ -154,20 +154,33 @@ export const StudentFinancialRecapModal: React.FC<StudentFinancialRecapModalProp
       </tr>
     `).join('');
 
-    const miscRows = (filterMode === 'arrears_only' ? unpaidMiscBills : studentMiscBills).map((bill, idx) => `
+    const miscRows = (filterMode === 'arrears_only' ? unpaidMiscBills : studentMiscBills).map((bill, idx) => {
+      const paidAmt = getMiscBillPaidAmount(bill);
+      const remAmt = getMiscBillRemainingAmount(bill);
+      const isPartial = remAmt > 0 && paidAmt > 0;
+      return `
       <tr>
         <td style="text-align: center; border: 1px solid #94a3b8; padding: 6px 8px; font-size: 11px;">${idx + 1}</td>
-        <td style="border: 1px solid #94a3b8; padding: 6px 8px; font-size: 11px; font-weight: bold;">${bill.title}</td>
-        <td style="text-align: right; border: 1px solid #94a3b8; padding: 6px 8px; font-size: 11px; font-family: monospace;">${formatRupiah(bill.amount)}</td>
+        <td style="border: 1px solid #94a3b8; padding: 6px 8px; font-size: 11px; font-weight: bold;">
+          ${bill.title}
+          ${isPartial ? `<div style="font-size: 9.5px; color: #b45309; font-weight: normal; margin-top: 2px;">Terbayar: ${formatRupiah(paidAmt)} &bull; Sisa: <strong>${formatRupiah(remAmt)}</strong></div>` : ''}
+        </td>
+        <td style="text-align: right; border: 1px solid #94a3b8; padding: 6px 8px; font-size: 11px; font-family: monospace;">
+          ${formatRupiah(bill.amount)}
+          ${isPartial ? `<div style="font-size: 9.5px; color: #b91c1c; font-weight: bold;">Sisa: ${formatRupiah(remAmt)}</div>` : ''}
+        </td>
         <td style="text-align: center; border: 1px solid #94a3b8; padding: 6px 8px; font-size: 11px;">
-          ${bill.status === 'paid' 
-            ? '<span style="color: #166534; font-weight: bold; background: #dcfce7; padding: 2px 6px; border-radius: 4px; font-size: 10px;">LUNAS</span>' 
+          ${remAmt === 0
+            ? '<span style="color: #166534; font-weight: bold; background: #dcfce7; padding: 2px 6px; border-radius: 4px; font-size: 10px;">LUNAS</span>'
+            : isPartial
+            ? '<span style="color: #92400e; font-weight: bold; background: #fef3c7; padding: 2px 6px; border-radius: 4px; font-size: 10px;">DICICIL</span>'
             : '<span style="color: #991b1b; font-weight: bold; background: #fee2e2; padding: 2px 6px; border-radius: 4px; font-size: 10px;">BELUM LUNAS</span>'}
         </td>
         <td style="text-align: center; border: 1px solid #94a3b8; padding: 6px 8px; font-size: 10.5px;">${bill.paidAt ? bill.paidAt.substring(0, 10) : '-'}</td>
-        <td style="border: 1px solid #94a3b8; padding: 6px 8px; font-size: 10.5px; color: #475569;">${bill.paymentMethod || (bill.status === 'paid' ? 'Kasir Tunai' : '-')}</td>
+        <td style="border: 1px solid #94a3b8; padding: 6px 8px; font-size: 10.5px; color: #475569;">${bill.paymentMethod || (remAmt === 0 ? 'Kasir Tunai' : isPartial ? 'Cicilan' : '-')}</td>
       </tr>
-    `).join('');
+    `;
+    }).join('');
 
     const savingsRows = studentTxs.map((tx, idx) => `
       <tr>
@@ -650,15 +663,37 @@ export const StudentFinancialRecapModal: React.FC<StudentFinancialRecapModalProp
                         </td>
                       </tr>
                     ) : (
-                      (filterMode === 'arrears_only' ? unpaidMiscBills : studentMiscBills).map((bill, idx) => (
+                      (filterMode === 'arrears_only' ? unpaidMiscBills : studentMiscBills).map((bill, idx) => {
+                        const paidAmt = getMiscBillPaidAmount(bill);
+                        const remAmt = getMiscBillRemainingAmount(bill);
+                        const isPartial = remAmt > 0 && paidAmt > 0;
+                        return (
                         <tr key={bill.id} className="hover:bg-slate-50/50">
                           <td className="py-1.5 px-2.5 text-center font-mono text-slate-400">{idx + 1}</td>
-                          <td className="py-1.5 px-2.5 font-bold text-slate-800">{bill.title}</td>
-                          <td className="py-1.5 px-2.5 text-right font-mono font-bold text-slate-700">{formatRupiah(bill.amount)}</td>
+                          <td className="py-1.5 px-2.5 font-bold text-slate-800">
+                            <div>{bill.title}</div>
+                            {isPartial && (
+                              <div className="text-[9.5px] font-semibold text-amber-700 mt-0.5">
+                                Terbayar: {formatRupiah(paidAmt)} &bull; Sisa: {formatRupiah(remAmt)}
+                              </div>
+                            )}
+                          </td>
+                          <td className="py-1.5 px-2.5 text-right font-mono font-bold text-slate-700">
+                            <div>{formatRupiah(bill.amount)}</div>
+                            {isPartial && (
+                              <div className="text-[9.5px] font-bold text-rose-700">
+                                Sisa: {formatRupiah(remAmt)}
+                              </div>
+                            )}
+                          </td>
                           <td className="py-1.5 px-2.5 text-center">
-                            {bill.status === 'paid' ? (
+                            {remAmt === 0 ? (
                               <span className="inline-flex items-center gap-0.5 text-[9.5px] font-black text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded-full border border-emerald-200">
                                 ✓ LUNAS
+                              </span>
+                            ) : isPartial ? (
+                              <span className="inline-flex items-center gap-0.5 text-[9.5px] font-black text-amber-700 bg-amber-50 px-2 py-0.5 rounded-full border border-amber-200">
+                                DICICIL
                               </span>
                             ) : (
                               <span className="inline-flex items-center gap-0.5 text-[9.5px] font-black text-rose-700 bg-rose-50 px-2 py-0.5 rounded-full border border-rose-200">
@@ -670,10 +705,11 @@ export const StudentFinancialRecapModal: React.FC<StudentFinancialRecapModalProp
                             {bill.paidAt ? bill.paidAt.substring(0, 10) : '-'}
                           </td>
                           <td className="py-1.5 px-2.5 text-slate-600 text-[10px]">
-                            {bill.paymentMethod || (bill.status === 'paid' ? 'Kasir Tunai' : '-')}
+                            {bill.paymentMethod || (remAmt === 0 ? 'Kasir Tunai' : isPartial ? 'Cicilan' : '-')}
                           </td>
                         </tr>
-                      ))
+                        );
+                      })
                     )}
                   </tbody>
                 </table>

@@ -1,4 +1,4 @@
-import { Student, SppBill, MiscBill, SavingsTransaction, SchoolIdentity } from '../types';
+import { Student, SppBill, MiscBill, getMiscBillPaidAmount, getMiscBillRemainingAmount, SavingsTransaction, SchoolIdentity } from '../types';
 
 export interface PrintStudentFinancialOptions {
   student: Student;
@@ -65,11 +65,10 @@ export function printClassFinancialRecapPdf({
     const sSppUnpaidAmt = unpaidSpp.reduce((sum, b) => sum + (b.amount || 0), 0);
 
     const sMisc = miscBills.filter(b => b.studentId === student.id);
-    const paidMisc = sMisc.filter(b => b.status === 'paid');
-    const unpaidMisc = sMisc.filter(b => b.status !== 'paid');
+    const unpaidMisc = sMisc.filter(b => getMiscBillRemainingAmount(b) > 0);
 
-    const sMiscPaidAmt = paidMisc.reduce((sum, b) => sum + (b.amount || 0), 0);
-    const sMiscUnpaidAmt = unpaidMisc.reduce((sum, b) => sum + (b.amount || 0), 0);
+    const sMiscPaidAmt = sMisc.reduce((sum, b) => sum + getMiscBillPaidAmount(b), 0);
+    const sMiscUnpaidAmt = sMisc.reduce((sum, b) => sum + getMiscBillRemainingAmount(b), 0);
 
     const sSavings = student.savingsBalance || 0;
     const totalStudentArrears = sSppUnpaidAmt + sMiscUnpaidAmt;
@@ -87,7 +86,11 @@ export function printClassFinancialRecapPdf({
     }
 
     const unpaidMonthsText = unpaidSpp.map(b => b.month.substring(0, 3)).join(', ');
-    const unpaidMiscText = unpaidMisc.map(b => b.title).join(', ');
+    const unpaidMiscText = unpaidMisc.map(b => {
+      const paid = getMiscBillPaidAmount(b);
+      const rem = getMiscBillRemainingAmount(b);
+      return paid > 0 ? `${b.title} (Sisa ${formatRupiah(rem)})` : b.title;
+    }).join(', ');
 
     return `
       <tr style="${idx % 2 === 1 ? 'background-color: #f8fafc;' : ''}">

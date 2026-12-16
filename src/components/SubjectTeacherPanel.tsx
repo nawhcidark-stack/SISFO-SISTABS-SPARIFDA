@@ -16,6 +16,7 @@ import {
 } from 'lucide-react';
 import { NotifTabCategory, CATEGORY_TABS, getNotificationCategory, filterNotificationsByCategory, getCategoryCounts } from '../utils/notificationUtils';
 import { detectGradeHeaderMap, extractGradeFieldsFromRow, pickImportedGradeValue, isImportedGradeFilled, mergeNonEmptyGradeFields } from '../utils/gradeImportMerge';
+import { downloadGradeTemplateExcel, downloadGradeExportExcel } from '../utils/gradeExcelExport';
 
 const getWIBDateStr = (date: Date = new Date()): string => {
   const wibTime = new Date(date.getTime() + 7 * 60 * 60 * 1000);
@@ -1166,118 +1167,33 @@ export default function SubjectTeacherPanel({
     return isSameSubject(sub1, sub2);
   }
 
-  // Download Template Excel Penilaian Format Terbaru (.xlsx & .csv)
-  const handleDownloadExcelTemplate = () => {
+  // Download Template Excel Penilaian Format Terbaru (.xlsx)
+  const handleDownloadExcelTemplate = async () => {
     try {
-      const headers = [
-        "No", "NIS", "Nama Siswa",
-        "TP1_Tugas", "TP1_UH",
-        "TP2_Tugas", "TP2_UH",
-        "TP3_Tugas", "TP3_UH",
-        "TP4_Tugas", "TP4_UH",
-        "Kokurikuler", "PTS", "PAS"
-      ];
-
-      const dataRows = gradingClassStudents.map((st, idx) => [
-        idx + 1,
-        st.nis || st.id || "",
-        st.name || "",
-        "", "",
-        "", "",
-        "", "",
-        "", "",
-        "", "", ""
-      ]);
-
-      const ws = XLSX.utils.aoa_to_sheet([headers, ...dataRows]);
-      ws['!cols'] = [
-        { wch: 6 },  // No
-        { wch: 16 }, // NIS
-        { wch: 32 }, // Nama Siswa
-        { wch: 12 }, // TP1_Tugas
-        { wch: 12 }, // TP1_UH
-        { wch: 12 }, // TP2_Tugas
-        { wch: 12 }, // TP2_UH
-        { wch: 12 }, // TP3_Tugas
-        { wch: 12 }, // TP3_UH
-        { wch: 12 }, // TP4_Tugas
-        { wch: 12 }, // TP4_UH
-        { wch: 14 }, // Kokurikuler
-        { wch: 10 }, // PTS
-        { wch: 10 }  // PAS
-      ];
-
-      // Format NIS column as text
-      const range = XLSX.utils.decode_range(ws['!ref'] || 'A1:A1');
-      for (let R = 1; R <= range.e.r; ++R) {
-        const nisAddr = XLSX.utils.encode_cell({ r: R, c: 1 });
-        if (ws[nisAddr]) {
-          ws[nisAddr].t = 's';
-          ws[nisAddr].z = '@';
-        }
-      }
-
-      const wb = XLSX.utils.book_new();
-      XLSX.utils.book_append_sheet(wb, ws, "Template Penilaian");
-
       const safeClass = (selectedGradeClass || 'Kelas').replace(/[^a-zA-Z0-9_-]/g, '_');
       const safeSubj = (selectedSubject || 'Mapel').replace(/[^a-zA-Z0-9_-]/g, '_');
       const filename = `Template_Penilaian_${safeClass}_${safeSubj}.xlsx`;
 
-      XLSX.writeFile(wb, filename);
+      await downloadGradeTemplateExcel({
+        students: gradingClassStudents.map((st) => ({
+          nis: String(st.nis || st.id || ''),
+          name: st.name || ''
+        })),
+        filename
+      });
       setFeedback({ type: 'success', text: `📥 Berhasil mengunduh template Excel (.xlsx) resmi untuk Kelas ${selectedGradeClass}!` });
     } catch (err: any) {
-      console.warn("Fallback to CSV template download:", err);
-      // Fallback CSV download if XLSX writer encounters environment issue
-      const headers = [
-        "No", "NIS", "Nama Siswa",
-        "TP1_Tugas", "TP1_UH",
-        "TP2_Tugas", "TP2_UH",
-        "TP3_Tugas", "TP3_UH",
-        "TP4_Tugas", "TP4_UH",
-        "Kokurikuler", "PTS", "PAS"
-      ];
-      const rows = gradingClassStudents.map((st, idx) => [
-        idx + 1,
-        `"${st.nis || st.id}"`,
-        `"${st.name.replace(/"/g, '""')}"`,
-        "", "", "", "", "", "", "", "", "", "", ""
-      ]);
-      const csvContent = "\uFEFF" + [headers.join(","), ...rows.map(r => r.join(","))].join("\n");
-      const blob = new Blob([csvContent], { type: "text/csv;charset=utf-8;" });
-      const url = URL.createObjectURL(blob);
-      const link = document.createElement("a");
-      link.setAttribute("href", url);
-      link.setAttribute("download", `Template_Penilaian_${selectedGradeClass}_${(selectedSubject || 'Mapel').replace(/\s+/g, '_')}.csv`);
-      document.body.appendChild(link);
-      link.click();
-      document.body.removeChild(link);
-      setFeedback({ type: 'success', text: "Template Excel format CSV berhasil diunduh!" });
+      console.error("Gagal mengunduh template Excel (.xlsx):", err);
+      setFeedback({ type: 'error', text: `Gagal membuat file template Excel (.xlsx): ${err?.message || err}` });
     }
   };
 
-  // Export Excel Rapi Penilaian Format Terbaru
-  const handleExportExcelRapi = () => {
-    const headers = [
-      "No", "NIS", "Nama Siswa",
-      "TP1_Tugas", "TP1_UH",
-      "TP2_Tugas", "TP2_UH",
-      "TP3_Tugas", "TP3_UH",
-      "TP4_Tugas", "TP4_UH",
-      "Rata_TP", "Kokurikuler", "PTS", "PAS", "Nilai_Akhir_Mapel"
-    ];
-
-    const rows = gradingClassStudents.map((st, idx) => {
-      const inputState = gradeInputMap[st.id] || {
-        tp1Tugas1: '', tp1Tugas2: '', tp1Uh: '',
-        tp2Tugas1: '', tp2Tugas2: '', tp2Uh: '',
-        tp3Tugas1: '', tp3Tugas2: '', tp3Uh: '',
-        tp4Tugas1: '', tp4Tugas2: '', tp4Uh: ''
-      };
-
+  // Export Excel Rapi Penilaian Format Terbaru (.xlsx)
+  const handleExportExcelRapi = async () => {
+    try {
       const calcTp = (t: any, uh: any) => {
-        const n1 = t !== '' && !isNaN(Number(t)) ? Number(t) : null;
-        const n3 = uh !== '' && !isNaN(Number(uh)) ? Number(uh) : null;
+        const n1 = t !== '' && t !== null && t !== undefined && !isNaN(Number(t)) ? Number(t) : null;
+        const n3 = uh !== '' && uh !== null && uh !== undefined && !isNaN(Number(uh)) ? Number(uh) : null;
         if (n1 === null && n3 === null) return null;
         if (n1 !== null && n3 !== null) return Math.round((n1 * 0.7) + (n3 * 0.3));
         if (n1 !== null) return Math.round(n1);
@@ -1285,70 +1201,80 @@ export default function SubjectTeacherPanel({
         return null;
       };
 
-      const tp1 = calcTp(inputState.tp1Tugas1, inputState.tp1Uh);
-      const tp2 = calcTp(inputState.tp2Tugas1, inputState.tp2Uh);
-      const tp3 = calcTp(inputState.tp3Tugas1, inputState.tp3Uh);
-      const tp4 = calcTp(inputState.tp4Tugas1, inputState.tp4Uh);
+      const rows = gradingClassStudents.map((st) => {
+        const inputState = gradeInputMap[st.id] || {
+          tp1Tugas1: '', tp1Tugas2: '', tp1Uh: '',
+          tp2Tugas1: '', tp2Tugas2: '', tp2Uh: '',
+          tp3Tugas1: '', tp3Tugas2: '', tp3Uh: '',
+          tp4Tugas1: '', tp4Tugas2: '', tp4Uh: ''
+        };
 
-      const validTps = [tp1, tp2, tp3, tp4].filter((x): x is number => x !== null);
-      const avgTp = validTps.length > 0 ? Math.round(validTps.reduce((a, b) => a + b, 0) / validTps.length) : null;
+        const tp1 = calcTp(inputState.tp1Tugas1, inputState.tp1Uh);
+        const tp2 = calcTp(inputState.tp2Tugas1, inputState.tp2Uh);
+        const tp3 = calcTp(inputState.tp3Tugas1, inputState.tp3Uh);
+        const tp4 = calcTp(inputState.tp4Tugas1, inputState.tp4Uh);
 
-      const matchedAssessment = merdekaAssessments.find(a =>
-        a.studentId === st.id &&
-        isSameSubject(a.subject, selectedSubject) &&
-        a.semester === selectedSemesterGrading &&
-        a.academicYear === selectedYearGrading
-      );
+        const validTps = [tp1, tp2, tp3, tp4].filter((x): x is number => x !== null);
+        const avgTp = validTps.length > 0 ? Math.round(validTps.reduce((a, b) => a + b, 0) / validTps.length) : null;
 
-      const kokuVal = (inputState as any).kokurikuler ? Number((inputState as any).kokurikuler) : (matchedAssessment?.nilaiKokurikuler ?? 0);
-      const ptsVal = (inputState as any).pts ? Number((inputState as any).pts) : (matchedAssessment?.nilaiPts ?? 0);
-      const pasVal = (inputState as any).pas ? Number((inputState as any).pas) : (matchedAssessment?.nilaiPas ?? 0);
+        const matchedAssessment = merdekaAssessments.find(a =>
+          a.studentId === st.id &&
+          isSameSubject(a.subject, selectedSubject) &&
+          a.semester === selectedSemesterGrading &&
+          a.academicYear === selectedYearGrading
+        );
 
-      const finalMapel = avgTp !== null
-        ? Math.round(((avgTp * 3) + kokuVal + ptsVal + pasVal) / 6)
-        : null;
+        const kokuVal = (inputState as any).kokurikuler ? Number((inputState as any).kokurikuler) : (matchedAssessment?.nilaiKokurikuler ?? 0);
+        const ptsVal = (inputState as any).pts ? Number((inputState as any).pts) : (matchedAssessment?.nilaiPts ?? 0);
+        const pasVal = (inputState as any).pas ? Number((inputState as any).pas) : (matchedAssessment?.nilaiPas ?? 0);
 
-      return [
-        idx + 1,
-        `"${st.nis || st.id}"`,
-        `"${st.name.replace(/"/g, '""')}"`,
-        inputState.tp1Tugas1 || "", inputState.tp1Uh || "",
-        inputState.tp2Tugas1 || "", inputState.tp2Uh || "",
-        inputState.tp3Tugas1 || "", inputState.tp3Uh || "",
-        inputState.tp4Tugas1 || "", inputState.tp4Uh || "",
-        avgTp ?? "",
-        kokuVal || "",
-        ptsVal || "",
-        pasVal || "",
-        finalMapel ?? ""
-      ];
-    });
+        const finalMapel = avgTp !== null
+          ? Math.round(((avgTp * 3) + kokuVal + ptsVal + pasVal) / 6)
+          : null;
 
-    const titleRow = [`"REKAP NILAI PENILAIAN KURIKULUM MERDEKA TERBARU"`];
-    const metaRows = [
-      [`"Mata Pelajaran: ${selectedSubject}"`],
-      [`"Kelas: ${selectedGradeClass}"`],
-      [`"Semester: ${selectedSemesterGrading}"`],
-      [`"Tahun Ajaran: ${selectedYearGrading}"`],
-      []
-    ];
+        return {
+          nis: String(st.nis || st.id || ''),
+          name: st.name || '',
+          tp1Tugas1: inputState.tp1Tugas1 || '',
+          tp1Uh: inputState.tp1Uh || '',
+          tp2Tugas1: inputState.tp2Tugas1 || '',
+          tp2Uh: inputState.tp2Uh || '',
+          tp3Tugas1: inputState.tp3Tugas1 || '',
+          tp3Uh: inputState.tp3Uh || '',
+          tp4Tugas1: inputState.tp4Tugas1 || '',
+          tp4Uh: inputState.tp4Uh || '',
+          avgTp,
+          kokurikuler: kokuVal || '',
+          pts: ptsVal || '',
+          pas: pasVal || '',
+          finalMapel
+        };
+      });
 
-    const csvContent = "\uFEFF" + [
-      ...titleRow,
-      ...metaRows.map(r => r.join(",")),
-      headers.join(","),
-      ...rows.map(r => r.join(","))
-    ].join("\n");
+      const safeClass = (selectedGradeClass || 'Kelas').replace(/[^a-zA-Z0-9_-]/g, '_');
+      const safeSubj = (selectedSubject || 'Mapel').replace(/[^a-zA-Z0-9_-]/g, '_');
+      const safeSem = (selectedSemesterGrading || 'Ganjil').replace(/[^a-zA-Z0-9_-]/g, '_');
+      const safeYear = (selectedYearGrading || '2026-2027').replace(/[^a-zA-Z0-9_-]/g, '-');
+      const filename = `Export_Nilai_Rapi_${safeClass}_${safeSubj}_${safeSem}_${safeYear}.xlsx`;
 
-    const blob = new Blob([csvContent], { type: "text/csv;charset=utf-8;" });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement("a");
-    link.setAttribute("href", url);
-    link.setAttribute("download", `Export_Nilai_Rapi_${selectedGradeClass}_${(selectedSubject || 'Mapel').replace(/\s+/g, '_')}_${selectedSemesterGrading}_${selectedYearGrading.replace('/', '-')}.csv`);
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
-    setFeedback({ type: 'success', text: "Data nilai berhasil diexport ke Excel dengan rapi!" });
+      await downloadGradeExportExcel({
+        title: 'REKAP NILAI PENILAIAN KURIKULUM MERDEKA',
+        schoolName: schoolIdentity?.name || "SMP MA'ARIF NU PANDAAN",
+        className: selectedGradeClass || '-',
+        subjectName: selectedSubject || '-',
+        semester: selectedSemesterGrading,
+        academicYear: selectedYearGrading,
+        teacherLabel: 'Guru Mapel',
+        teacherName: currentTeacher?.name || '',
+        rows,
+        filename
+      });
+
+      setFeedback({ type: 'success', text: `📊 Data nilai berhasil diexport ke file Excel (.xlsx): ${filename}` });
+    } catch (err: any) {
+      console.error("Gagal export nilai Excel (.xlsx):", err);
+      setFeedback({ type: 'error', text: `Gagal mengekspor file Excel (.xlsx): ${err?.message || err}` });
+    }
   };
 
   const processSubjectExcelMatrix = (matrix: any[][]) => {

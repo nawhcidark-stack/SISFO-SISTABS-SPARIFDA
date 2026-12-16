@@ -27,6 +27,7 @@ import {
 } from '../utils/instantDbCache';
 import { getIndonesianCalendarHoliday, CalendarHolidayInfo } from '../utils/indonesianHolidays';
 import { detectGradeHeaderMap, extractGradeFieldsFromRow, pickImportedGradeValue, isImportedGradeFilled, mergeNonEmptyGradeFields } from '../utils/gradeImportMerge';
+import { downloadGradeTemplateExcel, downloadGradeExportExcel } from '../utils/gradeExcelExport';
 import { 
   Calendar, Check, AlertCircle, Save, Loader2, Users, ClipboardCheck, 
   Sparkles, LogOut, ArrowRight, ArrowLeft, BookOpen, AlertCircle as ErrorIcon,
@@ -2858,69 +2859,22 @@ export default function HomeroomPanel({
   };
 
   // 1. Download Template Excel (.xlsx) untuk Penilaian Wali Kelas
-  const handleDownloadHomeroomExcelTemplate = () => {
+  const handleDownloadHomeroomExcelTemplate = async () => {
     try {
       const targetClass = selectedGradingClass || currentTeacher.className;
-      const headers = [
-        "No", "NIS", "Nama Siswa",
-        "TP1_Tugas", "TP1_UH",
-        "TP2_Tugas", "TP2_UH",
-        "TP3_Tugas", "TP3_UH",
-        "TP4_Tugas", "TP4_UH",
-        "Kokurikuler", "PTS", "PAS"
-      ];
-
-      const dataRows = gradingStudents.map((st, idx) => [
-        idx + 1,
-        String(st.nis || st.id || ''),
-        st.name || '',
-        "", "",
-        "", "",
-        "", "",
-        "", "",
-        "", "", ""
-      ]);
-
-      const ws = XLSX.utils.aoa_to_sheet([headers, ...dataRows]);
-
-      // Set column widths
-      ws['!cols'] = [
-        { wch: 6 },  // No
-        { wch: 16 }, // NIS
-        { wch: 32 }, // Nama Siswa
-        { wch: 12 }, // TP1_Tugas
-        { wch: 12 }, // TP1_UH
-        { wch: 12 }, // TP2_Tugas
-        { wch: 12 }, // TP2_UH
-        { wch: 12 }, // TP3_Tugas
-        { wch: 12 }, // TP3_UH
-        { wch: 12 }, // TP4_Tugas
-        { wch: 12 }, // TP4_UH
-        { wch: 14 }, // Kokurikuler
-        { wch: 10 }, // PTS
-        { wch: 10 }  // PAS
-      ];
-
-      // Format NIS as text to preserve leading zeros
-      const range = XLSX.utils.decode_range(ws['!ref'] || 'A1:A1');
-      for (let R = 1; R <= range.e.r; ++R) {
-        const nisCellAddr = XLSX.utils.encode_cell({ r: R, c: 1 });
-        if (ws[nisCellAddr]) {
-          ws[nisCellAddr].t = 's';
-          ws[nisCellAddr].z = '@';
-        }
-      }
-
-      const wb = XLSX.utils.book_new();
-      XLSX.utils.book_append_sheet(wb, ws, "Template Penilaian");
-
       const safeClass = targetClass.replace(/[^a-zA-Z0-9_-]/g, '_');
       const safeSubj = (selectedSubjectForGrading || 'Mapel').replace(/[^a-zA-Z0-9_-]/g, '_');
       const safeSem = kokurikulerSemester.replace(/[^a-zA-Z0-9_-]/g, '_');
       const safeYear = kokurikulerYear.replace(/[^a-zA-Z0-9_-]/g, '-');
       const filename = `Template_Penilaian_Kelas_${safeClass}_${safeSubj}_${safeSem}_${safeYear}.xlsx`;
 
-      XLSX.writeFile(wb, filename);
+      await downloadGradeTemplateExcel({
+        students: gradingStudents.map((st) => ({
+          nis: String(st.nis || st.id || ''),
+          name: st.name || ''
+        })),
+        filename
+      });
       setNotifMsg({ type: 'success', text: `📥 Berhasil mengunduh template Excel penilaian (${filename})!` });
     } catch (err: any) {
       console.error("Error generating Excel template:", err);
@@ -2929,18 +2883,9 @@ export default function HomeroomPanel({
   };
 
   // 2. Export Excel Rapi (.xlsx) untuk Penilaian Wali Kelas
-  const handleExportHomeroomExcelRapi = () => {
+  const handleExportHomeroomExcelRapi = async () => {
     try {
       const targetClass = selectedGradingClass || currentTeacher.className;
-      const headers = [
-        "No", "NIS", "Nama Siswa",
-        "TP1_Tugas", "TP1_UH",
-        "TP2_Tugas", "TP2_UH",
-        "TP3_Tugas", "TP3_UH",
-        "TP4_Tugas", "TP4_UH",
-        "Rata_TP", "Kokurikuler", "PTS", "PAS", "Nilai_Akhir_Mapel"
-      ];
-
       const calcTp = (t1: any, uh: any) => {
         const n1 = t1 !== '' && t1 !== null && t1 !== undefined && !isNaN(Number(t1)) ? Number(t1) : null;
         const n3 = uh !== '' && uh !== null && uh !== undefined && !isNaN(Number(uh)) ? Number(uh) : null;
@@ -2951,7 +2896,7 @@ export default function HomeroomPanel({
         return null;
       };
 
-      const dataRows = gradingStudents.map((st, idx) => {
+      const rows = gradingStudents.map((st) => {
         const state = gradeInputMap[st.id] || {
           tp1Tugas1: '', tp1Tugas2: '', tp1Uh: '',
           tp2Tugas1: '', tp2Tugas2: '', tp2Uh: '',
@@ -2973,72 +2918,28 @@ export default function HomeroomPanel({
         const pts = state.pts !== '' && !isNaN(Number(state.pts)) ? Number(state.pts) : 0;
         const pas = state.pas !== '' && !isNaN(Number(state.pas)) ? Number(state.pas) : 0;
 
-        const finalMapel = avgTp !== null 
-          ? Math.round(((avgTp * 3) + koku + pts + pas) / 6) 
+        const finalMapel = avgTp !== null
+          ? Math.round(((avgTp * 3) + koku + pts + pas) / 6)
           : null;
 
-        return [
-          idx + 1,
-          String(st.nis || st.id || ''),
-          st.name || '',
-          state.tp1Tugas1 !== undefined ? state.tp1Tugas1 : '',
-          state.tp1Uh !== undefined ? state.tp1Uh : '',
-          state.tp2Tugas1 !== undefined ? state.tp2Tugas1 : '',
-          state.tp2Uh !== undefined ? state.tp2Uh : '',
-          state.tp3Tugas1 !== undefined ? state.tp3Tugas1 : '',
-          state.tp3Uh !== undefined ? state.tp3Uh : '',
-          state.tp4Tugas1 !== undefined ? state.tp4Tugas1 : '',
-          state.tp4Uh !== undefined ? state.tp4Uh : '',
-          avgTp !== null ? avgTp : '',
-          koku || '',
-          pts || '',
-          pas || '',
-          finalMapel !== null ? finalMapel : ''
-        ];
+        return {
+          nis: String(st.nis || st.id || ''),
+          name: st.name || '',
+          tp1Tugas1: state.tp1Tugas1 !== undefined ? state.tp1Tugas1 : '',
+          tp1Uh: state.tp1Uh !== undefined ? state.tp1Uh : '',
+          tp2Tugas1: state.tp2Tugas1 !== undefined ? state.tp2Tugas1 : '',
+          tp2Uh: state.tp2Uh !== undefined ? state.tp2Uh : '',
+          tp3Tugas1: state.tp3Tugas1 !== undefined ? state.tp3Tugas1 : '',
+          tp3Uh: state.tp3Uh !== undefined ? state.tp3Uh : '',
+          tp4Tugas1: state.tp4Tugas1 !== undefined ? state.tp4Tugas1 : '',
+          tp4Uh: state.tp4Uh !== undefined ? state.tp4Uh : '',
+          avgTp,
+          kokurikuler: koku || '',
+          pts: pts || '',
+          pas: pas || '',
+          finalMapel
+        };
       });
-
-      const titleRows = [
-        ["REKAP NILAI PENILAIAN KURIKULUM MERDEKA & KOKURIKULER"],
-        [`Sekolah: ${schoolIdentity?.name || "SMP MA'ARIF NU PANDAAN"}`],
-        [`Kelas: ${targetClass} | Mata Pelajaran: ${selectedSubjectForGrading}`],
-        [`Semester: ${kokurikulerSemester} | Tahun Ajaran: ${kokurikulerYear} | Wali Kelas: ${currentTeacher.name}`],
-        [] // Blank row
-      ];
-
-      const allRows = [...titleRows, headers, ...dataRows];
-      const ws = XLSX.utils.aoa_to_sheet(allRows);
-
-      ws['!cols'] = [
-        { wch: 6 },  // No
-        { wch: 16 }, // NIS
-        { wch: 32 }, // Nama Siswa
-        { wch: 11 }, // TP1_Tugas
-        { wch: 11 }, // TP1_UH
-        { wch: 11 }, // TP2_Tugas
-        { wch: 11 }, // TP2_UH
-        { wch: 11 }, // TP3_Tugas
-        { wch: 11 }, // TP3_UH
-        { wch: 11 }, // TP4_Tugas
-        { wch: 11 }, // TP4_UH
-        { wch: 11 }, // Rata_TP
-        { wch: 13 }, // Kokurikuler
-        { wch: 10 }, // PTS
-        { wch: 10 }, // PAS
-        { wch: 14 }  // Nilai_Akhir_Mapel
-      ];
-
-      // Format NIS cells
-      const range = XLSX.utils.decode_range(ws['!ref'] || 'A1:A1');
-      for (let R = 5; R <= range.e.r; ++R) {
-        const nisCellAddr = XLSX.utils.encode_cell({ r: R, c: 1 });
-        if (ws[nisCellAddr]) {
-          ws[nisCellAddr].t = 's';
-          ws[nisCellAddr].z = '@';
-        }
-      }
-
-      const wb = XLSX.utils.book_new();
-      XLSX.utils.book_append_sheet(wb, ws, "Rekap Penilaian");
 
       const safeClass = targetClass.replace(/[^a-zA-Z0-9_-]/g, '_');
       const safeSubj = (selectedSubjectForGrading || 'Mapel').replace(/[^a-zA-Z0-9_-]/g, '_');
@@ -3046,7 +2947,19 @@ export default function HomeroomPanel({
       const safeYear = kokurikulerYear.replace(/[^a-zA-Z0-9_-]/g, '-');
       const filename = `Rekap_Nilai_Kelas_${safeClass}_${safeSubj}_${safeSem}_${safeYear}.xlsx`;
 
-      XLSX.writeFile(wb, filename);
+      await downloadGradeExportExcel({
+        title: 'REKAP NILAI PENILAIAN KURIKULUM MERDEKA & KOKURIKULER',
+        schoolName: schoolIdentity?.name || "SMP MA'ARIF NU PANDAAN",
+        className: targetClass,
+        subjectName: selectedSubjectForGrading || '-',
+        semester: kokurikulerSemester,
+        academicYear: kokurikulerYear,
+        teacherLabel: 'Wali Kelas',
+        teacherName: currentTeacher.name,
+        rows,
+        filename
+      });
+
       setNotifMsg({ type: 'success', text: `📊 Berhasil mengekspor rekap nilai Excel (${filename})!` });
     } catch (err: any) {
       console.error("Error exporting Excel:", err);

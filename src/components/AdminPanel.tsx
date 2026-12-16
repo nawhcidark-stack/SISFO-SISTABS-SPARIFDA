@@ -754,13 +754,28 @@ export default function AdminPanel({
       setInstallmentPayMethod("cash");
 
       if (targetStudent) {
-        const isPartial = updatedBill.status !== "paid";
+        const totalBillAmt = Math.max(0, Number(updatedBill.amount || 0));
+        const totalPaidNow = Math.max(0, Number(updatedBill.paidAmount || payVal));
+        const remAfter = Math.max(0, totalBillAmt - totalPaidNow);
+        const instNum = Array.isArray(updatedBill.installments) ? updatedBill.installments.length : 1;
+        const isPartial = updatedBill.status !== "paid" && remAfter > 0;
         setReceiptToPrint({
           type: "misc",
           detail: {
             ...updatedBill,
-            title: isPartial ? `Cicilan ${updatedBill.title}` : updatedBill.title,
+            billId: updatedBill.id,
+            originalTitle: updatedBill.title,
+            title: isPartial ? `Cicilan #${instNum} - ${updatedBill.title}` : updatedBill.title,
             amount: payVal,
+            billTotalAmount: totalBillAmt,
+            paidAmount: totalPaidNow,
+            remainingAmount: remAfter,
+            installmentNumber: instNum,
+            isInstallmentPayment: true,
+            studentSavingsAfter:
+              installmentPayMethod === "savings" && typeof targetStudent?.savingsBalance === "number"
+                ? targetStudent.savingsBalance
+                : undefined,
             paidAt: data.installment?.paidAt || updatedBill.paidAt || new Date().toISOString(),
             paymentMethod: methodLabel,
           },
@@ -8529,6 +8544,43 @@ export default function AdminPanel({
                                                           <ShoppingCart size={9} />
                                                           {isInCart ? "Di Keranjang" : "+ Keranjang"}
                                                         </button>
+                                                        {paidAmt > 0 && (
+                                                          <button
+                                                            type="button"
+                                                            onClick={() => {
+                                                              const lastInst = Array.isArray(bill.installments) && bill.installments.length > 0
+                                                                ? bill.installments[bill.installments.length - 1]
+                                                                : null;
+                                                              const totalBillAmt = Math.max(0, Number(bill.amount || 0));
+                                                              const remAfter = Math.max(0, totalBillAmt - paidAmt);
+                                                              const instNum = Array.isArray(bill.installments) ? bill.installments.length : 1;
+                                                              setReceiptToPrint({
+                                                                type: "misc",
+                                                                detail: {
+                                                                  ...bill,
+                                                                  billId: bill.id,
+                                                                  originalTitle: bill.title,
+                                                                  title: `Cicilan #${instNum} - ${bill.title}`,
+                                                                  amount: lastInst ? Number(lastInst.amount || paidAmt) : paidAmt,
+                                                                  billTotalAmount: totalBillAmt,
+                                                                  paidAmount: paidAmt,
+                                                                  remainingAmount: remAfter,
+                                                                  installmentNumber: instNum,
+                                                                  isInstallmentPayment: true,
+                                                                  paidAt: lastInst?.paidAt || bill.paidAt || new Date().toISOString(),
+                                                                  paymentMethod: lastInst?.paymentMethod || bill.paymentMethod || "Manual Teller (Sekolah)",
+                                                                },
+                                                                student: selectedStudent,
+                                                              });
+                                                              setPrintId("print-receipt-section");
+                                                            }}
+                                                            className="px-2 py-1 bg-white hover:bg-slate-100 border border-slate-200 text-slate-700 font-bold rounded text-[9px] uppercase tracking-wider flex items-center gap-1 transition-all cursor-pointer"
+                                                            title="Cetak Nota Cicilan Terakhir (dengan info kekurangan/sisa cicilan)"
+                                                          >
+                                                            <Printer size={9} className="text-indigo-600" />
+                                                            Cetak Nota
+                                                          </button>
+                                                        )}
                                                         {bill.allowInstallment && (
                                                           <button
                                                             type="button"
@@ -10970,6 +11022,44 @@ export default function AdminPanel({
                                           className={reconcilingBillId === bill.id ? "animate-spin" : ""}
                                         />
                                         <span>{reconcilingBillId === bill.id ? "Mengecek..." : "Cek"}</span>
+                                      </button>
+                                    )}
+                                    {Number(bill.paidAmount || 0) > 0 && s && (
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          const billPaidAmt = Math.max(0, Number(bill.paidAmount || 0));
+                                          const lastInst = Array.isArray(bill.installments) && bill.installments.length > 0
+                                            ? bill.installments[bill.installments.length - 1]
+                                            : null;
+                                          const totalBillAmt = Math.max(0, Number(bill.amount || 0));
+                                          const remAfter = Math.max(0, totalBillAmt - billPaidAmt);
+                                          const instNum = Array.isArray(bill.installments) ? bill.installments.length : 1;
+                                          setReceiptToPrint({
+                                            type: "misc",
+                                            detail: {
+                                              ...bill,
+                                              billId: bill.id,
+                                              originalTitle: bill.title,
+                                              title: `Cicilan #${instNum} - ${bill.title}`,
+                                              amount: lastInst ? Number(lastInst.amount || billPaidAmt) : billPaidAmt,
+                                              billTotalAmount: totalBillAmt,
+                                              paidAmount: billPaidAmt,
+                                              remainingAmount: remAfter,
+                                              installmentNumber: instNum,
+                                              isInstallmentPayment: true,
+                                              paidAt: lastInst?.paidAt || bill.paidAt || new Date().toISOString(),
+                                              paymentMethod: lastInst?.paymentMethod || bill.paymentMethod || "Manual Teller (Sekolah)",
+                                            },
+                                            student: s,
+                                          });
+                                          setPrintId("print-receipt-section");
+                                        }}
+                                        className="px-2.5 py-1 bg-white hover:bg-slate-100 text-slate-700 border border-slate-200 hover:border-slate-300 font-bold rounded-lg text-[10px] transition-all cursor-pointer flex items-center gap-1"
+                                        title="Cetak Nota Cicilan Terakhir (dengan kekurangan/sisa cicilan)"
+                                      >
+                                        <Printer size={11} />
+                                        <span>Cetak Nota</span>
                                       </button>
                                     )}
                                     {bill.allowInstallment && (
@@ -22916,14 +23006,48 @@ export default function AdminPanel({
                               {inst.note ? ` • ${inst.note}` : ""}
                             </span>
                           </div>
-                          <button
-                            type="button"
-                            onClick={() => handleCancelSingleInstallment(liveBill.id, inst.id)}
-                            className="px-2 py-1 bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 rounded font-bold text-[10px] cursor-pointer shrink-0"
-                            title="Batalkan cicilan ini"
-                          >
-                            Batal
-                          </button>
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            {targetStudent && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const isPartial = liveBill.status !== "paid" && remAmt > 0;
+                                  setReceiptToPrint({
+                                    type: "misc",
+                                    detail: {
+                                      ...liveBill,
+                                      id: inst.id || liveBill.id,
+                                      billId: liveBill.id,
+                                      originalTitle: liveBill.title,
+                                      title: isPartial ? `Cicilan #${idx + 1} - ${liveBill.title}` : `${liveBill.title} (Cicilan #${idx + 1})`,
+                                      amount: Number(inst.amount || 0),
+                                      billTotalAmount: totalAmt,
+                                      paidAmount: paidAmt,
+                                      remainingAmount: remAmt,
+                                      installmentNumber: idx + 1,
+                                      isInstallmentPayment: true,
+                                      paidAt: inst.paidAt || liveBill.paidAt || new Date().toISOString(),
+                                      paymentMethod: inst.paymentMethod || liveBill.paymentMethod || "Manual Teller (Sekolah)",
+                                    },
+                                    student: targetStudent,
+                                  });
+                                  setPrintId("print-receipt-section");
+                                }}
+                                className="px-2 py-1 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 rounded font-bold text-[10px] cursor-pointer flex items-center gap-1"
+                                title="Cetak Nota Cicilan Ini"
+                              >
+                                <Printer size={10} /> Nota
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => handleCancelSingleInstallment(liveBill.id, inst.id)}
+                              className="px-2 py-1 bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 rounded font-bold text-[10px] cursor-pointer shrink-0"
+                              title="Batalkan cicilan ini"
+                            >
+                              Batal
+                            </button>
+                          </div>
                         </div>
                       ))}
                     </div>
@@ -23085,6 +23209,56 @@ export default function AdminPanel({
                   return receiptEntries.map((entryReceipt, entryIdx) => {
                     const isLastEntry = entryIdx === receiptEntries.length - 1;
                     const isMultiEntry = receiptEntries.length > 1;
+                    const miscInstallmentInfo = (() => {
+                      if (entryReceipt.type !== "misc") return null;
+                      const det = entryReceipt.detail || {};
+                      const studentMiscList = miscBillsByStudentId.get(entryReceipt.student.id) || [];
+                      const liveBill = studentMiscList.find(
+                        (b) => b.id === det.billId || b.id === det.id
+                      );
+                      const billTotalAmount = Math.max(
+                        0,
+                        Number(det.billTotalAmount ?? liveBill?.amount ?? det.amount ?? 0)
+                      );
+                      const paidAmount =
+                        typeof det.paidAmount === "number"
+                          ? Math.max(0, Number(det.paidAmount))
+                          : Math.max(
+                              0,
+                              Number(
+                                liveBill?.paidAmount ??
+                                  (det.status === "paid" ? billTotalAmount : 0)
+                              )
+                            );
+                      const remainingAmount =
+                        typeof det.remainingAmount === "number"
+                          ? Math.max(0, Number(det.remainingAmount))
+                          : det.status === "paid"
+                            ? 0
+                            : Math.max(0, billTotalAmount - paidAmount);
+                      const isInstallment = Boolean(
+                        det.isInstallmentPayment ||
+                          det.allowInstallment ||
+                          liveBill?.allowInstallment ||
+                          remainingAmount > 0 ||
+                          (Array.isArray(det.installments) && det.installments.length > 0) ||
+                          (Array.isArray(liveBill?.installments) && liveBill.installments.length > 0)
+                      );
+                      const isFullyPaid = det.status === "paid" || remainingAmount <= 0;
+                      const installmentNumber = Number(
+                        det.installmentNumber ||
+                          (Array.isArray(det.installments) ? det.installments.length : 0) ||
+                          (Array.isArray(liveBill?.installments) ? liveBill.installments.length : 0)
+                      );
+                      return {
+                        billTotalAmount,
+                        paidAmount,
+                        remainingAmount,
+                        isInstallment,
+                        isFullyPaid,
+                        installmentNumber,
+                      };
+                    })();
 
                     return (
                       <div
@@ -23274,9 +23448,27 @@ export default function AdminPanel({
                                     ) : entryReceipt.type === "misc" ? (
                                       <>
                                         <span>{entryReceipt.detail.title}</span>
-                                        <p className="text-[7.5px] text-slate-650 normal-case">
-                                          Status: LUNAS (PAID)
-                                        </p>
+                                        {miscInstallmentInfo?.isInstallment && !miscInstallmentInfo.isFullyPaid ? (
+                                          <div className="text-[7.5px] text-slate-700 normal-case font-normal mt-0.5 space-y-0.5">
+                                            <p className="font-bold text-slate-900">
+                                              Status: CICILAN{miscInstallmentInfo.installmentNumber > 0 ? ` KE-${miscInstallmentInfo.installmentNumber}` : ""}
+                                            </p>
+                                            <p>Total Tagihan: Rp {miscInstallmentInfo.billTotalAmount.toLocaleString("id-ID")}</p>
+                                            <p>Total Terbayar: Rp {miscInstallmentInfo.paidAmount.toLocaleString("id-ID")}</p>
+                                            <p className="font-bold text-slate-900">
+                                              Kekurangan/Sisa: Rp {miscInstallmentInfo.remainingAmount.toLocaleString("id-ID")}
+                                            </p>
+                                          </div>
+                                        ) : miscInstallmentInfo?.isInstallment ? (
+                                          <div className="text-[7.5px] text-slate-700 normal-case font-normal mt-0.5 space-y-0.5">
+                                            <p className="font-bold">Status: LUNAS (PELUNASAN CICILAN)</p>
+                                            <p>Total: Rp {miscInstallmentInfo.billTotalAmount.toLocaleString("id-ID")} | Sisa: Rp 0</p>
+                                          </div>
+                                        ) : (
+                                          <p className="text-[7.5px] text-slate-650 normal-case">
+                                            Status: LUNAS (PAID)
+                                          </p>
+                                        )}
                                       </>
                                     ) : (
                                       <>
@@ -23356,24 +23548,45 @@ export default function AdminPanel({
                         ) : (
                           /* STANDARD RECEIPT LAYOUT (PER STUDENT) */
                           <div className="bg-white text-slate-900 p-6 rounded-lg font-sans border border-slate-200 flex flex-col gap-5 text-[11px] leading-relaxed relative">
-                            {/* Paid Status Watermark Badge on the Receipt itself */}
+                            {/* Paid / Installment Status Watermark Badge on the Receipt itself */}
                             {((entryReceipt.type === "spp" &&
                               entryReceipt.detail.status === "paid") ||
                               (entryReceipt.type === "consolidated" &&
                                 entryReceipt.detail.status !== "unpaid") ||
                               (entryReceipt.type === "misc" &&
-                                entryReceipt.detail.status === "paid") ||
+                                (entryReceipt.detail.status === "paid" ||
+                                  miscInstallmentInfo?.isInstallment)) ||
                               (entryReceipt.type === "savings" &&
                                 (entryReceipt.detail.status === "success" ||
                                   !entryReceipt.detail.status ||
                                   entryReceipt.detail.status === "completed"))) && (
-                              <div className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 rotate-12 border-4 border-dashed border-emerald-500/15 rounded-2xl px-6 py-2 pointer-events-none select-none z-0">
-                                <span className="font-sans font-black tracking-widest text-[36px] uppercase text-emerald-500/15">
-                                  {entryReceipt.type === "consolidated" || entryReceipt.type === "misc"
-                                    ? "LUNAS"
-                                    : entryReceipt.type === "spp"
+                              <div
+                                className={`absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 rotate-12 border-4 border-dashed rounded-2xl px-6 py-2 pointer-events-none select-none z-0 ${
+                                  entryReceipt.type === "misc" &&
+                                  miscInstallmentInfo?.isInstallment &&
+                                  !miscInstallmentInfo.isFullyPaid
+                                    ? "border-amber-500/20"
+                                    : "border-emerald-500/15"
+                                }`}
+                              >
+                                <span
+                                  className={`font-sans font-black tracking-widest text-[36px] uppercase ${
+                                    entryReceipt.type === "misc" &&
+                                    miscInstallmentInfo?.isInstallment &&
+                                    !miscInstallmentInfo.isFullyPaid
+                                      ? "text-amber-500/20"
+                                      : "text-emerald-500/15"
+                                  }`}
+                                >
+                                  {entryReceipt.type === "misc" &&
+                                  miscInstallmentInfo?.isInstallment &&
+                                  !miscInstallmentInfo.isFullyPaid
+                                    ? "CICILAN"
+                                    : entryReceipt.type === "consolidated" || entryReceipt.type === "misc"
                                       ? "LUNAS"
-                                      : "SUKSES"}
+                                      : entryReceipt.type === "spp"
+                                        ? "LUNAS"
+                                        : "SUKSES"}
                                 </span>
                               </div>
                             )}
@@ -23541,10 +23754,47 @@ export default function AdminPanel({
                                             {entryReceipt.detail.title}
                                           </span>
                                           <span className="text-[9px] text-slate-500 font-medium leading-none mt-1">
-                                            Pembayaran Iuran Lain-lain &bull; Metode:{" "}
+                                            {miscInstallmentInfo?.isInstallment && !miscInstallmentInfo.isFullyPaid
+                                              ? `Pembayaran Cicilan Iuran Lain-lain`
+                                              : `Pembayaran Iuran Lain-lain`}{" "}
+                                            &bull; Metode:{" "}
                                             {entryReceipt.detail.paymentMethod?.toUpperCase() ||
                                               "CASH / MANUALLY ENTERED"}
                                           </span>
+                                          {miscInstallmentInfo?.isInstallment && (
+                                            <div
+                                              className={`mt-1.5 px-2.5 py-1.5 rounded-lg border text-[9.5px] font-mono flex flex-wrap items-center gap-x-3 gap-y-0.5 ${
+                                                miscInstallmentInfo.isFullyPaid
+                                                  ? "bg-emerald-50/80 border-emerald-200 text-emerald-800"
+                                                  : "bg-amber-50/90 border-amber-200 text-slate-800"
+                                              }`}
+                                            >
+                                              <span>
+                                                Total Tagihan:{" "}
+                                                <strong>Rp {miscInstallmentInfo.billTotalAmount.toLocaleString("id-ID")}</strong>
+                                              </span>
+                                              <span>
+                                                Total Terbayar:{" "}
+                                                <strong className="text-emerald-700">
+                                                  Rp {miscInstallmentInfo.paidAmount.toLocaleString("id-ID")}
+                                                </strong>
+                                              </span>
+                                              <span>
+                                                Kekurangan/Sisa:{" "}
+                                                <strong
+                                                  className={
+                                                    miscInstallmentInfo.remainingAmount > 0
+                                                      ? "text-rose-600 font-extrabold"
+                                                      : "text-emerald-700 font-extrabold"
+                                                  }
+                                                >
+                                                  {miscInstallmentInfo.remainingAmount > 0
+                                                    ? `Rp ${miscInstallmentInfo.remainingAmount.toLocaleString("id-ID")}`
+                                                    : "Rp 0 (LUNAS)"}
+                                                </strong>
+                                              </span>
+                                            </div>
+                                          )}
                                         </>
                                       ) : (
                                         <>
@@ -23646,13 +23896,14 @@ export default function AdminPanel({
                                   </span>
                                 </div>
 
-                                {/* Signature and Stamp layer for paid/completed receipts */}
+                                {/* Signature and Stamp layer for paid/completed/installment receipts */}
                                 {((entryReceipt.type === "spp" &&
                                   entryReceipt.detail.status === "paid") ||
                                   (entryReceipt.type === "consolidated" &&
                                     entryReceipt.detail.status !== "unpaid") ||
                                   (entryReceipt.type === "misc" &&
-                                    entryReceipt.detail.status === "paid") ||
+                                    (entryReceipt.detail.status === "paid" ||
+                                      miscInstallmentInfo?.isInstallment)) ||
                                   (entryReceipt.type === "savings" &&
                                     (entryReceipt.detail.status === "success" ||
                                       !entryReceipt.detail.status ||

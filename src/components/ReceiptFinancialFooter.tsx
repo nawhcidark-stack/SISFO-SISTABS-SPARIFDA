@@ -2,6 +2,16 @@ import React, { useState, useEffect, useMemo } from 'react';
 import QRCode from 'qrcode';
 import { Student, SppBill, MiscBill, SavingsTransaction } from '../types';
 
+export interface UnpaidMiscItemSummary {
+  id: string;
+  title: string;
+  totalAmount: number;
+  paidAmount: number;
+  remainingAmount: number;
+  isInstallment: boolean;
+  installmentCount: number;
+}
+
 export interface StudentFinancialSummary {
   paidMonthsText: string;
   paidMonthsCount: number;
@@ -9,6 +19,7 @@ export interface StudentFinancialSummary {
   totalOutstandingMisc: number;
   unpaidMiscCount: number;
   unpaidMiscTitles: string;
+  unpaidMiscItems: UnpaidMiscItemSummary[];
   studentNis: string;
 }
 
@@ -302,18 +313,23 @@ export function getStudentFinancialSummary({
     }
   }
 
-  // Jika objek student pada kuitansi membawa saldo tabungan lebih tinggi (setelah mutasi/setoran), pakai yang tertinggi
-  const directReceiptStudentBal =
-    currentReceipt?.detail?.student?.savingsBalance ??
-    (currentReceipt as any)?.student?.savingsBalance;
-  if (typeof directReceiptStudentBal === 'number' && directReceiptStudentBal > endingSavingsBalance) {
-    endingSavingsBalance = directReceiptStudentBal;
-  }
-  if (typeof student?.savingsBalance === 'number' && student.savingsBalance > endingSavingsBalance) {
-    endingSavingsBalance = student.savingsBalance;
+  // Jika kuitansi membawa saldo tabungan akhir eksplisit (misal setelah Potong Tabungan), gunakan nilai tersebut
+  if (typeof currentReceipt?.detail?.studentSavingsAfter === 'number') {
+    endingSavingsBalance = currentReceipt.detail.studentSavingsAfter;
+  } else {
+    // Jika objek student pada kuitansi membawa saldo tabungan lebih tinggi (setelah mutasi/setoran), pakai yang tertinggi
+    const directReceiptStudentBal =
+      currentReceipt?.detail?.student?.savingsBalance ??
+      (currentReceipt as any)?.student?.savingsBalance;
+    if (typeof directReceiptStudentBal === 'number' && directReceiptStudentBal > endingSavingsBalance) {
+      endingSavingsBalance = directReceiptStudentBal;
+    }
+    if (typeof student?.savingsBalance === 'number' && student.savingsBalance > endingSavingsBalance) {
+      endingSavingsBalance = student.savingsBalance;
+    }
   }
 
-  // 3. Tunggakan lain-lain belum terbayar
+  // 3. Tunggakan lain-lain & kekurangan/sisa cicilan belum terbayar
   const studentMisc = (miscBills || []).filter(
     (b) =>
       studentIds.has(String(b.studentId)) ||
@@ -323,57 +339,173 @@ export function getStudentFinancialSummary({
       (matchedStudent?.nis && String(b.studentId) === String(matchedStudent.nis))
   );
 
-  // Filter tagihan yang benar-benar BELUM terbayar (unpaid)
-  const unpaidMisc = studentMisc.filter((b) => {
-    // A. Jika status sudah 'paid' atau memiliki catatan paidAt, maka tagihan ini sudah lunas
-    if (b.status === 'paid' || !!b.paidAt) {
-      return false;
-    }
+  const unpaidMiscItems: UnpaidMiscItemSummary[] = [];
+  const processedBillIds = new Set<string>();
 
-    // B. Jika tagihan ini adalah yang sedang dibayar pada kuitansi misc yang sedang dicetak
-    if (
+  studentMisc.forEach((b) => {
+    const billIdStr = String(b.id);
+    const baseTotal = Math.max(0, Number(b.amount) || 0);
+    const basePaid = Math.max(0, Number(b.paidAmount) || 0);
+    const baseInstallmentCount = Array.isArray(b.installments) ? b.installments.length : (basePaid > 0 ? 1 : 0);
+
+    // Cek apakah tagihan ini sedang dibayar pada kuitansi misc yang sedang dicetak
+    const isMatchedCurrentMisc =
       currentReceipt?.type === 'misc' &&
-      (currentReceipt.detail?.id === b.id ||
-        currentReceipt.detail?.billId === b.id ||
+      (String(currentReceipt.detail?.billId || '') === billIdStr ||
+        String(currentReceipt.detail?.id || '') === billIdStr ||
+        (currentReceipt.detail?.originalTitle &&
+          b.title &&
+          String(currentReceipt.detail.originalTitle).toLowerCase().trim() === b.title.toLowerCase().trim()) ||
         (currentReceipt.detail?.title &&
           b.title &&
-          currentReceipt.detail.title.toLowerCase().trim() === b.title.toLowerCase().trim() &&
-          currentReceipt.detail.amount === b.amount))
-    ) {
-      return false; // Tagihan ini lunas pada nota saat ini
+          String(currentReceipt.detail.title).toLowerCase().trim() === b.title.toLowerCase().trim() &&
+          Number(currentReceipt.detail.amount) === baseTotal));
+
+    if (isMatchedCurrentMisc) {
+      processedBillIds.add(billIdStr);
+      const det = currentReceipt!.detail || {};
+      const totalAmt = Math.max(0, Number(det.billTotalAmount ?? baseTotal) || 0);
+
+      if (typeof det.remainingAmount === 'number') {
+        const rem = Math.max(0, Number(det.remainingAmount));
+        if (rem > 0) {
+          const paidNow = Math.max(0, Number(det.paidAmount ?? (totalAmt - rem)));
+          unpaidMiscItems.push({
+            id: billIdStr,
+            title: String(det.originalTitle || b.title || det.title || 'Tagihan Lain-lain'),
+            totalAmount: totalAmt,
+            paidAmount: paidNow,
+            remainingAmount: rem,
+            isInstallment: Boolean(det.isInstallmentPayment || det.allowInstallment || b.allowInstallment || paidNow > 0),
+            installmentCount: Number(det.installmentNumber || (Array.isArray(det.installments) ? det.installments.length : 0) || baseInstallmentCount),
+          });
+        }
+        return;
+      }
+
+      if (det.status === 'paid') {
+        return; // Lunas penuh
+      }
+
+      if (b.allowInstallment || det.allowInstallment || det.isInstallmentPayment) {
+        const paidNow = Math.max(basePaid, Number(det.paidAmount || 0));
+        const rem = Math.max(0, totalAmt - paidNow);
+        if (rem > 0) {
+          unpaidMiscItems.push({
+            id: billIdStr,
+            title: String(det.originalTitle || b.title || det.title || 'Tagihan Lain-lain'),
+            totalAmount: totalAmt,
+            paidAmount: paidNow,
+            remainingAmount: rem,
+            isInstallment: true,
+            installmentCount: Number(det.installmentNumber || (Array.isArray(det.installments) ? det.installments.length : 0) || baseInstallmentCount),
+          });
+        }
+        return;
+      }
+
+      // Tagihan non-cicilan yang sedang dicetak kuitansinya dianggap lunas pada nota saat ini
+      return;
     }
 
-    // C. Jika tagihan ini termasuk dalam daftar item kuitansi konsolidasi (keranjang)
+    // Cek apakah tagihan ini termasuk dalam daftar item kuitansi konsolidasi (keranjang)
     if (currentReceipt?.type === 'consolidated' && Array.isArray(currentReceipt.detail?.items)) {
-      if (
-        currentReceipt.detail.items.some(
-          (it: any) =>
-            it.billId === b.id ||
-            it.id === b.id ||
-            (it.title &&
-              b.title &&
-              String(it.title).toLowerCase().trim() === b.title.toLowerCase().trim() &&
-              it.amount === b.amount)
-        )
-      ) {
-        return false; // Tagihan ini lunas pada nota konsolidasi saat ini
+      const matchedItem = currentReceipt.detail.items.find(
+        (it: any) =>
+          String(it.billId || '') === billIdStr ||
+          String(it.id || '') === billIdStr ||
+          (it.title &&
+            b.title &&
+            String(it.title).toLowerCase().trim() === b.title.toLowerCase().trim() &&
+            Number(it.amount) === baseTotal)
+      );
+      if (matchedItem) {
+        processedBillIds.add(billIdStr);
+        if (typeof matchedItem.remainingAmount === 'number' && matchedItem.remainingAmount > 0) {
+          const rem = Math.max(0, Number(matchedItem.remainingAmount));
+          const totalAmt = Math.max(0, Number(matchedItem.billTotalAmount ?? baseTotal));
+          unpaidMiscItems.push({
+            id: billIdStr,
+            title: b.title || String(matchedItem.title || matchedItem.name || 'Tagihan Lain-lain'),
+            totalAmount: totalAmt,
+            paidAmount: Math.max(0, totalAmt - rem),
+            remainingAmount: rem,
+            isInstallment: true,
+            installmentCount: baseInstallmentCount,
+          });
+        }
+        return;
       }
     }
 
-    // Masih berstatus belum lunas / tunggakan aktif
-    return true;
+    // Status 'paid' berarti lunas penuh
+    if (b.status === 'paid') {
+      return;
+    }
+
+    // Tagihan non-cicilan yang memiliki paidAt dan tidak punya sisa dianggap lunas
+    const remainingAmt = Math.max(0, baseTotal - basePaid);
+    if (remainingAmt <= 0) {
+      return;
+    }
+    if (!b.allowInstallment && !!b.paidAt && basePaid === 0) {
+      return;
+    }
+
+    processedBillIds.add(billIdStr);
+    unpaidMiscItems.push({
+      id: billIdStr,
+      title: b.title || 'Tagihan Lain-lain',
+      totalAmount: baseTotal,
+      paidAmount: basePaid,
+      remainingAmount: remainingAmt,
+      isInstallment: Boolean(b.allowInstallment || basePaid > 0 || baseInstallmentCount > 0),
+      installmentCount: baseInstallmentCount,
+    });
   });
 
-  const totalOutstandingMisc = unpaidMisc.reduce((sum, b) => sum + (Number(b.amount) || 0), 0);
-  const unpaidMiscTitles = unpaidMisc.map((b) => b.title).filter(Boolean).join(', ');
+  // Fallback: jika kuitansi cicilan saat ini memiliki sisa namun bill belum masuk list studentMisc (mis. state belum refresh)
+  if (
+    currentReceipt?.type === 'misc' &&
+    typeof currentReceipt.detail?.remainingAmount === 'number' &&
+    currentReceipt.detail.remainingAmount > 0
+  ) {
+    const det = currentReceipt.detail;
+    const detBillId = String(det.billId || det.id || 'current-misc');
+    if (!processedBillIds.has(detBillId)) {
+      const rem = Math.max(0, Number(det.remainingAmount));
+      const totalAmt = Math.max(rem, Number(det.billTotalAmount ?? (Number(det.paidAmount || 0) + rem)));
+      const paidNow = Math.max(0, Number(det.paidAmount ?? (totalAmt - rem)));
+      unpaidMiscItems.push({
+        id: detBillId,
+        title: String(det.originalTitle || det.title || 'Tagihan Lain-lain'),
+        totalAmount: totalAmt,
+        paidAmount: paidNow,
+        remainingAmount: rem,
+        isInstallment: true,
+        installmentCount: Number(det.installmentNumber || (Array.isArray(det.installments) ? det.installments.length : 1)),
+      });
+    }
+  }
+
+  const totalOutstandingMisc = unpaidMiscItems.reduce((sum, item) => sum + item.remainingAmount, 0);
+  const unpaidMiscTitles = unpaidMiscItems
+    .map((item) =>
+      item.paidAmount > 0
+        ? `${item.title} (Sisa/Kurang: Rp ${item.remainingAmount.toLocaleString('id-ID')})`
+        : item.title
+    )
+    .filter(Boolean)
+    .join(', ');
 
   return {
     paidMonthsText,
     paidMonthsCount: paidMonthStrings.length,
     endingSavingsBalance,
     totalOutstandingMisc,
-    unpaidMiscCount: unpaidMisc.length,
+    unpaidMiscCount: unpaidMiscItems.length,
     unpaidMiscTitles,
+    unpaidMiscItems,
     studentNis: String(student?.nis || matchedStudent?.nis || ''),
   };
 }
@@ -480,15 +612,36 @@ export default function ReceiptFinancialFooter({
             </span>
           </div>
 
-          <div className="flex justify-between items-baseline pt-0.5 border-t border-dotted border-slate-300">
-            <span className="font-bold uppercase text-[7.5px] text-slate-700">
-              3. Tunggakan Lain:
-            </span>
-            <span className="font-mono font-bold text-[8.5px]">
-              {summary.totalOutstandingMisc === 0
-                ? 'Rp 0 (Nihil / Lunas)'
-                : `Rp ${summary.totalOutstandingMisc.toLocaleString('id-ID')}`}
-            </span>
+          <div className="flex flex-col gap-0.5 pt-0.5 border-t border-dotted border-slate-300">
+            <div className="flex justify-between items-baseline">
+              <span className="font-bold uppercase text-[7.5px] text-slate-700">
+                3. Tunggakan Lain:
+              </span>
+              <span className="font-mono font-bold text-[8.5px]">
+                {summary.totalOutstandingMisc === 0
+                  ? 'Rp 0 (Nihil / Lunas)'
+                  : `Rp ${summary.totalOutstandingMisc.toLocaleString('id-ID')}`}
+              </span>
+            </div>
+            {summary.unpaidMiscItems.length > 0 && (
+              <div className="pl-1.5 flex flex-col gap-0.5 text-[7.5px] text-slate-800">
+                {summary.unpaidMiscItems.map((item) => (
+                  <div key={item.id} className="leading-tight">
+                    <div className="flex justify-between gap-1">
+                      <span className="truncate font-semibold">- {item.title}</span>
+                      <span className="font-mono font-bold shrink-0">
+                        {item.paidAmount > 0 ? 'Sisa ' : ''}Rp {item.remainingAmount.toLocaleString('id-ID')}
+                      </span>
+                    </div>
+                    {item.paidAmount > 0 && (
+                      <div className="pl-2 text-[7px] text-slate-600 font-mono">
+                        Terbayar Rp {item.paidAmount.toLocaleString('id-ID')} / Rp {item.totalAmount.toLocaleString('id-ID')}
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
         </div>
 
@@ -537,17 +690,40 @@ export default function ReceiptFinancialFooter({
           <div className="grid grid-cols-[145px_10px_1fr] text-[10.5px] items-baseline leading-relaxed">
             <span className="text-slate-600 font-medium">3. Tunggakan Lain-lain</span>
             <span className="text-slate-400 font-bold">:</span>
-            <span
-              className={`font-bold font-mono ${
-                summary.totalOutstandingMisc > 0 ? 'text-rose-600' : 'text-slate-800'
-              }`}
-            >
-              {summary.totalOutstandingMisc === 0
-                ? 'Rp 0,00 (Nihil / Lunas)'
-                : `Rp ${summary.totalOutstandingMisc.toLocaleString('id-ID')},00${
-                    summary.unpaidMiscTitles ? ` (${summary.unpaidMiscTitles})` : ''
-                  }`}
-            </span>
+            <div className="flex flex-col gap-1">
+              <span
+                className={`font-bold font-mono ${
+                  summary.totalOutstandingMisc > 0 ? 'text-rose-600' : 'text-slate-800'
+                }`}
+              >
+                {summary.totalOutstandingMisc === 0
+                  ? 'Rp 0,00 (Nihil / Lunas)'
+                  : `Rp ${summary.totalOutstandingMisc.toLocaleString('id-ID')},00`}
+              </span>
+              {summary.unpaidMiscItems.length > 0 && (
+                <div className="flex flex-col gap-0.5 text-[9.5px] leading-snug">
+                  {summary.unpaidMiscItems.map((item) => (
+                    <div key={item.id} className="text-slate-700">
+                      <span className="font-semibold">&bull; {item.title}:</span>{' '}
+                      {item.paidAmount > 0 ? (
+                        <>
+                          <span className="font-mono font-bold text-rose-600">
+                            Kekurangan/Sisa Cicilan Rp {item.remainingAmount.toLocaleString('id-ID')},00
+                          </span>{' '}
+                          <span className="text-[9px] text-slate-500 font-mono">
+                            (Terbayar Rp {item.paidAmount.toLocaleString('id-ID')} dari Rp {item.totalAmount.toLocaleString('id-ID')})
+                          </span>
+                        </>
+                      ) : (
+                        <span className="font-mono font-semibold text-rose-600">
+                          Rp {item.remainingAmount.toLocaleString('id-ID')},00
+                        </span>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
           </div>
         </div>
 

@@ -1293,7 +1293,14 @@ export default function StudentPanel({
       itemSubtitle = `Bulan periodik: ${detail.month} ${detail.year} • Metode: ${detail.paymentMethod?.toUpperCase() || 'ONLINE/MANUAL'}`;
     } else if (type === 'misc') {
       itemTitle = detail.title || "Pembayaran Tagihan Lainnya";
-      itemSubtitle = `Kategori: ${detail.category || 'Biaya Sekolah'} • Metode: ${detail.paymentMethod?.toUpperCase() || 'MANUAL'}`;
+      const billTotal = Math.max(0, Number(detail.billTotalAmount ?? detail.amount ?? 0));
+      const paidAmt = typeof detail.paidAmount === 'number' ? Math.max(0, Number(detail.paidAmount)) : (detail.status === 'paid' ? billTotal : 0);
+      const remAmt = typeof detail.remainingAmount === 'number' ? Math.max(0, Number(detail.remainingAmount)) : (detail.status === 'paid' ? 0 : Math.max(0, billTotal - paidAmt));
+      const isInst = Boolean(detail.isInstallmentPayment || detail.allowInstallment || remAmt > 0 || (Array.isArray(detail.installments) && detail.installments.length > 0));
+      const instLine = isInst
+        ? ` • Total Tagihan: Rp ${billTotal.toLocaleString('id-ID')} • Terbayar: Rp ${paidAmt.toLocaleString('id-ID')} • Kekurangan/Sisa: ${remAmt > 0 ? `Rp ${remAmt.toLocaleString('id-ID')}` : 'Rp 0 (LUNAS)'}`
+        : '';
+      itemSubtitle = `Kategori: ${detail.category || 'Biaya Sekolah'} • Metode: ${detail.paymentMethod?.toUpperCase() || 'MANUAL'}${instLine}`;
     } else {
       itemTitle = "Mutasi Keuangan Rekening Tabungan";
       itemSubtitle = `${detail.type === 'deposit' ? 'Penyetoran Saldo Tunai' : 'Penarikan Saldo Tunai'} • Memo: "${detail.notes || 'Transaksi Teller Tabungan'}"`;
@@ -1633,7 +1640,8 @@ export default function StudentPanel({
               <strong>2. Saldo Akhir Tabungan:</strong> <span style="font-family: monospace; color: #059669; font-weight: 700;">Rp ${finSummary.endingSavingsBalance.toLocaleString('id-ID')},00</span>
             </div>
             <div style="font-size: 11px; color: #475569;">
-              <strong>3. Tunggakan Lain-lain:</strong> <span style="font-family: monospace; color: ${finSummary.totalOutstandingMisc > 0 ? '#dc2626' : '#334155'}; font-weight: 700;">${finSummary.totalOutstandingMisc === 0 ? 'Rp 0,00 (Nihil / Lunas)' : 'Rp ' + finSummary.totalOutstandingMisc.toLocaleString('id-ID') + ',00' + (finSummary.unpaidMiscTitles ? ' (' + finSummary.unpaidMiscTitles + ')' : '')}</span>
+              <strong>3. Tunggakan Lain-lain:</strong> <span style="font-family: monospace; color: ${finSummary.totalOutstandingMisc > 0 ? '#dc2626' : '#334155'}; font-weight: 700;">${finSummary.totalOutstandingMisc === 0 ? 'Rp 0,00 (Nihil / Lunas)' : 'Rp ' + finSummary.totalOutstandingMisc.toLocaleString('id-ID') + ',00'}</span>
+              ${finSummary.unpaidMiscItems.length > 0 ? `<div style="margin-top: 4px; padding-left: 10px; font-size: 10px; color: #334155;">${finSummary.unpaidMiscItems.map((it) => it.paidAmount > 0 ? `<div style="margin-bottom: 2px;">&bull; <strong>${it.title}:</strong> <span style="font-family: monospace; color: #dc2626; font-weight: 700;">Kekurangan/Sisa Cicilan Rp ${it.remainingAmount.toLocaleString('id-ID')},00</span> <span style="color: #64748b; font-family: monospace;">(Terbayar Rp ${it.paidAmount.toLocaleString('id-ID')} dari Rp ${it.totalAmount.toLocaleString('id-ID')})</span></div>` : `<div style="margin-bottom: 2px;">&bull; <strong>${it.title}:</strong> <span style="font-family: monospace; color: #dc2626; font-weight: 600;">Rp ${it.remainingAmount.toLocaleString('id-ID')},00</span></div>`).join('')}</div>` : ''}
             </div>
           </td>
           <td style="width: 100px; text-align: center; vertical-align: middle; border-left: 1px solid #e2e8f0; padding-left: 12px;">
@@ -3859,11 +3867,44 @@ export default function StudentPanel({
                                         </span>
                                         <div className="space-y-1">
                                           {bill.installments.map((inst, idx) => (
-                                            <div key={inst.id || idx} className="flex items-center justify-between text-[10px] bg-white/80 px-2 py-1 rounded border border-indigo-100">
+                                            <div key={inst.id || idx} className="flex items-center justify-between gap-2 text-[10px] bg-white/80 px-2 py-1 rounded border border-indigo-100">
                                               <span className="text-slate-600">
                                                 Cicilan #{idx + 1} • {new Date(inst.paidAt).toLocaleDateString('id-ID', { day: 'numeric', month: 'short', year: 'numeric' })} ({inst.paymentMethod})
                                               </span>
-                                              <span className="font-mono font-bold text-emerald-700">Rp {Number(inst.amount || 0).toLocaleString('id-ID')}</span>
+                                              <div className="flex items-center gap-1.5 shrink-0">
+                                                <span className="font-mono font-bold text-emerald-700">Rp {Number(inst.amount || 0).toLocaleString('id-ID')}</span>
+                                                <button
+                                                  type="button"
+                                                  onClick={() => {
+                                                    const totalBillAmt = Math.max(0, Number(bill.amount || 0));
+                                                    const paidTotal = Math.max(0, Number(bill.paidAmount || 0));
+                                                    const remAfter = Math.max(0, totalBillAmt - paidTotal);
+                                                    setReceiptToPrint({
+                                                      type: 'misc',
+                                                      detail: {
+                                                        ...bill,
+                                                        id: inst.id || bill.id,
+                                                        billId: bill.id,
+                                                        originalTitle: bill.title,
+                                                        title: remAfter > 0 ? `Cicilan #${idx + 1} - ${bill.title}` : bill.title,
+                                                        amount: Number(inst.amount || 0),
+                                                        billTotalAmount: totalBillAmt,
+                                                        paidAmount: paidTotal,
+                                                        remainingAmount: remAfter,
+                                                        installmentNumber: idx + 1,
+                                                        isInstallmentPayment: true,
+                                                        paidAt: inst.paidAt || bill.paidAt || new Date().toISOString(),
+                                                        paymentMethod: inst.paymentMethod || bill.paymentMethod || 'MANUAL',
+                                                      },
+                                                      student: currentStudent,
+                                                    });
+                                                  }}
+                                                  className="px-1.5 py-0.5 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 rounded font-bold text-[9px] cursor-pointer flex items-center gap-0.5"
+                                                  title="Cetak Nota Cicilan"
+                                                >
+                                                  <Printer size={9} /> Nota
+                                                </button>
+                                              </div>
                                             </div>
                                           ))}
                                         </div>
@@ -6842,9 +6883,11 @@ export default function StudentPanel({
                             ? (receiptToPrint.detail.paidAt
                                 ? new Date(receiptToPrint.detail.paidAt).toLocaleDateString('id-ID', {day: 'numeric', month: 'short', year: 'numeric'})
                                 : (receiptToPrint.detail.status === 'paid' ? new Date().toLocaleDateString('id-ID', {day: 'numeric', month: 'short', year: 'numeric'}) : 'Belum Lunas'))
-                            : (receiptToPrint.detail.createdAt
-                                ? new Date(receiptToPrint.detail.createdAt).toLocaleDateString('id-ID', {day: 'numeric', month: 'short', year: 'numeric'})
-                                : new Date().toLocaleDateString('id-ID', {day: 'numeric', month: 'short', year: 'numeric'}))}
+                            : receiptToPrint.type === 'misc'
+                              ? new Date(receiptToPrint.detail.paidAt || receiptToPrint.detail.createdAt || new Date().toISOString()).toLocaleDateString('id-ID', {day: 'numeric', month: 'short', year: 'numeric'})
+                              : (receiptToPrint.detail.createdAt
+                                  ? new Date(receiptToPrint.detail.createdAt).toLocaleDateString('id-ID', {day: 'numeric', month: 'short', year: 'numeric'})
+                                  : new Date().toLocaleDateString('id-ID', {day: 'numeric', month: 'short', year: 'numeric'}))}
                         </span>
                       </div>
                       <div className="flex justify-between">
@@ -6885,6 +6928,40 @@ export default function StudentPanel({
                             <span>Iuran SPP Bulanan</span>
                             <p className="text-[7.5px] text-slate-650 normal-case">Bulan: {receiptToPrint.detail.month} {receiptToPrint.detail.year}</p>
                           </>
+                        ) : receiptToPrint.type === 'misc' ? (
+                          (() => {
+                            const det = receiptToPrint.detail || {};
+                            const liveBill = miscBills.find((b) => b.id === det.billId || b.id === det.id);
+                            const billTotal = Math.max(0, Number(det.billTotalAmount ?? liveBill?.amount ?? det.amount ?? 0));
+                            const paidAmt = typeof det.paidAmount === 'number'
+                              ? Math.max(0, Number(det.paidAmount))
+                              : Math.max(0, Number(liveBill?.paidAmount ?? (det.status === 'paid' ? billTotal : 0)));
+                            const remAmt = typeof det.remainingAmount === 'number'
+                              ? Math.max(0, Number(det.remainingAmount))
+                              : (det.status === 'paid' ? 0 : Math.max(0, billTotal - paidAmt));
+                            const isInst = Boolean(det.isInstallmentPayment || det.allowInstallment || liveBill?.allowInstallment || remAmt > 0 || (Array.isArray(det.installments) && det.installments.length > 0));
+                            const instNum = Number(det.installmentNumber || (Array.isArray(det.installments) ? det.installments.length : 0) || (Array.isArray(liveBill?.installments) ? liveBill.installments.length : 0));
+                            return (
+                              <>
+                                <span>{det.title || 'Pembayaran Tagihan Lainnya'}</span>
+                                {isInst && remAmt > 0 ? (
+                                  <div className="text-[7.5px] text-slate-700 normal-case font-normal mt-0.5 space-y-0.5">
+                                    <p className="font-bold text-slate-900">Status: CICILAN{instNum > 0 ? ` KE-${instNum}` : ''}</p>
+                                    <p>Total Tagihan: Rp {billTotal.toLocaleString('id-ID')}</p>
+                                    <p>Total Terbayar: Rp {paidAmt.toLocaleString('id-ID')}</p>
+                                    <p className="font-bold text-slate-900">Kekurangan/Sisa: Rp {remAmt.toLocaleString('id-ID')}</p>
+                                  </div>
+                                ) : isInst ? (
+                                  <div className="text-[7.5px] text-slate-700 normal-case font-normal mt-0.5 space-y-0.5">
+                                    <p className="font-bold">Status: LUNAS (PELUNASAN CICILAN)</p>
+                                    <p>Total: Rp {billTotal.toLocaleString('id-ID')} | Sisa: Rp 0</p>
+                                  </div>
+                                ) : (
+                                  <p className="text-[7.5px] text-slate-650 normal-case">Status: LUNAS (PAID)</p>
+                                )}
+                              </>
+                            );
+                          })()
                         ) : (
                           <>
                             <span>Tabungan ({receiptToPrint.detail.type === 'deposit' ? 'Penyetoran' : 'Penarikan'})</span>
@@ -6937,15 +7014,19 @@ export default function StudentPanel({
               ) : (
                 /* STANDARD RECEIPT LAYOUT */
                 <>
-                  {/* Paid Status Watermark Badge on the Receipt itself */}
-                  {((receiptToPrint.type === 'spp' && receiptToPrint.detail.status === 'paid') || 
-                    (receiptToPrint.type === 'savings' && (receiptToPrint.detail.status === 'success' || !receiptToPrint.detail.status || receiptToPrint.detail.status === 'completed'))) && (
-                    <div className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 rotate-12 border-4 border-dashed border-emerald-500/15 rounded-2xl px-6 py-2 pointer-events-none select-none z-0">
-                      <span className="font-sans font-black tracking-widest text-[36px] uppercase text-emerald-500/15">
-                        {receiptToPrint.type === 'spp' ? 'LUNAS' : 'SUKSES'}
-                      </span>
-                    </div>
-                  )}
+                  {/* Paid / Installment Status Watermark Badge on the Receipt itself */}
+                  {((receiptToPrint.type === 'spp' && receiptToPrint.detail.status === 'paid') ||
+                    (receiptToPrint.type === 'misc' && (receiptToPrint.detail.status === 'paid' || receiptToPrint.detail.isInstallmentPayment || Number(receiptToPrint.detail.paidAmount || 0) > 0)) ||
+                    (receiptToPrint.type === 'savings' && (receiptToPrint.detail.status === 'success' || !receiptToPrint.detail.status || receiptToPrint.detail.status === 'completed'))) && (() => {
+                    const isMiscPartial = receiptToPrint.type === 'misc' && receiptToPrint.detail.status !== 'paid' && Number(receiptToPrint.detail.remainingAmount ?? 0) > 0;
+                    return (
+                      <div className={`absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 rotate-12 border-4 border-dashed rounded-2xl px-6 py-2 pointer-events-none select-none z-0 ${isMiscPartial ? 'border-amber-500/20' : 'border-emerald-500/15'}`}>
+                        <span className={`font-sans font-black tracking-widest text-[36px] uppercase ${isMiscPartial ? 'text-amber-500/20' : 'text-emerald-500/15'}`}>
+                          {isMiscPartial ? 'CICILAN' : receiptToPrint.type === 'spp' || receiptToPrint.type === 'misc' ? 'LUNAS' : 'SUKSES'}
+                        </span>
+                      </div>
+                    );
+                  })()}
 
                   {/* Receipt Header */}
                   {schoolIdentity?.letterhead ? (
@@ -7028,10 +7109,33 @@ export default function StudentPanel({
                             <span className="text-[9px] text-slate-500 font-medium leading-none mt-1">Bulan periodik: {receiptToPrint.detail.month} {receiptToPrint.detail.year} &bull; Metode: {receiptToPrint.detail.paymentMethod?.toUpperCase() || 'ONLINE/MANUAL'}</span>
                           </>
                         ) : receiptToPrint.type === 'misc' ? (
-                          <>
-                            <span className="font-bold text-slate-800 text-xs">{receiptToPrint.detail.title || 'Pembayaran Tagihan Lainnya'}</span>
-                            <span className="text-[9px] text-slate-500 font-medium leading-none mt-1">Kategori: {receiptToPrint.detail.category || 'Biaya Sekolah'} &bull; Metode: {receiptToPrint.detail.paymentMethod?.toUpperCase() || 'MANUAL'}</span>
-                          </>
+                          (() => {
+                            const det = receiptToPrint.detail || {};
+                            const liveBill = miscBills.find((b) => b.id === det.billId || b.id === det.id);
+                            const billTotal = Math.max(0, Number(det.billTotalAmount ?? liveBill?.amount ?? det.amount ?? 0));
+                            const paidAmt = typeof det.paidAmount === 'number'
+                              ? Math.max(0, Number(det.paidAmount))
+                              : Math.max(0, Number(liveBill?.paidAmount ?? (det.status === 'paid' ? billTotal : 0)));
+                            const remAmt = typeof det.remainingAmount === 'number'
+                              ? Math.max(0, Number(det.remainingAmount))
+                              : (det.status === 'paid' ? 0 : Math.max(0, billTotal - paidAmt));
+                            const isInst = Boolean(det.isInstallmentPayment || det.allowInstallment || liveBill?.allowInstallment || remAmt > 0 || (Array.isArray(det.installments) && det.installments.length > 0));
+                            return (
+                              <>
+                                <span className="font-bold text-slate-800 text-xs">{det.title || 'Pembayaran Tagihan Lainnya'}</span>
+                                <span className="text-[9px] text-slate-500 font-medium leading-none mt-1">
+                                  {isInst && remAmt > 0 ? 'Pembayaran Cicilan Iuran Lain-lain' : `Kategori: ${det.category || 'Biaya Sekolah'}`} &bull; Metode: {det.paymentMethod?.toUpperCase() || 'MANUAL'}
+                                </span>
+                                {isInst && (
+                                  <div className={`mt-1.5 px-2.5 py-1.5 rounded-lg border text-[9.5px] font-mono flex flex-wrap items-center gap-x-3 gap-y-0.5 ${remAmt <= 0 ? 'bg-emerald-50/80 border-emerald-200 text-emerald-800' : 'bg-amber-50/90 border-amber-200 text-slate-800'}`}>
+                                    <span>Total Tagihan: <strong>Rp {billTotal.toLocaleString('id-ID')}</strong></span>
+                                    <span>Total Terbayar: <strong className="text-emerald-700">Rp {paidAmt.toLocaleString('id-ID')}</strong></span>
+                                    <span>Kekurangan/Sisa: <strong className={remAmt > 0 ? 'text-rose-600 font-extrabold' : 'text-emerald-700 font-extrabold'}>{remAmt > 0 ? `Rp ${remAmt.toLocaleString('id-ID')}` : 'Rp 0 (LUNAS)'}</strong></span>
+                                  </div>
+                                )}
+                              </>
+                            );
+                          })()
                         ) : (
                           <>
                             <span className="font-bold text-slate-800 text-xs">Mutasi Keuangan Rekening Tabungan</span>
@@ -7066,13 +7170,16 @@ export default function StudentPanel({
                             ? (receiptToPrint.detail.paidAt 
                                 ? new Date(receiptToPrint.detail.paidAt).toLocaleDateString('id-ID', {day: 'numeric', month: 'long', year: 'numeric'})
                                 : (receiptToPrint.detail.status === 'paid' ? new Date().toLocaleDateString('id-ID', {day: 'numeric', month: 'long', year: 'numeric'}) : 'Belum Lunas'))
-                            : new Date(receiptToPrint.detail.createdAt).toLocaleDateString('id-ID', {day: 'numeric', month: 'long', year: 'numeric'})}
+                            : receiptToPrint.type === 'misc'
+                              ? new Date(receiptToPrint.detail.paidAt || receiptToPrint.detail.createdAt || new Date().toISOString()).toLocaleDateString('id-ID', {day: 'numeric', month: 'long', year: 'numeric'})
+                              : new Date(receiptToPrint.detail.createdAt || new Date().toISOString()).toLocaleDateString('id-ID', {day: 'numeric', month: 'long', year: 'numeric'})}
                         </span>
                         <span className="text-[8px] font-bold text-slate-400 uppercase tracking-wider block">{schoolIdentity?.name || "SMP MA'ARIF NU PANDAAN"}</span>
                       </div>
                       
-                      {/* Signature and Stamp layer for paid/completed receipts */}
-                      {((receiptToPrint.type === 'spp' && receiptToPrint.detail.status === 'paid') || 
+                      {/* Signature and Stamp layer for paid/completed/installment receipts */}
+                      {((receiptToPrint.type === 'spp' && receiptToPrint.detail.status === 'paid') ||
+                        (receiptToPrint.type === 'misc' && (receiptToPrint.detail.status === 'paid' || receiptToPrint.detail.isInstallmentPayment || Number(receiptToPrint.detail.paidAmount || 0) > 0)) ||
                         (receiptToPrint.type === 'savings' && (receiptToPrint.detail.status === 'success' || !receiptToPrint.detail.status || receiptToPrint.detail.status === 'completed'))) && (
                         <div className="absolute top-[28px] right-2 w-32 h-[55px] pointer-events-none select-none z-10 flex items-center justify-center">
                           {/* Treasurer signature */}

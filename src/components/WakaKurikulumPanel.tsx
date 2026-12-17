@@ -1945,6 +1945,32 @@ export default function WakaKurikulumPanel({
     ) || null;
   }, [detailTeacherFilter, allTeacherOptions]);
 
+  const resolveTeacherFilterValue = useCallback((idOrName?: string): string => {
+    if (!idOrName) return 'all';
+    const raw = idOrName.trim();
+    const rawLower = raw.toLowerCase();
+    const canon = getCanonicalTeacherId(raw);
+    const clean = cleanTeacherName(raw);
+    const matched = allTeacherOptions.find(t =>
+      t.username.toLowerCase() === rawLower ||
+      t.usernames.some(u => u.toLowerCase() === rawLower) ||
+      t.id === canon ||
+      t.rawIds.some(rid => getCanonicalTeacherId(rid) === canon) ||
+      (clean && cleanTeacherName(t.name) === clean)
+    );
+    return matched ? (matched.username || matched.id) : canon;
+  }, [allTeacherOptions]);
+
+  const studentLookupMap = useMemo(() => {
+    const map = new Map<string, Student>();
+    students.forEach(s => {
+      if (s.id) map.set(s.id, s);
+      if (s.nis) map.set(String(s.nis).trim(), s);
+      if (s.name) map.set(s.name.toLowerCase().trim(), s);
+    });
+    return map;
+  }, [students]);
+
   // Helper to determine assigned teaching classes for a teacher based on schedule, assessments, and teacher record
   const getTeacherClasses = useCallback((teacherName: string, subject: string, explicitClass?: string) => {
     const cleanT = cleanTeacherName(teacherName);
@@ -1991,8 +2017,15 @@ export default function WakaKurikulumPanel({
       const hasTp = hasAssessmentData(a);
       if (!hasTp) return false;
 
+      const matchedStudent =
+        (a.studentId ? studentLookupMap.get(a.studentId) : undefined) ||
+        (a.studentName ? studentLookupMap.get(a.studentName.toLowerCase().trim()) : undefined);
+      const effectiveClass = (matchedStudent?.class || a.className || '').trim();
+
       if (detailClassFilter !== 'all') {
-        if (normClass(a.className) !== normClass(detailClassFilter)) return false;
+        const matchAssClass = Boolean(a.className && normClass(a.className) === normClass(detailClassFilter));
+        const matchStuClass = Boolean(effectiveClass && normClass(effectiveClass) === normClass(detailClassFilter));
+        if (!matchAssClass && !matchStuClass) return false;
       }
 
       if (detailSubjectFilter !== 'all') {
@@ -2000,13 +2033,15 @@ export default function WakaKurikulumPanel({
       }
 
       const sched = classSchedules.find(s => 
-        normClass(s.className) === normClass(a.className) && 
+        (normClass(s.className) === normClass(effectiveClass) || normClass(s.className) === normClass(a.className)) && 
         isSameSubject(s.subject, a.subject)
       );
       const scheduledTeacherName = sched?.teacherName?.trim();
       const scheduledTeacherId = sched?.teacherId ? getCanonicalTeacherId(sched.teacherId) : '';
 
-      const hrTeacher = homerooms.find(h => h.className && normClass(h.className) === normClass(a.className));
+      const hrTeacher =
+        homerooms.find(h => h.className && effectiveClass && normClass(h.className) === normClass(effectiveClass)) ||
+        homerooms.find(h => h.className && a.className && normClass(h.className) === normClass(a.className));
       const homeroomTeacherName = hrTeacher?.name?.trim();
       const homeroomTeacherId = hrTeacher?.id ? getCanonicalTeacherId(hrTeacher.id) : '';
 
@@ -2017,7 +2052,9 @@ export default function WakaKurikulumPanel({
       if (detailRoleFilter === 'subject_teacher') {
         if (!hasSubjectScores) return false;
       } else if (detailRoleFilter === 'homeroom') {
-        if (!hasKokuScore) return false;
+        // Tampilkan seluruh rincian nilai (Mapel & Kokurikuler) pada rombel binaan Wali Kelas
+        // agar inspeksi detail nilai kelas tetap tampil meskipun Kokurikuler P5 belum diinput.
+        if (!hasSubjectScores && !hasKokuScore) return false;
       }
 
       if (detailTeacherFilter !== 'all') {
@@ -2076,7 +2113,15 @@ export default function WakaKurikulumPanel({
           ? [hrTeacherEntity.username.toLowerCase(), ...hrTeacherEntity.usernames.map(u => u.toLowerCase())]
           : [];
 
+        const isHomeroomClassMatch = Boolean(
+          selectedTeacherObj?.className && (
+            (effectiveClass && normClass(effectiveClass) === normClass(selectedTeacherObj.className)) ||
+            (a.className && normClass(a.className) === normClass(selectedTeacherObj.className))
+          )
+        );
+
         const isHomeroomMatch = (
+          isHomeroomClassMatch ||
           (hrTeacherUsernames.length > 0 && hrTeacherUsernames.some(u => targetUsernames.includes(u))) ||
           (homeroomTeacherId && targetIds.includes(homeroomTeacherId)) ||
           (homeroomTeacherId && targetUsernames.includes(homeroomTeacherId.toLowerCase())) ||
@@ -2084,12 +2129,12 @@ export default function WakaKurikulumPanel({
         );
 
         if (detailRoleFilter === 'homeroom') {
-          if (!isHomeroomMatch) return false;
+          if (!isHomeroomMatch && !isDirectTeacher) return false;
         } else if (detailRoleFilter === 'subject_teacher') {
           if (!isDirectTeacher && !isScheduled) return false;
         } else {
           const matchesAsSubject = isDirectTeacher || isScheduled;
-          const matchesAsHomeroom = isHomeroomMatch && hasKokuScore && (
+          const matchesAsHomeroom = isHomeroomMatch && (
             detailSubjectFilter === 'all' || isSameSubject(a.subject, 'Kokurikuler')
           );
 
@@ -2109,12 +2154,13 @@ export default function WakaKurikulumPanel({
         const rawQ = detailSearchQuery.toLowerCase().trim();
         const cleanQ = rawQ.replace(/^@/, '');
         const nameMatch = a.studentName?.toLowerCase().includes(rawQ);
-        const idMatch = a.studentId?.toLowerCase().includes(rawQ);
+        const idMatch = a.studentId?.toLowerCase().includes(rawQ) || matchedStudent?.nis?.toLowerCase().includes(rawQ);
         const subjMatch = a.subject?.toLowerCase().includes(rawQ) || normalizeSubject(a.subject).toLowerCase().includes(rawQ);
         const teacherMatch = a.teacherName?.toLowerCase().includes(rawQ) || 
           (scheduledTeacherName && scheduledTeacherName.toLowerCase().includes(rawQ)) ||
           (homeroomTeacherName && homeroomTeacherName.toLowerCase().includes(rawQ));
-        const classMatch = a.className?.toLowerCase().includes(rawQ) || normClass(a.className).includes(normClass(rawQ));
+        const classMatch = a.className?.toLowerCase().includes(rawQ) || normClass(a.className).includes(normClass(rawQ)) ||
+          (effectiveClass && (effectiveClass.toLowerCase().includes(rawQ) || normClass(effectiveClass).includes(normClass(rawQ))));
 
         const teacherUserMatch = allTeacherOptions.some(t => {
           const uMatch = t.username.toLowerCase() === cleanQ || 
@@ -2140,7 +2186,7 @@ export default function WakaKurikulumPanel({
 
       return true;
     });
-  }, [activeTab, filteredAssessments, detailRoleFilter, detailTeacherFilter, detailSubjectFilter, detailClassFilter, detailStatusFilter, detailSearchQuery, homerooms, classSchedules, selectedTeacherObj, allTeacherOptions]);
+  }, [activeTab, filteredAssessments, studentLookupMap, detailRoleFilter, detailTeacherFilter, detailSubjectFilter, detailClassFilter, detailStatusFilter, detailSearchQuery, homerooms, classSchedules, selectedTeacherObj, allTeacherOptions]);
 
   // Monitoring Stats for Subject Teachers (O(1) student lookup, lazy when monitoring tab is active)
   const teacherProgressList = useMemo(() => {
@@ -2603,7 +2649,23 @@ export default function WakaKurikulumPanel({
     if (unfilledRoleFilter === 'subject_teacher') {
       homeroomsList = [];
     } else if (unfilledTeacherFilter !== 'all') {
-      homeroomsList = homeroomsList.filter(h => h.homeroomId === unfilledTeacherFilter || h.homeroomUsername === unfilledTeacherFilter);
+      const targetCanon = getCanonicalTeacherId(unfilledTeacherFilter);
+      const matchedOpt = allTeacherOptions.find(t =>
+        t.id === targetCanon ||
+        t.rawIds.some(rid => getCanonicalTeacherId(rid) === targetCanon) ||
+        t.username.toLowerCase() === unfilledTeacherFilter.toLowerCase() ||
+        t.usernames.some(u => u.toLowerCase() === unfilledTeacherFilter.toLowerCase())
+      );
+      homeroomsList = homeroomsList.filter(h => {
+        const hrCanon = getCanonicalTeacherId(h.homeroomId);
+        if (h.homeroomId === unfilledTeacherFilter || hrCanon === targetCanon || h.homeroomUsername === unfilledTeacherFilter) return true;
+        if (matchedOpt) {
+          if (matchedOpt.rawIds.some(rid => getCanonicalTeacherId(rid) === hrCanon)) return true;
+          if (h.homeroomUsername && matchedOpt.usernames.some(u => u.toLowerCase() === String(h.homeroomUsername).toLowerCase())) return true;
+          if (cleanTeacherName(matchedOpt.name) === cleanTeacherName(h.homeroomName)) return true;
+        }
+        return false;
+      });
     }
     if (unfilledClassFilter !== 'all') {
       homeroomsList = homeroomsList.filter(h => normClass(h.className) === normClass(unfilledClassFilter));
@@ -2683,7 +2745,7 @@ export default function WakaKurikulumPanel({
       classSummaries,
       students
     };
-  }, [unfilledGradesAnalysis, unfilledRoleFilter, unfilledTeacherFilter, unfilledClassFilter, unfilledSubjectFilter, unfilledComponentFilter, unfilledSearchQuery]);
+  }, [unfilledGradesAnalysis, unfilledRoleFilter, unfilledTeacherFilter, unfilledClassFilter, unfilledSubjectFilter, unfilledComponentFilter, unfilledSearchQuery, allTeacherOptions]);
 
   const handleExportUnfilledGradesExcel = () => {
     const rows = filteredUnfilledData.students.map((s, idx) => ({
@@ -4337,10 +4399,12 @@ export default function WakaKurikulumPanel({
                                   type="button"
                                   onClick={(e) => {
                                     e.stopPropagation();
-                                    setDetailTeacherFilter(getCanonicalTeacherId(t.id));
+                                    setDetailTeacherFilter(resolveTeacherFilterValue(t.id));
                                     setDetailSubjectFilter(normalizeSubject(t.subject));
                                     setDetailClassFilter(badge.cls);
                                     setDetailRoleFilter('subject_teacher');
+                                    setDetailStatusFilter('all');
+                                    setDetailSearchQuery('');
                                     setActiveTab('detail_nilai');
                                   }}
                                   className="px-1.5 py-0.5 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 text-[9.5px] font-extrabold rounded-md cursor-pointer transition-colors"
@@ -4408,7 +4472,7 @@ export default function WakaKurikulumPanel({
                             <button
                               type="button"
                               onClick={() => {
-                                setDetailTeacherFilter(getCanonicalTeacherId(t.id));
+                                setDetailTeacherFilter(resolveTeacherFilterValue(t.id));
                                 setDetailSubjectFilter(normalizeSubject(t.subject));
                                 if (selectedClassFilter !== 'all') {
                                   setDetailClassFilter(selectedClassFilter);
@@ -4416,6 +4480,8 @@ export default function WakaKurikulumPanel({
                                   setDetailClassFilter('all');
                                 }
                                 setDetailRoleFilter('subject_teacher');
+                                setDetailStatusFilter('all');
+                                setDetailSearchQuery('');
                                 setActiveTab('detail_nilai');
                               }}
                               className="w-full px-2.5 py-1 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200/60 rounded-lg text-[10px] font-extrabold transition-all flex items-center justify-center gap-1 cursor-pointer shadow-3xs"
@@ -4598,12 +4664,14 @@ export default function WakaKurikulumPanel({
                         onClick={() => {
                           setDetailClassFilter(hr.className);
                           if (hr.hasPrimaryTeacher && hr.id && !hr.id.startsWith('cls-')) {
-                            setDetailTeacherFilter(getCanonicalTeacherId(hr.id));
+                            setDetailTeacherFilter(resolveTeacherFilterValue(hr.id));
                           } else {
                             setDetailTeacherFilter('all');
                           }
                           setDetailSubjectFilter('all');
                           setDetailRoleFilter('homeroom');
+                          setDetailStatusFilter('all');
+                          setDetailSearchQuery('');
                           setActiveTab('detail_nilai');
                         }}
                         className="w-full py-1.5 bg-violet-50 hover:bg-violet-100 text-violet-700 border border-violet-200/60 rounded-xl text-[10.5px] font-extrabold transition-all flex items-center justify-center gap-1.5 cursor-pointer shadow-2xs"
@@ -4919,8 +4987,8 @@ export default function WakaKurikulumPanel({
                   className="w-full bg-white border border-slate-200 rounded-xl px-2.5 py-1.5 text-xs font-bold text-slate-800 focus:outline-none focus:border-indigo-600 cursor-pointer"
                 >
                   <option value="all">Semua Pendidik</option>
-                  <option value="subject_teacher">Guru Mapel (TP & UH)</option>
-                  <option value="homeroom">Wali Kelas (Kokurikuler)</option>
+                  <option value="subject_teacher">Guru Mapel (TP &amp; UH)</option>
+                  <option value="homeroom">Wali Kelas (Rombel &amp; Kokurikuler)</option>
                 </select>
               </div>
 
@@ -6125,31 +6193,50 @@ export default function WakaKurikulumPanel({
                               </div>
                             </div>
 
-                            <button
-                              type="button"
-                              onClick={() => {
-                                const msg = (
-                                  `*PENGINGAT PENGINPUTAN NILAI KOKURIKULER (P5)*\n` +
-                                  `*SMP AR-RAHMAH MANDIRI PELITA*\n\n` +
-                                  `Yth. Bapak/Ibu *${hr.homeroomName}*\n` +
-                                  `Wali Kelas: *${hr.className}*\n` +
-                                  `Periode: Semester *${selectedSemester}* TA *${selectedAcademicYear}*\n\n` +
-                                  `Berdasarkan data pangkalan kurikulum, masih terdapat *${hr.missingKokurikulerCount} siswa* di Kelas ${hr.className} yang belum memiliki Nilai Kokurikuler (P5).\n\n` +
-                                  `Mohon kesediaannya untuk melengkapi nilai Kokurikuler melalui akun Wali Kelas masing-masing demi kelancaran penerbitan rapor.\n\n` +
-                                  `Terima kasih atas kerja sama dan dedikasi Bapak/Ibu.\n` +
-                                  `_Waka Kurikulum SMP Ar-Rahmah Mandiri Pelita_`
-                                );
-                                setWhatsappReminderModal({
-                                  teacherName: hr.homeroomName,
-                                  subject: `Wali Kelas ${hr.className} (Kokurikuler P5)`,
-                                  text: msg
-                                });
-                              }}
-                              className="w-full py-1.5 bg-violet-50 hover:bg-violet-100 text-violet-700 border border-violet-200/60 rounded-xl text-[10.5px] font-extrabold transition-all flex items-center justify-center gap-1.5 cursor-pointer shadow-3xs"
-                            >
-                              <MessageSquare size={13} />
-                              <span>Pengingat WhatsApp Wali Kelas</span>
-                            </button>
+                            <div className="flex flex-col gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setDetailClassFilter(hr.className);
+                                  setDetailTeacherFilter(resolveTeacherFilterValue(hr.homeroomId || hr.homeroomName));
+                                  setDetailSubjectFilter('all');
+                                  setDetailRoleFilter('homeroom');
+                                  setDetailStatusFilter('all');
+                                  setDetailSearchQuery('');
+                                  setActiveTab('detail_nilai');
+                                }}
+                                className="w-full py-1.5 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200/70 rounded-xl text-[10.5px] font-extrabold transition-all flex items-center justify-center gap-1.5 cursor-pointer shadow-3xs"
+                              >
+                                <Eye size={13} />
+                                <span>Lihat Detail Nilai Kelas {hr.className}</span>
+                              </button>
+
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const msg = (
+                                    `*PENGINGAT PENGINPUTAN NILAI KOKURIKULER (P5)*\n` +
+                                    `*SMP AR-RAHMAH MANDIRI PELITA*\n\n` +
+                                    `Yth. Bapak/Ibu *${hr.homeroomName}*\n` +
+                                    `Wali Kelas: *${hr.className}*\n` +
+                                    `Periode: Semester *${selectedSemester}* TA *${selectedAcademicYear}*\n\n` +
+                                    `Berdasarkan data pangkalan kurikulum, masih terdapat *${hr.missingKokurikulerCount} siswa* di Kelas ${hr.className} yang belum memiliki Nilai Kokurikuler (P5).\n\n` +
+                                    `Mohon kesediaannya untuk melengkapi nilai Kokurikuler melalui akun Wali Kelas masing-masing demi kelancaran penerbitan rapor.\n\n` +
+                                    `Terima kasih atas kerja sama dan dedikasi Bapak/Ibu.\n` +
+                                    `_Waka Kurikulum SMP Ar-Rahmah Mandiri Pelita_`
+                                  );
+                                  setWhatsappReminderModal({
+                                    teacherName: hr.homeroomName,
+                                    subject: `Wali Kelas ${hr.className} (Kokurikuler P5)`,
+                                    text: msg
+                                  });
+                                }}
+                                className="w-full py-1.5 bg-violet-50 hover:bg-violet-100 text-violet-700 border border-violet-200/60 rounded-xl text-[10.5px] font-extrabold transition-all flex items-center justify-center gap-1.5 cursor-pointer shadow-3xs"
+                              >
+                                <MessageSquare size={13} />
+                                <span>Pengingat WhatsApp Wali Kelas</span>
+                              </button>
+                            </div>
                           </div>
                         ))}
                       </div>

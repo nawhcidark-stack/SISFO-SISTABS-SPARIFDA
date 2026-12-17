@@ -4569,17 +4569,23 @@ async function directSaveEntitiesBatchToMysqlOnce(entityType: string, items: any
         const chunk = validItems.slice(i, i + chunkSize);
         const placeholders: string[] = [];
         const values: any[] = [];
+        const toNullableNum = (val: any): number | null => {
+          if (val === undefined || val === null) return null;
+          if (typeof val === "string" && val.trim() === "") return null;
+          const n = Number(val);
+          return Number.isNaN(n) ? null : n;
+        };
         for (const a of chunk) {
           placeholders.push("(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
           values.push(
             a.id, a.studentId || "", a.studentName || "", a.className || "", a.subject || "", a.teacherName || "",
             a.semester || "Ganjil", a.academicYear || "2026/2027",
-            a.tp1Name || null, a.tp1Tugas1 || null, a.tp1Tugas2 || null, a.tp1Uh || null, Number(a.nilaiTp1) || null,
-            a.tp2Name || null, a.tp2Tugas1 || null, a.tp2Tugas2 || null, a.tp2Uh || null, Number(a.nilaiTp2) || null,
-            a.tp3Name || null, a.tp3Tugas1 || null, a.tp3Tugas2 || null, a.tp3Uh || null, Number(a.nilaiTp3) || null,
-            a.tp4Name || null, a.tp4Tugas1 || null, a.tp4Tugas2 || null, a.tp4Uh || null, Number(a.nilaiTp4) || null,
-            Number(a.nilaiRataTp) || null, Number(a.nilaiKokurikuler) || null, Number(a.nilaiPts) || null,
-            Number(a.nilaiPas) || null, Number(a.nilaiAkhirMapel) || null
+            a.tp1Name || null, a.tp1Tugas1 || null, a.tp1Tugas2 || null, a.tp1Uh || null, toNullableNum(a.nilaiTp1),
+            a.tp2Name || null, a.tp2Tugas1 || null, a.tp2Tugas2 || null, a.tp2Uh || null, toNullableNum(a.nilaiTp2),
+            a.tp3Name || null, a.tp3Tugas1 || null, a.tp3Tugas2 || null, a.tp3Uh || null, toNullableNum(a.nilaiTp3),
+            a.tp4Name || null, a.tp4Tugas1 || null, a.tp4Tugas2 || null, a.tp4Uh || null, toNullableNum(a.nilaiTp4),
+            toNullableNum(a.nilaiRataTp), toNullableNum(a.nilaiKokurikuler), toNullableNum(a.nilaiPts),
+            toNullableNum(a.nilaiPas), toNullableNum(a.nilaiAkhirMapel)
           );
         }
         await connection.query(`

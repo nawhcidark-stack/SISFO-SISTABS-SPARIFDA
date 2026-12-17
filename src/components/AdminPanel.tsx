@@ -2546,6 +2546,25 @@ export default function AdminPanel({
   const [isPullRefreshingMysql, setIsPullRefreshingMysql] = useState(false);
   const [isAcknowledgingDrift, setIsAcknowledgingDrift] = useState(false);
   const [resilienceFeedback, setResilienceFeedback] = useState<{ type: "success" | "error"; text: string } | null>(null);
+  const [assessmentRecoveryPreview, setAssessmentRecoveryPreview] = useState<{
+    scannedBackups: number;
+    currentAssessmentCount: number;
+    addedRecords: number;
+    healedRecords: number;
+    restoredSlots: number;
+    backupsWithAssessments?: Array<{
+      id: string;
+      label: string;
+      createdAt: string;
+      totalAssessments: number;
+      recoverableAdded: number;
+      recoverableHealed: number;
+      recoverableSlots: number;
+    }>;
+  } | null>(null);
+  const [isCheckingAssessmentRecovery, setIsCheckingAssessmentRecovery] = useState(false);
+  const [isRecoveringAssessments, setIsRecoveringAssessments] = useState(false);
+  const [assessmentRecoveryFeedback, setAssessmentRecoveryFeedback] = useState<{ type: "success" | "error"; text: string } | null>(null);
 
   // File Upload states and hooks
   const [uploadedFiles, setUploadedFiles] = useState<any[]>([]);
@@ -2721,6 +2740,105 @@ export default function AdminPanel({
     } finally {
       setIsLoadingBackups(false);
     }
+    fetchAssessmentRecoveryPreview();
+  };
+
+  const fetchAssessmentRecoveryPreview = async () => {
+    setIsCheckingAssessmentRecovery(true);
+    try {
+      const res = await fetch("/api/admin/assessments/recovery-preview");
+      if (res.ok) {
+        const data = await res.json();
+        if (data.success) {
+          setAssessmentRecoveryPreview(data);
+        }
+      }
+    } catch (err) {
+      console.error("Error previewing assessment recovery:", err);
+    } finally {
+      setIsCheckingAssessmentRecovery(false);
+    }
+  };
+
+  const handleRecoverAssessmentsFromServer = async (backupId?: string) => {
+    setIsRecoveringAssessments(true);
+    setAssessmentRecoveryFeedback(null);
+    try {
+      const res = await fetch("/api/admin/assessments/recover", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(backupId ? { backupId } : {})
+      });
+      const data = await safeParseResponse(res);
+      if (res.ok && data.success) {
+        setAssessmentRecoveryFeedback({
+          type: "success",
+          text: data.message || "Pemulihan data penilaian selesai."
+        });
+        await fetchAssessmentRecoveryPreview();
+        onRefresh?.();
+      } else {
+        setAssessmentRecoveryFeedback({
+          type: "error",
+          text: data.error || "Gagal memulihkan data penilaian."
+        });
+      }
+    } catch (err: any) {
+      setAssessmentRecoveryFeedback({
+        type: "error",
+        text: err?.message || "Gagal menghubungi server saat memulihkan data penilaian."
+      });
+    } finally {
+      setIsRecoveringAssessments(false);
+    }
+  };
+
+  const handleRecoverAssessmentsFromLocalFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setIsRecoveringAssessments(true);
+    setAssessmentRecoveryFeedback(null);
+    const reader = new FileReader();
+    reader.onload = async (event) => {
+      try {
+        const text = String(event.target?.result || "").trim();
+        if (!text) throw new Error("File backup yang dipilih kosong.");
+        const parsed = JSON.parse(text);
+        const res = await fetch("/api/admin/assessments/recover", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ snapshot: parsed })
+        });
+        const data = await safeParseResponse(res);
+        if (res.ok && data.success) {
+          setAssessmentRecoveryFeedback({
+            type: "success",
+            text: data.message || "Pemulihan data penilaian dari file lokal selesai."
+          });
+          await fetchAssessmentRecoveryPreview();
+          onRefresh?.();
+        } else {
+          setAssessmentRecoveryFeedback({
+            type: "error",
+            text: data.error || "Gagal memulihkan data penilaian dari file lokal."
+          });
+        }
+      } catch (err: any) {
+        setAssessmentRecoveryFeedback({
+          type: "error",
+          text: err?.message || "File JSON tidak valid untuk pemulihan data penilaian."
+        });
+      } finally {
+        setIsRecoveringAssessments(false);
+        e.target.value = "";
+      }
+    };
+    reader.onerror = () => {
+      setAssessmentRecoveryFeedback({ type: "error", text: "Gagal membaca file backup lokal." });
+      setIsRecoveringAssessments(false);
+      e.target.value = "";
+    };
+    reader.readAsText(file);
   };
 
   const handleCreateBackup = async (e?: React.FormEvent) => {
@@ -15297,6 +15415,90 @@ export default function AdminPanel({
                         Cakupan Backup Penuh — 100% Data Aplikasi (35+ Tabel &amp; 18 Pengaturan Master)
                       </span>
                       Mencakup Data Siswa, SPP, Tagihan Lain, Tabungan, Midtrans, Buku Kas Bendahara, Gaji Guru, Koperasi Atribut, Kurikulum &amp; Bank TP, Jadwal, Absensi, Jurnal, Nilai Rapor &amp; Ekskul, Ujian Online (CBT), BK &amp; Konseling, Wali Kelas, Program Kepsek, Sarpras, SPMB, Buku Tamu, Agenda Surat, hingga seluruh konfigurasi sekolah.
+                    </div>
+                  </div>
+
+                  {/* Pemulihan Khusus Data Penilaian (Aman & Non-Destruktif) */}
+                  <div className="p-4 bg-amber-50/70 border border-amber-200 rounded-2xl flex flex-col gap-3 text-left">
+                    <div className="flex flex-wrap items-start justify-between gap-2">
+                      <div>
+                        <span className="text-[10px] font-extrabold text-amber-800 uppercase tracking-wider block">
+                          🛡️ Pemulihan Khusus Data Penilaian (Aman &amp; Non-Destruktif)
+                        </span>
+                        <p className="text-[11px] text-amber-950/85 mt-1 leading-relaxed">
+                          Mengembalikan record nilai yang hilang dan slot TP/PTS/PAS yang sempat terhapus dari arsip backup <strong>tanpa menimpa nilai terbaru</strong> dan tanpa menyentuh data keuangan/SPP.
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={fetchAssessmentRecoveryPreview}
+                        disabled={isCheckingAssessmentRecovery || isRecoveringAssessments}
+                        className="px-2.5 py-1.5 rounded-lg bg-white border border-amber-300 text-amber-900 text-[10px] font-bold hover:bg-amber-100/60 cursor-pointer flex items-center gap-1 disabled:opacity-50"
+                      >
+                        <RefreshCw size={12} className={isCheckingAssessmentRecovery ? "animate-spin" : ""} />
+                        <span>Pindai Ulang</span>
+                      </button>
+                    </div>
+
+                    {assessmentRecoveryPreview && (
+                      <div className="grid grid-cols-3 gap-2 bg-white/85 border border-amber-200/80 rounded-xl p-2.5 text-[10.5px]">
+                        <div>
+                          <span className="text-slate-500 block">Backup Berisi Nilai</span>
+                          <strong className="text-slate-900 font-mono text-xs">{assessmentRecoveryPreview.scannedBackups} arsip</strong>
+                        </div>
+                        <div>
+                          <span className="text-slate-500 block">Record Hilang</span>
+                          <strong className={`font-mono text-xs ${assessmentRecoveryPreview.addedRecords > 0 ? "text-rose-700" : "text-emerald-700"}`}>
+                            {assessmentRecoveryPreview.addedRecords} siswa/mapel
+                          </strong>
+                        </div>
+                        <div>
+                          <span className="text-slate-500 block">Slot Nilai Kosong</span>
+                          <strong className={`font-mono text-xs ${assessmentRecoveryPreview.restoredSlots > 0 ? "text-amber-700" : "text-emerald-700"}`}>
+                            {assessmentRecoveryPreview.restoredSlots} slot ({assessmentRecoveryPreview.healedRecords} data)
+                          </strong>
+                        </div>
+                      </div>
+                    )}
+
+                    {assessmentRecoveryFeedback && (
+                      <div
+                        className={`p-2.5 rounded-xl text-[11px] font-semibold border ${
+                          assessmentRecoveryFeedback.type === "success"
+                            ? "bg-emerald-50 border-emerald-200 text-emerald-900"
+                            : "bg-rose-50 border-rose-200 text-rose-900"
+                        }`}
+                      >
+                        {assessmentRecoveryFeedback.text}
+                      </div>
+                    )}
+
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => handleRecoverAssessmentsFromServer()}
+                        disabled={isRecoveringAssessments}
+                        className="px-3.5 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-[11px] font-bold shadow-xs cursor-pointer flex items-center gap-1.5 disabled:opacity-50"
+                      >
+                        <RefreshCw size={13} className={isRecoveringAssessments ? "animate-spin" : ""} />
+                        <span>
+                          {isRecoveringAssessments
+                            ? "Sedang Memulihkan Penilaian..."
+                            : "Pulihkan Nilai dari Backup Server"}
+                        </span>
+                      </button>
+
+                      <label className="px-3.5 py-2 rounded-xl bg-white hover:bg-amber-100/50 border border-amber-300 text-amber-950 text-[11px] font-bold cursor-pointer flex items-center gap-1.5">
+                        <UploadCloud size={13} />
+                        <span>Pulihkan Nilai dari File Backup (.json)</span>
+                        <input
+                          type="file"
+                          accept=".json"
+                          disabled={isRecoveringAssessments}
+                          onChange={handleRecoverAssessmentsFromLocalFile}
+                          className="hidden"
+                        />
+                      </label>
                     </div>
                   </div>
                   <div className="p-4 bg-slate-50 border border-slate-200 rounded-2xl">

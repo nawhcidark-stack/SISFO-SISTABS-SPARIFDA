@@ -322,7 +322,7 @@ export const SharedTpBankView: React.FC<SharedTpBankViewProps> = ({
 
   // Delete TP (Waka Kurikulum)
   const handleDeleteTp = async (tp: SharedLearningObjective) => {
-    if (!confirm(`Hapus TP "${tp.code}: ${tp.title.slice(0, 40)}..." dari Bank TP Bersama?\n\nPerhatian: TP ini juga akan dibersihkan dari data penilaian yang masih memakainya agar tidak muncul kembali.`)) {
+    if (!confirm(`Hapus TP "${tp.code}: ${tp.title.slice(0, 40)}..." dari Bank TP Bersama?\n\nCatatan: Label TP yang dihapus akan dibersihkan dari referensi penilaian, namun seluruh angka nilai siswa tetap aman dan tidak akan dihapus.`)) {
       return;
     }
 

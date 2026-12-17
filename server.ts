@@ -2710,17 +2710,26 @@ function applyDataFromMysql(pulledData: any) {
       }
     }
 
-    // Jalankan pembersihan & rekonsiliasi TP otomatis saat sinkronisasi MySQL
-    // (hapus TP terhapus dari penilaian/curriculum_tp_levels, hapus duplikat ID TP lama setelah edit)
-    reconcileAndCleanDeletedAndDuplicateTps({ persistToMysql: true }).then((stats) => {
+    // Jalankan pembersihan & rekonsiliasi Bank TP otomatis saat sinkronisasi MySQL
+    // PENTING: cleanAssessments = false agar startup TIDAK PERNAH menghapus/mengosongkan nilai siswa pada merdekaAssessments!
+    reconcileAndCleanDeletedAndDuplicateTps({ persistToMysql: true, cleanAssessments: false }).then(async (stats) => {
       const totalCleaned =
         stats.removedDummyTps +
         stats.removedTombstonedTps +
         stats.removedDuplicateTps +
-        stats.cleanedTpLevelSlots +
-        stats.cleanedAssessmentSlots;
+        stats.cleanedTpLevelSlots;
       if (totalCleaned > 0) {
-        console.log("[TP Reconcile Startup] Pembersihan otomatis selesai:", stats);
+        console.log("[TP Reconcile Startup] Pembersihan Bank TP otomatis selesai (nilai penilaian terlindungi):", stats);
+      }
+
+      // Pemulihan otomatis non-destruktif: kembalikan data/slot penilaian yang hilang dari snapshot backup disk (hanya mengisi yang kosong, tidak menimpa nilai terbaru)
+      try {
+        const rec = await recoverMissingAssessmentsFromBackups({ persistToMysql: true, dryRun: false });
+        if (rec.addedRecords > 0 || rec.healedRecords > 0) {
+          console.log(`[Auto-Recovery Penilaian Startup] Berhasil memulihkan ${rec.addedRecords} record penilaian hilang dan memperbaiki ${rec.healedRecords} record (${rec.restoredSlots} slot nilai TP/PTS/PAS) dari ${rec.scannedBackups} arsip backup!`);
+        }
+      } catch (recErr) {
+        console.warn("[Auto-Recovery Penilaian Startup] Gagal memindai arsip backup:", recErr);
       }
     }).catch((err) => {
       console.warn("[TP Reconcile Startup] Gagal membersihkan TP otomatis:", err);
@@ -3262,7 +3271,22 @@ function recalculateAssessmentScoresTopLevel(ass: MerdekaAssessment) {
   ass.updatedAt = new Date().toISOString();
 }
 
-function clearAssessmentTpSlot(ass: MerdekaAssessment, slot: 1 | 2 | 3 | 4): boolean {
+function clearAssessmentTpReferenceOnly(ass: MerdekaAssessment, slot: 1 | 2 | 3 | 4): boolean {
+  const idKey = `tp${slot}Id` as keyof MerdekaAssessment;
+  const nameKey = `tp${slot}Name` as keyof MerdekaAssessment;
+
+  const hasRef = Boolean(ass[idKey]) || String(ass[nameKey] || '').trim().length > 0;
+  if (!hasRef) return false;
+
+  (ass as any)[idKey] = undefined;
+  (ass as any)[nameKey] = '';
+  return true;
+}
+
+function clearAssessmentTpSlot(ass: MerdekaAssessment, slot: 1 | 2 | 3 | 4, clearScores = false): boolean {
+  if (!clearScores) {
+    return clearAssessmentTpReferenceOnly(ass, slot);
+  }
   const idKey = `tp${slot}Id` as keyof MerdekaAssessment;
   const nameKey = `tp${slot}Name` as keyof MerdekaAssessment;
   const t1Key = `tp${slot}Tugas1` as keyof MerdekaAssessment;
@@ -3292,6 +3316,425 @@ function clearAssessmentTpSlot(ass: MerdekaAssessment, slot: 1 | 2 | 3 | 4): boo
   return true;
 }
 
+function saveAssessmentSafetyBackupToDisk(prefix: string, items: MerdekaAssessment[]): string | null {
+  try {
+    if (!Array.isArray(items) || items.length === 0) return null;
+    const backupDir = path.join(process.cwd(), "backups");
+    if (!fs.existsSync(backupDir)) {
+      fs.mkdirSync(backupDir, { recursive: true });
+    }
+    const fileName = `${prefix}_${Date.now()}.json`;
+    const filePath = path.join(backupDir, fileName);
+    fs.writeFileSync(
+      filePath,
+      JSON.stringify({
+        _backedUpAt: new Date().toISOString(),
+        _reason: prefix,
+        merdekaAssessments: items
+      }),
+      "utf8"
+    );
+    return filePath;
+  } catch (err) {
+    console.warn(`[SafetyBackup] Gagal menulis arsip pengaman ${prefix}:`, err);
+    return null;
+  }
+}
+
+function isFilledAssessmentVal(val: any): boolean {
+  if (val === undefined || val === null) return false;
+  const s = String(val).trim();
+  return s !== "" && s !== "-" && s !== "–" && s !== "—";
+}
+
+function isPositiveAssessmentNum(val: any): boolean {
+  if (val === undefined || val === null) return false;
+  const s = String(val).trim();
+  if (s === "" || s === "-" || s === "–" || s === "—") return false;
+  const n = Number(s.replace(",", "."));
+  return !Number.isNaN(n) && n > 0;
+}
+
+function getAssessmentCompositeKey(a: any): string | null {
+  if (!a || !a.studentId || !a.subject) return null;
+  const sid = String(a.studentId).trim();
+  const subj = toMasterSubjectName(String(a.subject || "").trim()).toLowerCase();
+  const sem = String(a.semester || "Ganjil").trim().toLowerCase();
+  const year = String(a.academicYear || "2026/2027").trim().toLowerCase();
+  if (!sid || !subj) return null;
+  return `${sid}::${subj}::${sem}::${year}`;
+}
+
+function mergeMerdekaAssessmentsFieldLevel(
+  targetList: MerdekaAssessment[],
+  incomingList: any[] | null | undefined,
+  options?: { dryRun?: boolean }
+): {
+  addedItems: MerdekaAssessment[];
+  updatedItems: MerdekaAssessment[];
+  restoredSlots: number;
+} {
+  const dryRun = Boolean(options?.dryRun);
+  const addedItems: MerdekaAssessment[] = [];
+  const updatedItems: MerdekaAssessment[] = [];
+  let restoredSlots = 0;
+
+  if (!Array.isArray(incomingList) || incomingList.length === 0) {
+    return { addedItems, updatedItems, restoredSlots };
+  }
+
+  // Clone target objects in dryRun so live memory is never mutated during preview
+  const workingList: MerdekaAssessment[] = dryRun
+    ? targetList.map(item => ({ ...item }))
+    : targetList;
+
+  const byId = new Map<string, number>();
+  const byComposite = new Map<string, number>();
+  workingList.forEach((item, idx) => {
+    if (item?.id) byId.set(String(item.id), idx);
+    const ck = getAssessmentCompositeKey(item);
+    if (ck && !byComposite.has(ck)) byComposite.set(ck, idx);
+  });
+
+  const touchedIndices = new Set<number>();
+
+  for (const rawInc of incomingList) {
+    if (!rawInc || typeof rawInc !== "object") continue;
+    if (!rawInc.studentId || !rawInc.subject) continue;
+
+    const inc: MerdekaAssessment = {
+      ...rawInc,
+      id: String(rawInc.id || `ma-rec-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`),
+      subject: toMasterSubjectName(String(rawInc.subject || "").trim())
+    };
+
+    const ck = getAssessmentCompositeKey(inc);
+    let idx = inc.id && byId.has(inc.id) ? byId.get(inc.id)! : -1;
+    if (idx === -1 && ck && byComposite.has(ck)) {
+      idx = byComposite.get(ck)!;
+    }
+
+    if (idx === -1) {
+      // Check whether the incoming record actually has meaningful scores/data
+      const hasAnyMeaningfulData =
+        ([1, 2, 3, 4] as const).some(n =>
+          isFilledAssessmentVal((inc as any)[`tp${n}Tugas1`]) ||
+          isFilledAssessmentVal((inc as any)[`tp${n}Tugas2`]) ||
+          isFilledAssessmentVal((inc as any)[`tp${n}Uh`]) ||
+          isPositiveAssessmentNum((inc as any)[`nilaiTp${n}`]) ||
+          isPositiveAssessmentNum((inc as any)[`tp${n}Grade`])
+        ) ||
+        isPositiveAssessmentNum(inc.nilaiKokurikuler) ||
+        isPositiveAssessmentNum(inc.nilaiPts) ||
+        isPositiveAssessmentNum(inc.nilaiPas) ||
+        isPositiveAssessmentNum(inc.nilaiAkhirMapel);
+
+      if (!hasAnyMeaningfulData) continue;
+
+      recalculateAssessmentScoresTopLevel(inc);
+      workingList.push(inc);
+      const newIdx = workingList.length - 1;
+      byId.set(inc.id, newIdx);
+      if (ck) byComposite.set(ck, newIdx);
+      addedItems.push(inc);
+      continue;
+    }
+
+    const cur = workingList[idx];
+    let recordHealed = false;
+
+    // 1. Heal missing TP1..TP4 fields non-destructively (ONLY fill fields that are empty in cur)
+    ([1, 2, 3, 4] as const).forEach(num => {
+      const idKey = `tp${num}Id` as keyof MerdekaAssessment;
+      const nameKey = `tp${num}Name` as keyof MerdekaAssessment;
+      const t1Key = `tp${num}Tugas1` as keyof MerdekaAssessment;
+      const t2Key = `tp${num}Tugas2` as keyof MerdekaAssessment;
+      const uhKey = `tp${num}Uh` as keyof MerdekaAssessment;
+      const nilaiKey = `nilaiTp${num}` as keyof MerdekaAssessment;
+      const gradeKey = `tp${num}Grade` as keyof MerdekaAssessment;
+
+      let slotRestored = false;
+
+      if (!isFilledAssessmentVal(cur[t1Key]) && isFilledAssessmentVal(inc[t1Key])) {
+        (cur as any)[t1Key] = inc[t1Key];
+        slotRestored = true;
+      }
+      if (!isFilledAssessmentVal(cur[t2Key]) && isFilledAssessmentVal(inc[t2Key])) {
+        (cur as any)[t2Key] = inc[t2Key];
+        slotRestored = true;
+      }
+      if (!isFilledAssessmentVal(cur[uhKey]) && isFilledAssessmentVal(inc[uhKey])) {
+        (cur as any)[uhKey] = inc[uhKey];
+        slotRestored = true;
+      }
+      if (!isPositiveAssessmentNum(cur[nilaiKey]) && isPositiveAssessmentNum(inc[nilaiKey])) {
+        (cur as any)[nilaiKey] = Number(inc[nilaiKey]);
+        slotRestored = true;
+      }
+      if (!isPositiveAssessmentNum(cur[gradeKey]) && isPositiveAssessmentNum(inc[gradeKey])) {
+        (cur as any)[gradeKey] = Number(inc[gradeKey]);
+        slotRestored = true;
+      }
+
+      // Restore TP name/id when slot has restored scores OR current tpName is empty while backup had it
+      if (!isFilledAssessmentVal(cur[nameKey]) && isFilledAssessmentVal(inc[nameKey])) {
+        const slotHasAnyScore =
+          isFilledAssessmentVal(cur[t1Key]) ||
+          isFilledAssessmentVal(cur[t2Key]) ||
+          isFilledAssessmentVal(cur[uhKey]) ||
+          isPositiveAssessmentNum(cur[nilaiKey]) ||
+          isPositiveAssessmentNum(cur[gradeKey]);
+        if (slotHasAnyScore) {
+          (cur as any)[nameKey] = inc[nameKey];
+          if (!cur[idKey] && inc[idKey]) {
+            (cur as any)[idKey] = inc[idKey];
+          }
+          recordHealed = true;
+        }
+      }
+
+      if (slotRestored) {
+        restoredSlots++;
+        recordHealed = true;
+      }
+    });
+
+    // 2. Heal missing Kokurikuler, PTS, PAS scores when currently empty/0 and backup has positive value
+    if (!isPositiveAssessmentNum(cur.nilaiKokurikuler) && isPositiveAssessmentNum(inc.nilaiKokurikuler)) {
+      cur.nilaiKokurikuler = Number(inc.nilaiKokurikuler);
+      restoredSlots++;
+      recordHealed = true;
+    }
+    if (!isPositiveAssessmentNum(cur.nilaiPts) && isPositiveAssessmentNum(inc.nilaiPts)) {
+      cur.nilaiPts = Number(inc.nilaiPts);
+      restoredSlots++;
+      recordHealed = true;
+    }
+    if (!isPositiveAssessmentNum(cur.nilaiPas) && isPositiveAssessmentNum(inc.nilaiPas)) {
+      cur.nilaiPas = Number(inc.nilaiPas);
+      restoredSlots++;
+      recordHealed = true;
+    }
+
+    // 3. Heal missing/default deskripsiCapaian if backup has a custom one
+    const curDesc = String(cur.deskripsiCapaian || "").trim();
+    const incDesc = String(inc.deskripsiCapaian || "").trim();
+    const isDefaultDesc = !curDesc || curDesc === "Telah menunjukkan kompetensi sesuai kriteria.";
+    if (isDefaultDesc && incDesc && incDesc !== "Telah menunjukkan kompetensi sesuai kriteria.") {
+      cur.deskripsiCapaian = incDesc;
+      recordHealed = true;
+    }
+
+    if (recordHealed) {
+      recalculateAssessmentScoresTopLevel(cur);
+      touchedIndices.add(idx);
+    }
+  }
+
+  touchedIndices.forEach(idx => updatedItems.push(workingList[idx]));
+  return { addedItems, updatedItems, restoredSlots };
+}
+
+function extractMerdekaAssessmentsFromSnapshotPayload(raw: any): MerdekaAssessment[] {
+  let obj = raw;
+  if (!obj) return [];
+  if (typeof obj === "string") {
+    try { obj = JSON.parse(obj); } catch { return []; }
+  }
+  if (!obj || typeof obj !== "object") return [];
+
+  const candidates = [
+    obj,
+    obj.snapshot,
+    obj.data,
+    obj.collections,
+    obj.db,
+    obj.backup
+  ];
+  for (const cand of candidates) {
+    if (!cand) continue;
+    let parsed = cand;
+    if (typeof parsed === "string") {
+      try { parsed = JSON.parse(parsed); } catch { continue; }
+    }
+    if (parsed && typeof parsed === "object") {
+      if (Array.isArray(parsed.merdekaAssessments)) return parsed.merdekaAssessments;
+      if (Array.isArray(parsed.merdeka_assessments)) return parsed.merdeka_assessments;
+    }
+  }
+  return [];
+}
+
+async function recoverMissingAssessmentsFromBackups(options?: {
+  backupId?: string;
+  uploadedSnapshot?: any;
+  dryRun?: boolean;
+  persistToMysql?: boolean;
+}): Promise<{
+  scannedBackups: number;
+  backupsWithAssessments: Array<{
+    id: string;
+    label: string;
+    createdAt: string;
+    totalAssessments: number;
+    recoverableAdded: number;
+    recoverableHealed: number;
+    recoverableSlots: number;
+  }>;
+  addedRecords: number;
+  healedRecords: number;
+  restoredSlots: number;
+  mysqlSaved: boolean;
+  safetyBackupPath: string | null;
+}> {
+  const dryRun = Boolean(options?.dryRun);
+  const persistToMysql = options?.persistToMysql !== false;
+
+  const sources: Array<{ id: string; label: string; createdAt: string; assessments: MerdekaAssessment[] }> = [];
+
+  if (options?.uploadedSnapshot) {
+    const arr = extractMerdekaAssessmentsFromSnapshotPayload(options.uploadedSnapshot);
+    sources.push({
+      id: "uploaded-file",
+      label: "File Backup Lokal (.json)",
+      createdAt: new Date().toISOString(),
+      assessments: arr
+    });
+  } else {
+    // 1. Discover standard backups from backups/ directory
+    const discovered = discoverDiskBackups();
+    const filteredDiscovered = options?.backupId
+      ? discovered.filter(b => b.id === options.backupId)
+      : discovered;
+
+    for (const meta of filteredDiscovered) {
+      const content = readDiskBackupFileById(meta.id);
+      if (!content) continue;
+      const arr = extractMerdekaAssessmentsFromSnapshotPayload(content);
+      if (arr.length > 0) {
+        sources.push({
+          id: meta.id,
+          label: meta.description || meta.id,
+          createdAt: meta.createdAt || "",
+          assessments: arr
+        });
+      }
+    }
+
+    // 2. Also scan any pre_tp_cleanup_assessments_*.json or pre_recovery_assessments_*.json safety snapshots
+    if (!options?.backupId) {
+      try {
+        const backupDir = path.join(process.cwd(), "backups");
+        if (fs.existsSync(backupDir)) {
+          const safetyFiles = fs.readdirSync(backupDir)
+            .filter(f => (f.startsWith("pre_tp_cleanup_assessments_") || f.startsWith("pre_recovery_assessments_")) && f.endsWith(".json"))
+            .sort()
+            .reverse();
+          for (const fname of safetyFiles) {
+            try {
+              const raw = fs.readFileSync(path.join(backupDir, fname), "utf8");
+              const parsed = JSON.parse(raw);
+              const arr = extractMerdekaAssessmentsFromSnapshotPayload(parsed);
+              if (arr.length > 0) {
+                sources.push({
+                  id: fname.replace(/\.json$/, ""),
+                  label: `Arsip Pengaman (${fname})`,
+                  createdAt: parsed._backedUpAt || "",
+                  assessments: arr
+                });
+              }
+            } catch {}
+          }
+        }
+      } catch {}
+    }
+
+    // Sort newest first so freshest intact scores win, while older backups fill any remaining gaps
+    sources.sort((a, b) => String(b.createdAt || "").localeCompare(String(a.createdAt || "")));
+  }
+
+  const backupsWithAssessments: Array<{
+    id: string;
+    label: string;
+    createdAt: string;
+    totalAssessments: number;
+    recoverableAdded: number;
+    recoverableHealed: number;
+    recoverableSlots: number;
+  }> = [];
+
+  // Create working copy if dryRun so cumulative multi-backup preview is accurate without mutating live memory
+  const workingTarget: MerdekaAssessment[] = dryRun
+    ? merdekaAssessments.map(item => ({ ...item }))
+    : merdekaAssessments;
+
+  let safetyBackupPath: string | null = null;
+  const allTouchedById = new Map<string, MerdekaAssessment>();
+  let totalAdded = 0;
+  let totalHealed = 0;
+  let totalSlots = 0;
+
+  // For dryRun check first whether anything will change; if real run, write safety backup before mutating
+  if (!dryRun && sources.length > 0) {
+    const previewWorking = merdekaAssessments.map(item => ({ ...item }));
+    let willChange = false;
+    for (const src of sources) {
+      const check = mergeMerdekaAssessmentsFieldLevel(previewWorking, src.assessments, { dryRun: false });
+      if (check.addedItems.length > 0 || check.updatedItems.length > 0) {
+        willChange = true;
+        break;
+      }
+    }
+    if (willChange && merdekaAssessments.length > 0) {
+      safetyBackupPath = saveAssessmentSafetyBackupToDisk("pre_recovery_assessments", merdekaAssessments);
+    }
+  }
+
+  for (const src of sources) {
+    const res = mergeMerdekaAssessmentsFieldLevel(workingTarget, src.assessments, { dryRun: false });
+    backupsWithAssessments.push({
+      id: src.id,
+      label: src.label,
+      createdAt: src.createdAt,
+      totalAssessments: src.assessments.length,
+      recoverableAdded: res.addedItems.length,
+      recoverableHealed: res.updatedItems.length,
+      recoverableSlots: res.restoredSlots
+    });
+
+    totalAdded += res.addedItems.length;
+    totalHealed += res.updatedItems.length;
+    totalSlots += res.restoredSlots;
+
+    res.addedItems.forEach(item => allTouchedById.set(item.id, item));
+    res.updatedItems.forEach(item => allTouchedById.set(item.id, item));
+  }
+
+  let mysqlSaved = false;
+  if (!dryRun && allTouchedById.size > 0) {
+    const touchedList = Array.from(allTouchedById.values());
+    if (persistToMysql) {
+      try {
+        const batchRes = await directSaveEntitiesBatchToMysql("merdekaAssessments", touchedList);
+        mysqlSaved = Boolean(batchRes?.success);
+      } catch (err) {
+        console.warn("[Assessment Recovery] Gagal simpan hasil pemulihan ke MySQL:", err);
+      }
+    }
+    saveState();
+  }
+
+  return {
+    scannedBackups: sources.length,
+    backupsWithAssessments,
+    addedRecords: totalAdded,
+    healedRecords: totalHealed,
+    restoredSlots: totalSlots,
+    mysqlSaved,
+    safetyBackupPath
+  };
+}
+
 function rebuildLegacyTpDescriptionsMap() {
   const rebuilt: Record<string, any> = {};
   const sorted = [...curriculumTpDescriptions].sort((a, b) =>
@@ -3316,9 +3759,13 @@ function rebuildLegacyTpDescriptionsMap() {
 async function reconcileAndCleanDeletedAndDuplicateTps(options?: {
   persistToMysql?: boolean;
   deletedTargets?: SharedLearningObjective[];
+  cleanAssessments?: boolean;
+  clearScores?: boolean;
 }): Promise<TpCleanupStats> {
   const persistToMysql = options?.persistToMysql !== false;
   const deletedTargets = options?.deletedTargets || [];
+  const cleanAssessments = Boolean(options?.cleanAssessments);
+  const clearScores = Boolean(options?.clearScores);
   const nowIso = new Date().toISOString();
 
   const stats: TpCleanupStats = {
@@ -3527,141 +3974,123 @@ async function reconcileAndCleanDeletedAndDuplicateTps(options?: {
 
   rebuildLegacyTpDescriptionsMap();
 
-  // --- PHASE 3: Bersihkan TP yang sudah dihapus Waka Kurikulum dari merdekaAssessments (Penilaian) ---
-  const hasBankData = sharedLearningObjectives.length > 0 || tombstones.length > 0 || deletedTargets.length > 0;
+  // --- PHASE 3: Sinkronisasi & pembersihan referensi TP pada merdekaAssessments (100% AMAN — TIDAK PERNAH MENGHAPUS NILAI SISWA) ---
   const modifiedAssessments: MerdekaAssessment[] = [];
 
-  merdekaAssessments.forEach(ass => {
-    const assGrade = extractGradeDigit(ass.className || '');
-    const assSem = String(ass.semester || (schoolIdentity as any).activeSemester || 'Ganjil').trim();
-    const scopeKey = getTpScopeKey(undefined, ass.subject, assGrade, assSem);
-    const activeInScope = activeByScope.get(scopeKey) || [];
-    const tombstonesInScope = tombstonesByScope.get(scopeKey) || [];
-    const descsInScope = descByScope.get(scopeKey) || [];
-    const deletedTargetsInScope = deletedTargets.filter(d =>
-      getTpScopeKey(d.subjectId, d.subjectName, d.gradeLevel, d.semester) === scopeKey
-    );
+  if (cleanAssessments) {
+    const preCleanupCandidates: MerdekaAssessment[] = [];
 
-    let assChanged = false;
-
-    ([1, 2, 3, 4] as const).forEach(num => {
-      const idKey = `tp${num}Id` as 'tp1Id' | 'tp2Id' | 'tp3Id' | 'tp4Id';
-      const nameKey = `tp${num}Name` as 'tp1Name' | 'tp2Name' | 'tp3Name' | 'tp4Name';
-      const t1Key = `tp${num}Tugas1` as keyof MerdekaAssessment;
-      const t2Key = `tp${num}Tugas2` as keyof MerdekaAssessment;
-      const uhKey = `tp${num}Uh` as keyof MerdekaAssessment;
-      const nilaiKey = `nilaiTp${num}` as keyof MerdekaAssessment;
-      const gradeKey = `tp${num}Grade` as keyof MerdekaAssessment;
-
-      const tpId = String((ass as any)[idKey] || '').trim();
-      const tpName = String((ass as any)[nameKey] || '').trim();
-      const normName = normalizeTpText(tpName);
-      const hasScores =
-        ass[t1Key] !== undefined ||
-        ass[t2Key] !== undefined ||
-        ass[uhKey] !== undefined ||
-        ass[nilaiKey] !== undefined ||
-        ass[gradeKey] !== undefined;
-
-      if (!tpId && !tpName && !hasScores) return;
-
-      // 1. Jika tpId merupakan ID duplikat yang baru saja digabungkan -> arahkan ke TP pemenang
-      if (tpId && redirectedIdMap.has(tpId)) {
-        const winner = redirectedIdMap.get(tpId)!;
-        (ass as any)[idKey] = winner.id;
-        (ass as any)[nameKey] = winner.title;
-        assChanged = true;
-        return;
-      }
-
-      // 2. Jika tpId masih aktif di Bank TP Bersama -> sinkronkan judul terbarunya
-      if (tpId && activeById.has(tpId)) {
-        const activeTp = activeById.get(tpId)!;
-        if (tpName !== activeTp.title) {
-          (ass as any)[nameKey] = activeTp.title;
-          assChanged = true;
-        }
-        return;
-      }
-
-      const activeForSlot = activeInScope.find(t => Number(t.tpNumber) === num);
-      const activeByTitle = normName.length >= 5
-        ? activeInScope.find(t => normalizeTpText(t.title) === normName)
-        : undefined;
-
-      // 3. Cek apakah cocok secara eksplisit dengan target yang baru dihapus
-      const explicitlyDeleted = deletedTargetsInScope.some(d =>
-        (tpId && d.id === tpId) ||
-        (normName.length >= 5 && normalizeTpText(d.title) === normName) ||
-        (Number(d.tpNumber) === num && !activeForSlot && !activeByTitle)
+    merdekaAssessments.forEach(ass => {
+      const assGrade = extractGradeDigit(ass.className || '');
+      const assSem = String(ass.semester || (schoolIdentity as any).activeSemester || 'Ganjil').trim();
+      const scopeKey = getTpScopeKey(undefined, ass.subject, assGrade, assSem);
+      const activeInScope = activeByScope.get(scopeKey) || [];
+      const deletedTargetsInScope = deletedTargets.filter(d =>
+        getTpScopeKey(d.subjectId, d.subjectName, d.gradeLevel, d.semester) === scopeKey
       );
-      if (explicitlyDeleted) {
-        if (clearAssessmentTpSlot(ass, num)) {
-          assChanged = true;
-          stats.cleanedAssessmentSlots++;
-        }
-        return;
-      }
 
-      // 4. Jika tpId menunjuk ke TP yang sudah tidak ada di Bank TP Bersama
-      if (tpId && hasBankData && !activeById.has(tpId)) {
-        if (activeByTitle) {
-          (ass as any)[idKey] = activeByTitle.id;
-          (ass as any)[nameKey] = activeByTitle.title;
+      let assChanged = false;
+      const beforeSnapshot = { ...ass };
+
+      ([1, 2, 3, 4] as const).forEach(num => {
+        const idKey = `tp${num}Id` as 'tp1Id' | 'tp2Id' | 'tp3Id' | 'tp4Id';
+        const nameKey = `tp${num}Name` as 'tp1Name' | 'tp2Name' | 'tp3Name' | 'tp4Name';
+
+        const tpId = String((ass as any)[idKey] || '').trim();
+        const tpName = String((ass as any)[nameKey] || '').trim();
+        const normName = normalizeTpText(tpName);
+
+        if (!tpId && !tpName) return;
+
+        // 1. Jika tpId merupakan ID duplikat yang baru saja digabungkan -> arahkan ke TP pemenang (nilai tetap utuh!)
+        if (tpId && redirectedIdMap.has(tpId)) {
+          const winner = redirectedIdMap.get(tpId)!;
+          (ass as any)[idKey] = winner.id;
+          (ass as any)[nameKey] = winner.title;
           assChanged = true;
           return;
         }
-        if (clearAssessmentTpSlot(ass, num)) {
-          assChanged = true;
-          stats.cleanedAssessmentSlots++;
+
+        // 2. Jika tpId masih aktif di Bank TP Bersama -> sinkronkan judul terbarunya (nilai tetap utuh!)
+        if (tpId && activeById.has(tpId)) {
+          const activeTp = activeById.get(tpId)!;
+          if (tpName !== activeTp.title) {
+            (ass as any)[nameKey] = activeTp.title;
+            assChanged = true;
+          }
+          return;
         }
-        return;
-      }
 
-      // 5. Jika nama TP cocok dengan tombstone penghapusan Waka Kurikulum (dan bukan TP aktif)
-      if (normName.length >= 5 && !activeByTitle && matchesDeletedTpTombstone({
-        subject: ass.subject,
-        gradeLevel: assGrade,
-        semester: assSem,
-        title: tpName
-      })) {
-        if (clearAssessmentTpSlot(ass, num)) {
-          assChanged = true;
-          stats.cleanedAssessmentSlots++;
-        }
-        return;
-      }
+        const activeByTitle = normName.length >= 5
+          ? activeInScope.find(t => normalizeTpText(t.title) === normName)
+          : undefined;
 
-      // 6. Jika TP sudah dihapus Waka sebelumnya (sebelum tombstone ada):
-      // - Ada TP aktif lain pada mapel/jenjang/semester ini (atau record curriculum_tp_levels sudah dikosongkan slot-nya)
-      // - Slot nomor ini TIDAK punya TP aktif di Bank TP Bersama
-      // - Dan nama TP pada penilaian tidak cocok dengan TP aktif manapun
-      if (!activeForSlot && !activeByTitle) {
-        const descHasEmptySlot = descsInScope.length > 0 && descsInScope.every(d => !String((d as any)[nameKey] || '').trim());
-        const tombstoneForSlot = tombstonesInScope.some(t => Number(t.tpNumber) === num);
-
-        if ((tpName && (activeInScope.length > 0 || descHasEmptySlot || tombstonesInScope.length > 0)) || tombstoneForSlot) {
-          if (clearAssessmentTpSlot(ass, num)) {
+        // 3. Cek apakah cocok secara EKSPLISIT dengan target yang baru dihapus (HANYA cocok berdasarkan ID tepat atau Judul tepat — JANGAN berdasarkan nomor slot!)
+        const explicitlyDeleted = deletedTargetsInScope.some(d =>
+          (tpId && d.id === tpId) ||
+          (normName.length >= 5 && normalizeTpText(d.title) === normName)
+        );
+        if (explicitlyDeleted) {
+          // PENTING: Hanya bersihkan label/referensi TP (tpXId & tpXName); nilai siswa (tugas/UH/nilaiTp) TETAP AMAN dan tidak dihapus kecuali clearScores=true!
+          if (clearAssessmentTpSlot(ass, num, clearScores)) {
             assChanged = true;
             stats.cleanedAssessmentSlots++;
           }
           return;
         }
-      }
 
-      // 7. Jika nama TP cocok dengan TP aktif di Bank TP Bersama namun belum punya tpId -> tautkan
-      if (!tpId && activeByTitle) {
-        (ass as any)[idKey] = activeByTitle.id;
-        assChanged = true;
+        // 4. Jika nama TP cocok dengan tombstone penghapusan Waka Kurikulum (dan bukan TP aktif) -> bersihkan label TP saja, lindungi nilai siswa!
+        if (normName.length >= 5 && !activeByTitle && matchesDeletedTpTombstone({
+          subject: ass.subject,
+          gradeLevel: assGrade,
+          semester: assSem,
+          title: tpName
+        })) {
+          if (clearAssessmentTpSlot(ass, num, clearScores)) {
+            assChanged = true;
+            stats.cleanedAssessmentSlots++;
+          }
+          return;
+        }
+
+        // 5. Jika tpId menunjuk ke ID lama yang tidak ada di Bank TP:
+        // tautkan ke activeByTitle jika cocok, atau lepas tpId yatim saja TANPA menghapus nama maupun nilai siswa!
+        if (tpId && !activeById.has(tpId)) {
+          if (activeByTitle) {
+            (ass as any)[idKey] = activeByTitle.id;
+            (ass as any)[nameKey] = activeByTitle.title;
+            assChanged = true;
+          } else {
+            (ass as any)[idKey] = undefined;
+            assChanged = true;
+          }
+          return;
+        }
+
+        // 6. Jika nama TP cocok dengan TP aktif di Bank TP Bersama namun belum punya tpId -> tautkan
+        if (!tpId && activeByTitle) {
+          (ass as any)[idKey] = activeByTitle.id;
+          assChanged = true;
+        }
+      });
+
+      if (assChanged) {
+        preCleanupCandidates.push(beforeSnapshot);
+        if (clearScores) {
+          recalculateAssessmentScoresTopLevel(ass);
+        } else {
+          ass.updatedAt = nowIso;
+        }
+        modifiedAssessments.push(ass);
+        stats.cleanedAssessmentRecords++;
       }
     });
 
-    if (assChanged) {
-      recalculateAssessmentScoresTopLevel(ass);
-      modifiedAssessments.push(ass);
-      stats.cleanedAssessmentRecords++;
+    // Simpan arsip pengaman otomatis sebelum menyimpan perubahan penilaian ke MySQL
+    if (preCleanupCandidates.length > 0) {
+      saveAssessmentSafetyBackupToDisk("pre_tp_cleanup_assessments", preCleanupCandidates);
     }
-  });
+  }
 
   // --- PHASE 4: Persist seluruh perubahan pembersihan ke MySQL ---
   if (persistToMysql) {
@@ -5240,12 +5669,12 @@ async function startServer() {
     recordCounts("teachingJournals", tjRes);
     if (tjRes.addedItems.length > 0) persistPromises.push(persistEntities("journal", tjRes.addedItems));
 
-    // 9. Merdeka Assessments (preserve newer updates)
-    const maRes = mergeArrayCollection({
-      target: merdekaAssessments,
-      incoming: getArray(["merdekaAssessments"]),
-      shouldUpgradeExisting: shouldUpgradeNewerTimestamp
-    });
+    // 9. Merdeka Assessments (Field-level non-destructive recovery: pulihkan record hilang & slot nilai kosong tanpa menimpa nilai baru)
+    const maRes = mergeMerdekaAssessmentsFieldLevel(
+      merdekaAssessments,
+      getArray(["merdekaAssessments", "merdeka_assessments"]),
+      { dryRun: false }
+    );
     recordCounts("merdekaAssessments", maRes);
     const touchedMa = [...maRes.addedItems, ...maRes.updatedItems];
     if (touchedMa.length > 0) persistPromises.push(persistEntities("merdekaAssessments", touchedMa));
@@ -5499,6 +5928,49 @@ async function startServer() {
     } catch (err: any) {
       console.error("Error restoring uploaded backup:", err);
       res.status(500).json({ error: "Gagal merestorasi backup lokal: " + err.message });
+    }
+  });
+
+  // Assessment-Specific Non-Destructive Recovery Preview (scans disk backups without mutating DB)
+  app.get("/api/admin/assessments/recovery-preview", async (req, res) => {
+    try {
+      const preview = await recoverMissingAssessmentsFromBackups({ dryRun: true, persistToMysql: false });
+      res.json({
+        success: true,
+        currentAssessmentCount: merdekaAssessments.length,
+        ...preview
+      });
+    } catch (err: any) {
+      console.error("Error previewing assessment recovery:", err);
+      res.status(500).json({ error: "Gagal memindai arsip backup penilaian: " + (err?.message || err) });
+    }
+  });
+
+  // Assessment-Specific Non-Destructive Recovery Execution (from all server backups, specific backupId, or uploaded JSON snapshot)
+  app.post("/api/admin/assessments/recover", async (req, res) => {
+    try {
+      const { backupId, snapshot } = req.body || {};
+      if (backupId && !/^[a-zA-Z0-9._-]+$/.test(String(backupId))) {
+        return res.status(400).json({ error: "ID backup tidak valid." });
+      }
+      const result = await recoverMissingAssessmentsFromBackups({
+        backupId: backupId ? String(backupId) : undefined,
+        uploadedSnapshot: snapshot || undefined,
+        dryRun: false,
+        persistToMysql: true
+      });
+      res.json({
+        success: true,
+        currentAssessmentCount: merdekaAssessments.length,
+        ...result,
+        message:
+          result.addedRecords > 0 || result.healedRecords > 0
+            ? `Berhasil memulihkan ${result.addedRecords} data penilaian hilang dan melengkapi ${result.healedRecords} data penilaian (${result.restoredSlots} slot nilai TP/PTS/PAS) ke MySQL tanpa menimpa nilai terbaru.`
+            : "Seluruh data penilaian pada database saat ini sudah lengkap dibandingkan arsip backup yang tersedia."
+      });
+    } catch (err: any) {
+      console.error("Error recovering assessments:", err);
+      res.status(500).json({ error: "Gagal memulihkan data penilaian: " + (err?.message || err) });
     }
   });
 
@@ -8940,25 +9412,25 @@ async function startServer() {
         tp1Id: tp1Id || (existing ? existing.tp1Id : undefined),
         tp1Name: tp1Name || (existing ? existing.tp1Name : undefined),
         tp1Tugas1: resolveTpField(tp1Tugas1, existing?.tp1Tugas1),
-        tp1Tugas2: undefined,
+        tp1Tugas2: resolveTpField(tp1Tugas2, existing?.tp1Tugas2),
         tp1Uh: resolveTpField(tp1Uh, existing?.tp1Uh),
 
         tp2Id: tp2Id || (existing ? existing.tp2Id : undefined),
         tp2Name: tp2Name || (existing ? existing.tp2Name : undefined),
         tp2Tugas1: resolveTpField(tp2Tugas1, existing?.tp2Tugas1),
-        tp2Tugas2: undefined,
+        tp2Tugas2: resolveTpField(tp2Tugas2, existing?.tp2Tugas2),
         tp2Uh: resolveTpField(tp2Uh, existing?.tp2Uh),
 
         tp3Id: tp3Id || (existing ? existing.tp3Id : undefined),
         tp3Name: tp3Name || (existing ? existing.tp3Name : undefined),
         tp3Tugas1: resolveTpField(tp3Tugas1, existing?.tp3Tugas1),
-        tp3Tugas2: undefined,
+        tp3Tugas2: resolveTpField(tp3Tugas2, existing?.tp3Tugas2),
         tp3Uh: resolveTpField(tp3Uh, existing?.tp3Uh),
 
         tp4Id: tp4Id || (existing ? existing.tp4Id : undefined),
         tp4Name: tp4Name || (existing ? existing.tp4Name : undefined),
         tp4Tugas1: resolveTpField(tp4Tugas1, existing?.tp4Tugas1),
-        tp4Tugas2: undefined,
+        tp4Tugas2: resolveTpField(tp4Tugas2, existing?.tp4Tugas2),
         tp4Uh: resolveTpField(tp4Uh, existing?.tp4Uh),
 
         nilaiKokurikuler: parsedKoku !== undefined ? parsedKoku : (existing?.nilaiKokurikuler ?? 0),
@@ -10387,32 +10859,38 @@ async function startServer() {
 
     const cleanupStats = await reconcileAndCleanDeletedAndDuplicateTps({
       persistToMysql: true,
-      deletedTargets: removedTps
+      deletedTargets: removedTps,
+      cleanAssessments: true,
+      clearScores: false
     });
 
     saveState();
 
     res.json({
       success: true,
-      message: `TP [${deleted.code}] berhasil dihapus dari Bank TP Bersama${cleanupStats.cleanedAssessmentRecords > 0 ? ` serta dibersihkan dari ${cleanupStats.cleanedAssessmentRecords} data penilaian` : ''}.`,
+      message: `TP [${deleted.code}] berhasil dihapus dari Bank TP Bersama${cleanupStats.cleanedAssessmentRecords > 0 ? ` (label TP dibersihkan dari ${cleanupStats.cleanedAssessmentRecords} data penilaian tanpa menghapus nilai siswa)` : ''}.`,
       cleanupStats
     });
   });
 
-  // 4b. POST: Bersihkan TP yang sudah dihapus Waka Kurikulum (termasuk di penilaian) & duplikat ID TP lama
+  // 4b. POST: Bersihkan TP yang sudah dihapus Waka Kurikulum (hanya label TP — nilai siswa tetap aman) & duplikat ID TP lama
   app.post("/api/curriculum/shared-tps/cleanup", async (req, res) => {
     const { userRole } = req.body || {};
     if (userRole && !['waka_kurikulum', 'admin', 'principal'].includes(String(userRole).toLowerCase())) {
       return res.status(403).json({ error: "Akses ditolak. Pembersihan Bank TP hanya dapat dilakukan oleh Waka Kurikulum atau Admin." });
     }
 
-    const stats = await reconcileAndCleanDeletedAndDuplicateTps({ persistToMysql: true });
+    const stats = await reconcileAndCleanDeletedAndDuplicateTps({
+      persistToMysql: true,
+      cleanAssessments: true,
+      clearScores: false
+    });
     saveState();
 
     const totalRemovedTps = stats.removedDummyTps + stats.removedTombstonedTps + stats.removedDuplicateTps;
     res.json({
       success: true,
-      message: `Pembersihan TP selesai: ${totalRemovedTps} TP terhapus/duplikat dihapus, ${stats.cleanedTpLevelSlots} slot TP tingkat dibersihkan, dan ${stats.cleanedAssessmentRecords} data penilaian (${stats.cleanedAssessmentSlots} slot nilai TP) diperbarui.`,
+      message: `Pembersihan TP selesai: ${totalRemovedTps} TP terhapus/duplikat dihapus, ${stats.cleanedTpLevelSlots} slot TP tingkat dibersihkan, dan ${stats.cleanedAssessmentRecords} referensi label TP pada penilaian diperbarui (seluruh angka nilai siswa tetap aman).`,
       stats,
       remainingTps: sharedLearningObjectives.length
     });

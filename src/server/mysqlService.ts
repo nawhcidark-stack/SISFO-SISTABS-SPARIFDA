@@ -5089,6 +5089,7 @@ export async function directDeleteEntityFromMysql(entityType: string, id: string
       merdeka: 'merdeka_assessments',
       merdeka_assessment: 'merdeka_assessments',
       merdekaassessments: 'merdeka_assessments',
+      merdeka_assessments: 'merdeka_assessments',
       schedule: 'class_schedules',
       class_schedule: 'class_schedules',
       classschedules: 'class_schedules',

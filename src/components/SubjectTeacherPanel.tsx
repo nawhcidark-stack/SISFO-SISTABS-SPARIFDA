@@ -696,6 +696,9 @@ export default function SubjectTeacherPanel({
   const [excelPasteContent, setExcelPasteContent] = useState<string>('');
   const [excelParseError, setExcelParseError] = useState<string | null>(null);
   const [excelParsedPreview, setExcelParsedPreview] = useState<any[]>([]);
+  const [isApplyingExcelImport, setIsApplyingExcelImport] = useState<boolean>(false);
+  const [selectedGradeStudentIds, setSelectedGradeStudentIds] = useState<string[]>([]);
+  const [isDeletingGrades, setIsDeletingGrades] = useState<boolean>(false);
 
   // Get distinct classes from students
   const availableClasses = useMemo(() => {
@@ -1120,6 +1123,7 @@ export default function SubjectTeacherPanel({
 
     if (isScopeChange) {
       lastGradingScopeRef.current = currentScopeKey;
+      setSelectedGradeStudentIds([]);
       let restoredFromDraft = false;
       try {
         const rawDraft = localStorage.getItem(`draft_grades_subject_${currentScopeKey}`);
@@ -1386,9 +1390,14 @@ export default function SubjectTeacherPanel({
     }
   };
 
-  const applyExcelImportToState = () => {
+  const applyExcelImportToState = async () => {
+    setIsApplyingExcelImport(true);
     const updatedMap = { ...gradeInputMap };
+    const importBatchData: any[] = [];
+    const importedStudentIds: string[] = [];
     let importCount = 0;
+    let replacedFieldCount = 0;
+    let preservedFieldCount = 0;
 
     excelParsedPreview.forEach(item => {
       if (item.matched && item.studentId) {
@@ -1409,6 +1418,7 @@ export default function SubjectTeacherPanel({
           (a.semester || '').toLowerCase() === selectedSemesterGrading.toLowerCase() &&
           (a.academicYear || '').toLowerCase() === selectedYearGrading.toLowerCase()
         );
+        const studentObj = gradingClassStudents.find(s => s.id === item.studentId) || students.find(s => s.id === item.studentId);
 
         const existingVal = (stateVal: any, dbVal: any, dbFallback?: any) => {
           if (stateVal !== undefined && stateVal !== null && String(stateVal).trim() !== '') return String(stateVal);
@@ -1417,42 +1427,237 @@ export default function SubjectTeacherPanel({
           return '';
         };
 
-        dirtyStudentsRef.current.add(item.studentId);
-        updatedMap[item.studentId] = {
-          ...existingState,
-          tp1Tugas1: pickImportedGradeValue(item.tp1Tugas1, existingVal(existingState.tp1Tugas1, existingDb?.tp1Tugas1, existingDb?.tp1Grade)),
-          tp1Uh: pickImportedGradeValue(item.tp1Uh, existingVal(existingState.tp1Uh, existingDb?.tp1Uh)),
-
-          tp2Tugas1: pickImportedGradeValue(item.tp2Tugas1, existingVal(existingState.tp2Tugas1, existingDb?.tp2Tugas1, existingDb?.tp2Grade)),
-          tp2Uh: pickImportedGradeValue(item.tp2Uh, existingVal(existingState.tp2Uh, existingDb?.tp2Uh)),
-
-          tp3Tugas1: pickImportedGradeValue(item.tp3Tugas1, existingVal(existingState.tp3Tugas1, existingDb?.tp3Tugas1, existingDb?.tp3Grade)),
-          tp3Uh: pickImportedGradeValue(item.tp3Uh, existingVal(existingState.tp3Uh, existingDb?.tp3Uh)),
-
-          tp4Tugas1: pickImportedGradeValue(item.tp4Tugas1, existingVal(existingState.tp4Tugas1, existingDb?.tp4Tugas1, existingDb?.tp4Grade)),
-          tp4Uh: pickImportedGradeValue(item.tp4Uh, existingVal(existingState.tp4Uh, existingDb?.tp4Uh)),
-
-          kokurikuler: pickImportedGradeValue(item.kokurikuler, existingVal(existingState.kokurikuler, existingDb?.nilaiKokurikuler && Number(existingDb.nilaiKokurikuler) > 0 ? existingDb.nilaiKokurikuler : '')),
-          pts: pickImportedGradeValue(item.pts, existingVal(existingState.pts, existingDb?.nilaiPts && Number(existingDb.nilaiPts) > 0 ? existingDb.nilaiPts : '')),
-          pas: pickImportedGradeValue(item.pas, existingVal(existingState.pas, existingDb?.nilaiPas && Number(existingDb.nilaiPas) > 0 ? existingDb.nilaiPas : ''))
+        const mergeTracked = (imported: any, fallback: string) => {
+          const result = pickImportedGradeValue(imported, fallback);
+          if (isImportedGradeFilled(imported)) {
+            if (result !== fallback) replacedFieldCount++;
+          } else if (fallback !== '') {
+            preservedFieldCount++;
+          }
+          return result;
         };
+
+        const mergedEntry = {
+          ...existingState,
+          tp1Tugas1: mergeTracked(item.tp1Tugas1, existingVal(existingState.tp1Tugas1, existingDb?.tp1Tugas1, existingDb?.tp1Grade)),
+          tp1Uh: mergeTracked(item.tp1Uh, existingVal(existingState.tp1Uh, existingDb?.tp1Uh)),
+
+          tp2Tugas1: mergeTracked(item.tp2Tugas1, existingVal(existingState.tp2Tugas1, existingDb?.tp2Tugas1, existingDb?.tp2Grade)),
+          tp2Uh: mergeTracked(item.tp2Uh, existingVal(existingState.tp2Uh, existingDb?.tp2Uh)),
+
+          tp3Tugas1: mergeTracked(item.tp3Tugas1, existingVal(existingState.tp3Tugas1, existingDb?.tp3Tugas1, existingDb?.tp3Grade)),
+          tp3Uh: mergeTracked(item.tp3Uh, existingVal(existingState.tp3Uh, existingDb?.tp3Uh)),
+
+          tp4Tugas1: mergeTracked(item.tp4Tugas1, existingVal(existingState.tp4Tugas1, existingDb?.tp4Tugas1, existingDb?.tp4Grade)),
+          tp4Uh: mergeTracked(item.tp4Uh, existingVal(existingState.tp4Uh, existingDb?.tp4Uh)),
+
+          kokurikuler: mergeTracked(item.kokurikuler, existingVal(existingState.kokurikuler, existingDb?.nilaiKokurikuler && Number(existingDb.nilaiKokurikuler) > 0 ? existingDb.nilaiKokurikuler : '')),
+          pts: mergeTracked(item.pts, existingVal(existingState.pts, existingDb?.nilaiPts && Number(existingDb.nilaiPts) > 0 ? existingDb.nilaiPts : '')),
+          pas: mergeTracked(item.pas, existingVal(existingState.pas, existingDb?.nilaiPas && Number(existingDb.nilaiPas) > 0 ? existingDb.nilaiPas : ''))
+        };
+
+        updatedMap[item.studentId] = mergedEntry;
+        importedStudentIds.push(item.studentId);
         importCount++;
+
+        importBatchData.push({
+          studentId: item.studentId,
+          studentName: studentObj?.name || item.studentName,
+          className: studentObj?.class || selectedGradeClass,
+          subject: selectedSubject,
+          teacherName: currentTeacher.name,
+          teacherId: currentTeacher.username || currentTeacher.id,
+          semester: selectedSemesterGrading,
+          academicYear: selectedYearGrading,
+          preserveExistingOnEmpty: true,
+          tp1Id: tp1Id || undefined,
+          tp1Name: tp1InputName,
+          tp1Tugas1: mergedEntry.tp1Tugas1,
+          tp1Uh: mergedEntry.tp1Uh,
+          tp2Id: tp2Id || undefined,
+          tp2Name: tp2InputName || undefined,
+          tp2Tugas1: mergedEntry.tp2Tugas1,
+          tp2Uh: mergedEntry.tp2Uh,
+          tp3Id: tp3Id || undefined,
+          tp3Name: tp3InputName || undefined,
+          tp3Tugas1: mergedEntry.tp3Tugas1,
+          tp3Uh: mergedEntry.tp3Uh,
+          tp4Id: tp4Id || undefined,
+          tp4Name: tp4InputName || undefined,
+          tp4Tugas1: mergedEntry.tp4Tugas1,
+          tp4Uh: mergedEntry.tp4Uh,
+          nilaiPts: mergedEntry.pts !== '' ? Number(mergedEntry.pts) : undefined,
+          nilaiPas: mergedEntry.pas !== '' ? Number(mergedEntry.pas) : undefined,
+          nilaiKokurikuler: mergedEntry.kokurikuler !== '' ? Number(mergedEntry.kokurikuler) : undefined
+        });
       }
     });
 
     setGradeInputMap(updatedMap);
-    setHasUnsavedGrades(true);
-    setUnsavedCount(dirtyStudentsRef.current.size);
-    try {
-      localStorage.setItem(`draft_grades_subject_${lastGradingScopeRef.current}`, JSON.stringify(updatedMap));
-    } catch (e) {}
+
+    let savedToServer = false;
+    if (importBatchData.length > 0) {
+      try {
+        const res = await fetch('/api/merdeka-assessments', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(importBatchData)
+        });
+        if (res.ok) {
+          savedToServer = true;
+          importedStudentIds.forEach(id => dirtyStudentsRef.current.delete(id));
+          const remainingDirty = dirtyStudentsRef.current.size;
+          setHasUnsavedGrades(remainingDirty > 0);
+          setUnsavedCount(remainingDirty);
+          try {
+            if (remainingDirty === 0) {
+              localStorage.removeItem(`draft_grades_subject_${lastGradingScopeRef.current}`);
+            } else {
+              localStorage.setItem(`draft_grades_subject_${lastGradingScopeRef.current}`, JSON.stringify(updatedMap));
+            }
+          } catch (e) {}
+          fetchAssessments();
+          onRefresh();
+        }
+      } catch (err) {
+        console.warn('Gagal auto-save import nilai ke server:', err);
+      }
+    }
+
+    if (!savedToServer) {
+      importedStudentIds.forEach(id => dirtyStudentsRef.current.add(id));
+      setHasUnsavedGrades(true);
+      setUnsavedCount(dirtyStudentsRef.current.size);
+      try {
+        localStorage.setItem(`draft_grades_subject_${lastGradingScopeRef.current}`, JSON.stringify(updatedMap));
+      } catch (e) {}
+    }
+
+    setIsApplyingExcelImport(false);
     setShowExcelModal(false);
     setExcelPasteContent('');
     setExcelParsedPreview([]);
     setFeedback({
       type: 'success',
-      text: `🎉 Berhasil menerapkan nilai import untuk ${importCount} siswa ke tabel penilaian. Nilai lama pada kolom yang dikosongkan tetap aman dan tidak tertimpa.`
+      text: savedToServer
+        ? `🎉 Berhasil mengimpor & menyimpan nilai untuk ${importCount} siswa (${replacedFieldCount} nilai baru/berubah diterapkan, ${preservedFieldCount} nilai lama tetap dipertahankan karena kosong di Excel).`
+        : `🎉 Nilai import untuk ${importCount} siswa diterapkan ke tabel (${replacedFieldCount} diperbarui, ${preservedFieldCount} dipertahankan). Klik tombol Simpan untuk menyimpan ke database.`
     });
+  };
+
+  const toggleSelectGradeStudent = (studentId: string) => {
+    setSelectedGradeStudentIds(prev =>
+      prev.includes(studentId) ? prev.filter(id => id !== studentId) : [...prev, studentId]
+    );
+  };
+
+  const toggleSelectAllGradeStudents = () => {
+    const allIds = gradingClassStudents.map(s => s.id);
+    if (allIds.length > 0 && selectedGradeStudentIds.length === allIds.length) {
+      setSelectedGradeStudentIds([]);
+    } else {
+      setSelectedGradeStudentIds(allIds);
+    }
+  };
+
+  const clearStudentGradesLocally = (studentIds: string[]) => {
+    const idSet = new Set(studentIds);
+    setGradeInputMap(prev => {
+      const next = { ...prev };
+      studentIds.forEach(id => {
+        next[id] = {
+          tp1Tugas1: '', tp1Uh: '',
+          tp2Tugas1: '', tp2Uh: '',
+          tp3Tugas1: '', tp3Uh: '',
+          tp4Tugas1: '', tp4Uh: '',
+          kokurikuler: '', pts: '', pas: ''
+        };
+        dirtyStudentsRef.current.delete(id);
+      });
+      try {
+        if (dirtyStudentsRef.current.size === 0) {
+          localStorage.removeItem(`draft_grades_subject_${lastGradingScopeRef.current}`);
+        } else {
+          localStorage.setItem(`draft_grades_subject_${lastGradingScopeRef.current}`, JSON.stringify(next));
+        }
+      } catch (e) {}
+      return next;
+    });
+    setHasUnsavedGrades(dirtyStudentsRef.current.size > 0);
+    setUnsavedCount(dirtyStudentsRef.current.size);
+    setSelectedGradeStudentIds(prev => prev.filter(id => !idSet.has(id)));
+  };
+
+  const handleDeleteSingleStudentGrade = async (student: Student, matchedAss?: any) => {
+    if (!window.confirm(`Hapus seluruh nilai penilaian untuk ${student.name} pada mapel ${selectedSubject} (${selectedSemesterGrading} ${selectedYearGrading})?`)) {
+      return;
+    }
+    setIsDeletingGrades(true);
+    try {
+      if (matchedAss?.id) {
+        const res = await fetch(`/api/merdeka-assessments/${encodeURIComponent(matchedAss.id)}`, {
+          method: 'DELETE'
+        });
+        if (!res.ok) {
+          const errData = await res.json().catch(() => ({}));
+          setFeedback({ type: 'error', text: errData.error || 'Gagal menghapus nilai dari database.' });
+          return;
+        }
+      }
+      clearStudentGradesLocally([student.id]);
+      setFeedback({ type: 'success', text: `🗑️ Nilai penilaian ${student.name} (${selectedSubject}) berhasil dihapus.` });
+      fetchAssessments();
+      onRefresh();
+    } catch (err: any) {
+      setFeedback({ type: 'error', text: err?.message || 'Terjadi kesalahan saat menghapus nilai.' });
+    } finally {
+      setIsDeletingGrades(false);
+    }
+  };
+
+  const handleDeleteSelectedStudentGrades = async () => {
+    if (selectedGradeStudentIds.length === 0) return;
+    if (!window.confirm(`Hapus data penilaian untuk ${selectedGradeStudentIds.length} siswa terpilih pada mapel ${selectedSubject} (${selectedSemesterGrading} ${selectedYearGrading})?\nData yang dihapus akan dihilangkan dari database.`)) {
+      return;
+    }
+
+    setIsDeletingGrades(true);
+    try {
+      const savedIds = selectedGradeStudentIds
+        .map(studentId => {
+          const found = merdekaAssessments.find(a =>
+            a.studentId === studentId &&
+            isSameSubject(a.subject, selectedSubject) &&
+            (a.semester || '').toLowerCase() === selectedSemesterGrading.toLowerCase() &&
+            (a.academicYear || '').toLowerCase() === selectedYearGrading.toLowerCase()
+          );
+          return found?.id;
+        })
+        .filter((id): id is string => Boolean(id));
+
+      if (savedIds.length > 0) {
+        const res = await fetch('/api/merdeka-assessments/batch-delete', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ ids: savedIds })
+        });
+        if (!res.ok) {
+          const errData = await res.json().catch(() => ({}));
+          setFeedback({ type: 'error', text: errData.error || 'Gagal menghapus nilai terpilih dari database.' });
+          return;
+        }
+      }
+
+      const deletedCount = selectedGradeStudentIds.length;
+      clearStudentGradesLocally(selectedGradeStudentIds);
+      setFeedback({ type: 'success', text: `🗑️ Berhasil menghapus nilai penilaian untuk ${deletedCount} siswa terpilih (${selectedSubject}).` });
+      fetchAssessments();
+      onRefresh();
+    } catch (err: any) {
+      setFeedback({ type: 'error', text: err?.message || 'Terjadi kesalahan saat menghapus nilai terpilih.' });
+    } finally {
+      setIsDeletingGrades(false);
+    }
   };
 
   const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -3524,14 +3729,52 @@ export default function SubjectTeacherPanel({
             )}
           </div>
 
+          {/* Bulk Selection Delete Bar */}
+          {selectedGradeStudentIds.length > 0 && (
+            <div className="mb-3 flex flex-wrap items-center justify-between gap-3 px-4 py-2.5 bg-rose-50 border border-rose-200 rounded-2xl text-xs">
+              <div className="flex items-center gap-2 font-extrabold text-rose-900">
+                <Trash2 size={15} className="text-rose-600" />
+                <span>{selectedGradeStudentIds.length} siswa dipilih untuk penghapusan nilai</span>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setSelectedGradeStudentIds([])}
+                  disabled={isDeletingGrades}
+                  className="px-3 py-1.5 bg-white hover:bg-slate-100 text-slate-700 border border-slate-200 rounded-xl font-bold text-xs cursor-pointer transition-all"
+                >
+                  Batal Pilih
+                </button>
+                <button
+                  type="button"
+                  onClick={handleDeleteSelectedStudentGrades}
+                  disabled={isDeletingGrades}
+                  className="px-3.5 py-1.5 bg-rose-600 hover:bg-rose-700 disabled:opacity-50 text-white rounded-xl font-extrabold text-xs cursor-pointer transition-all flex items-center gap-1.5 shadow-sm"
+                >
+                  {isDeletingGrades ? <Loader2 size={13} className="animate-spin" /> : <Trash2 size={13} />}
+                  <span>Hapus Nilai Terpilih ({selectedGradeStudentIds.length})</span>
+                </button>
+              </div>
+            </div>
+          )}
+
           {/* Student Grading Grid Table */}
           <div className="bg-white border border-slate-200 rounded-3xl shadow-sm overflow-hidden">
             <div className="overflow-x-auto">
               <table className="w-full border-collapse text-xs select-none">
                 <thead>
                   <tr className="bg-slate-900 text-white font-extrabold uppercase tracking-wider text-[10px] text-center">
-                    <th className="py-3 px-3 w-10 text-center rounded-tl-3xl sticky left-0 z-20 bg-slate-900" rowSpan={2}>No</th>
-                    <th className="py-3 px-3 text-left min-w-[150px] w-48 sticky left-10 z-20 bg-slate-900 shadow-[3px_0_5px_-2px_rgba(0,0,0,0.3)] border-r border-slate-700" rowSpan={2}>Nama Siswa [NIS]</th>
+                    <th className="py-3 px-2 w-10 text-center rounded-tl-3xl sticky left-0 z-20 bg-slate-900" rowSpan={2}>
+                      <input
+                        type="checkbox"
+                        checked={gradingClassStudents.length > 0 && selectedGradeStudentIds.length === gradingClassStudents.length}
+                        onChange={toggleSelectAllGradeStudents}
+                        title="Pilih semua siswa"
+                        className="w-3.5 h-3.5 rounded accent-rose-500 cursor-pointer"
+                      />
+                    </th>
+                    <th className="py-3 px-2 w-10 text-center sticky left-10 z-20 bg-slate-900" rowSpan={2}>No</th>
+                    <th className="py-3 px-3 text-left min-w-[150px] w-48 sticky left-20 z-20 bg-slate-900 shadow-[3px_0_5px_-2px_rgba(0,0,0,0.3)] border-r border-slate-700" rowSpan={2}>Nama Siswa [NIS]</th>
                     
                     <th className="py-2 px-2 bg-indigo-950 text-indigo-200 border-x border-indigo-900" colSpan={2}>TP 1</th>
                     <th className="py-2 px-2 bg-indigo-950 text-indigo-200 border-x border-indigo-900" colSpan={2}>TP 2</th>
@@ -3542,7 +3785,8 @@ export default function SubjectTeacherPanel({
                     <th className="py-3 px-2 w-16 bg-violet-900 text-violet-200 font-black" rowSpan={2}>Kokurikuler</th>
                     <th className="py-3 px-2 w-16 bg-amber-900 text-amber-200 font-black" rowSpan={2}>PTS</th>
                     <th className="py-3 px-2 w-16 bg-amber-950 text-amber-200 font-black" rowSpan={2}>PAS</th>
-                    <th className="py-3 px-2 w-24 bg-emerald-950 text-emerald-300 font-black rounded-tr-3xl" rowSpan={2}>Nilai Akhir Mapel</th>
+                    <th className="py-3 px-2 w-24 bg-emerald-950 text-emerald-300 font-black" rowSpan={2}>Nilai Akhir Mapel</th>
+                    <th className="py-3 px-2 w-14 bg-slate-900 text-rose-300 font-black rounded-tr-3xl" rowSpan={2}>Hapus</th>
                   </tr>
                   <tr className="bg-slate-800 text-slate-300 font-bold text-[9px] uppercase tracking-wider text-center">
                     <th className="py-1.5 px-1 bg-slate-800">Tugas</th>
@@ -3561,7 +3805,7 @@ export default function SubjectTeacherPanel({
                 <tbody>
                   {gradingClassStudents.length === 0 ? (
                     <tr>
-                      <td colSpan={15} className="py-20 text-center text-slate-400 font-semibold text-xs">
+                      <td colSpan={17} className="py-20 text-center text-slate-400 font-semibold text-xs">
                         Tidak ada data siswa ditemukan untuk kelas {selectedGradeClass}.
                       </td>
                     </tr>
@@ -3643,10 +3887,29 @@ export default function SubjectTeacherPanel({
                         });
                       };
 
+                      const isSelectedRow = selectedGradeStudentIds.includes(s.id);
+                      const hasAnyGradeData = Boolean(
+                        matchedAss?.id ||
+                        inputState.tp1Tugas1 || inputState.tp1Uh ||
+                        inputState.tp2Tugas1 || inputState.tp2Uh ||
+                        inputState.tp3Tugas1 || inputState.tp3Uh ||
+                        (inputState as any).tp4Tugas1 || (inputState as any).tp4Uh ||
+                        (inputState as any).kokurikuler || (inputState as any).pts || (inputState as any).pas
+                      );
+
                       return (
-                        <tr key={s.id} className="border-b border-slate-100 hover:bg-slate-50/50 transition-colors text-[11px] group">
-                          <td className="py-2.5 px-2 text-center text-slate-400 font-bold sticky left-0 z-10 bg-white group-hover:bg-slate-50">{idx + 1}</td>
-                          <td className="py-2.5 px-3 text-left sticky left-10 z-10 bg-white group-hover:bg-slate-50 shadow-[3px_0_5px_-2px_rgba(0,0,0,0.08)] border-r border-slate-200 min-w-[150px] max-w-[180px]">
+                        <tr key={s.id} className={`border-b border-slate-100 hover:bg-slate-50/50 transition-colors text-[11px] group ${isSelectedRow ? 'bg-rose-50/50' : ''}`}>
+                          <td className={`py-2.5 px-2 text-center sticky left-0 z-10 ${isSelectedRow ? 'bg-rose-50' : 'bg-white group-hover:bg-slate-50'}`}>
+                            <input
+                              type="checkbox"
+                              checked={isSelectedRow}
+                              onChange={() => toggleSelectGradeStudent(s.id)}
+                              title={`Pilih ${s.name}`}
+                              className="w-3.5 h-3.5 rounded accent-rose-600 cursor-pointer"
+                            />
+                          </td>
+                          <td className={`py-2.5 px-2 text-center text-slate-400 font-bold sticky left-10 z-10 ${isSelectedRow ? 'bg-rose-50' : 'bg-white group-hover:bg-slate-50'}`}>{idx + 1}</td>
+                          <td className={`py-2.5 px-3 text-left sticky left-20 z-10 shadow-[3px_0_5px_-2px_rgba(0,0,0,0.08)] border-r border-slate-200 min-w-[150px] max-w-[180px] ${isSelectedRow ? 'bg-rose-50' : 'bg-white group-hover:bg-slate-50'}`}>
                             <div className="font-extrabold text-slate-800 truncate" title={s.name}>{s.name}</div>
                             <div className="text-[9px] text-slate-400 font-mono">NIS: {s.nis}</div>
                           </td>
@@ -3738,6 +4001,19 @@ export default function SubjectTeacherPanel({
                             <span className="px-2 py-0.5 rounded bg-emerald-100 text-emerald-800 font-extrabold">
                               {finalMapelScore || "-"}
                             </span>
+                          </td>
+
+                          {/* HAPUS 1 NILAI */}
+                          <td className="py-2 px-2 text-center">
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteSingleStudentGrade(s, matchedAss)}
+                              disabled={isDeletingGrades || !hasAnyGradeData}
+                              title={hasAnyGradeData ? `Hapus nilai ${s.name}` : 'Belum ada nilai untuk dihapus'}
+                              className="p-1.5 rounded-lg text-rose-600 hover:bg-rose-100 disabled:text-slate-300 disabled:hover:bg-transparent transition-colors cursor-pointer disabled:cursor-not-allowed"
+                            >
+                              <Trash2 size={14} />
+                            </button>
                           </td>
                         </tr>
                       );
@@ -4934,12 +5210,12 @@ export default function SubjectTeacherPanel({
                 </button>
                 <button
                   type="button"
-                  disabled={excelParsedPreview.filter(p => p.matched).length === 0}
+                  disabled={isApplyingExcelImport || excelParsedPreview.filter(p => p.matched).length === 0}
                   onClick={applyExcelImportToState}
                   className="px-4 py-2 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white font-extrabold text-xs tracking-wider rounded-xl cursor-pointer transition-all flex items-center gap-1.5"
                 >
-                  <Check size={13} />
-                  <span>TERAPKAN NILAI SEKARANG</span>
+                  {isApplyingExcelImport ? <Loader2 size={13} className="animate-spin" /> : <Check size={13} />}
+                  <span>{isApplyingExcelImport ? 'MENYIMPAN IMPORT...' : 'TERAPKAN & SIMPAN NILAI'}</span>
                 </button>
               </div>
             </motion.div>

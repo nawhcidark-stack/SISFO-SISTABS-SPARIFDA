@@ -11099,7 +11099,7 @@ async function startServer() {
 
   // Batch Save Kokurikuler by Wali Kelas
   app.post("/api/kokurikuler/batch-save", async (req, res) => {
-    const { className, semester, academicYear, scores } = req.body;
+    const { className, semester, academicYear, scores, preserveExistingOnEmpty } = req.body;
     if (!scores || typeof scores !== 'object') {
       return res.status(400).json({ error: "Data nilai kokurikuler tidak valid." });
     }
@@ -11110,7 +11110,16 @@ async function startServer() {
     const affectedAssessments: MerdekaAssessment[] = [];
 
     Object.entries(scores).forEach(([studentId, scoreVal]) => {
-      const kokuScore = Number(scoreVal) || 0;
+      const rawStr = scoreVal === undefined || scoreVal === null ? "" : String(scoreVal).trim();
+      const isEmptyCell = rawStr === "" || rawStr === "-" || rawStr === "–" || rawStr === "—";
+      if (preserveExistingOnEmpty && isEmptyCell) {
+        return;
+      }
+      const parsedNum = Number(rawStr.replace(",", "."));
+      if (preserveExistingOnEmpty && isNaN(parsedNum)) {
+        return;
+      }
+      const kokuScore = isNaN(parsedNum) ? 0 : parsedNum;
       
       // Update all existing subject assessments for this student in this sem & year
       const matchedAssessments = merdekaAssessments.filter(a =>
@@ -11188,6 +11197,44 @@ async function startServer() {
     }
     saveState();
     res.json({ success: true, merdekaAssessments, deletedItem });
+  });
+
+  app.post("/api/merdeka-assessments/batch-delete", async (req, res) => {
+    const { ids } = req.body || {};
+    if (!Array.isArray(ids) || ids.length === 0) {
+      return res.status(400).json({ error: "Daftar ID penilaian yang akan dihapus tidak boleh kosong." });
+    }
+
+    const idSet = new Set(
+      ids.map((id: any) => String(id || "").trim()).filter(Boolean)
+    );
+    if (idSet.size === 0) {
+      return res.status(400).json({ error: "Tidak ada ID penilaian valid yang dipilih." });
+    }
+
+    const deletedIds: string[] = [];
+    for (let i = merdekaAssessments.length - 1; i >= 0; i--) {
+      if (idSet.has(merdekaAssessments[i].id)) {
+        deletedIds.push(merdekaAssessments[i].id);
+        merdekaAssessments.splice(i, 1);
+      }
+    }
+
+    if (deletedIds.length > 0) {
+      try {
+        await directDeleteEntitiesBatchFromMysql("merdekaAssessments", deletedIds);
+      } catch (err) {
+        console.warn("[MySQL] Gagal batch delete penilaian dari MySQL:", err);
+      }
+      saveState();
+    }
+
+    res.json({
+      success: true,
+      deletedCount: deletedIds.length,
+      deletedIds,
+      merdekaAssessments
+    });
   });
 
   // --- ONLINE EXAM (UJIAN ONLINE / CBT) ENDPOINTS (DIRECT MYSQL) ---

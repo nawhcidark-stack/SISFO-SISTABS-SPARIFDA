@@ -566,6 +566,8 @@ export default function WakaKurikulumPanel({
   // Selected Student for Modal View
   const [selectedStudentDetail, setSelectedStudentDetail] = useState<Student | null>(null);
   const [expandedRowId, setExpandedRowId] = useState<string | null>(null);
+  const [selectedDetailIds, setSelectedDetailIds] = useState<string[]>([]);
+  const [isDeletingDetailAssessments, setIsDeletingDetailAssessments] = useState<boolean>(false);
 
   // Status Belum Input Nilai States
   const [unfilledRoleFilter, setUnfilledRoleFilter] = useState<'all' | 'subject_teacher' | 'homeroom'>('all');
@@ -2188,6 +2190,14 @@ export default function WakaKurikulumPanel({
     });
   }, [activeTab, filteredAssessments, studentLookupMap, detailRoleFilter, detailTeacherFilter, detailSubjectFilter, detailClassFilter, detailStatusFilter, detailSearchQuery, homerooms, classSchedules, selectedTeacherObj, allTeacherOptions]);
 
+  useEffect(() => {
+    const visibleIds = new Set(detailedAssessmentsList.map(item => item.id).filter(Boolean));
+    setSelectedDetailIds(prev => {
+      const next = prev.filter(id => visibleIds.has(id));
+      return next.length === prev.length ? prev : next;
+    });
+  }, [detailedAssessmentsList]);
+
   // Monitoring Stats for Subject Teachers (O(1) student lookup, lazy when monitoring tab is active)
   const teacherProgressList = useMemo(() => {
     if (activeTab !== 'monitoring') return [];
@@ -2990,7 +3000,11 @@ export default function WakaKurikulumPanel({
       });
 
       if (res.ok) {
-        setImportSuccessMsg(`🎉 Berhasil mengimpor & menyimpan nilai PTS & PAS untuk ${importParsedData.length} data siswa langsung ke MySQL!`);
+        const respData = await res.json().catch(() => null);
+        if (Array.isArray(respData?.merdekaAssessments)) {
+          setLiveAssessments(respData.merdekaAssessments);
+        }
+        setImportSuccessMsg(`🎉 Berhasil mengimpor & menyimpan nilai PTS & PAS untuk ${importParsedData.length} data siswa langsung ke MySQL! Nilai yang dikosongkan di Excel tetap dipertahankan.`);
         setImportParsedData([]);
         setImportText('');
         if (onRefreshData) onRefreshData();
@@ -3002,6 +3016,79 @@ export default function WakaKurikulumPanel({
       setImportError('Terjadi kesalahan koneksi ke server.');
     } finally {
       setIsSubmittingImport(false);
+    }
+  };
+
+  const toggleSelectDetailId = (id: string) => {
+    setSelectedDetailIds(prev => (prev.includes(id) ? prev.filter(item => item !== id) : [...prev, id]));
+  };
+
+  const handleDeleteSingleDetailAssessment = async (ass: MerdekaAssessment) => {
+    if (!ass?.id) return;
+    if (!window.confirm(`Hapus data penilaian ${ass.studentName} (${ass.className}) — Mapel ${ass.subject} (${ass.semester} ${ass.academicYear})?`)) {
+      return;
+    }
+    setIsDeletingDetailAssessments(true);
+    try {
+      const res = await fetch(`/api/merdeka-assessments/${encodeURIComponent(ass.id)}`, {
+        method: 'DELETE'
+      });
+      if (res.ok) {
+        const data = await res.json().catch(() => null);
+        if (Array.isArray(data?.merdekaAssessments)) {
+          setLiveAssessments(data.merdekaAssessments);
+        } else {
+          setLiveAssessments(prev => prev.filter(item => item.id !== ass.id));
+        }
+        setSelectedDetailIds(prev => prev.filter(id => id !== ass.id));
+        if (expandedRowId === ass.id) setExpandedRowId(null);
+        if (onRefreshData) onRefreshData();
+      } else {
+        const errData = await res.json().catch(() => ({}));
+        setCopySuccessAlert(errData.error || 'Gagal menghapus data penilaian.');
+        setTimeout(() => setCopySuccessAlert(null), 4000);
+      }
+    } catch (err) {
+      setCopySuccessAlert('Terjadi kesalahan koneksi saat menghapus data penilaian.');
+      setTimeout(() => setCopySuccessAlert(null), 4000);
+    } finally {
+      setIsDeletingDetailAssessments(false);
+    }
+  };
+
+  const handleDeleteSelectedDetailAssessments = async () => {
+    if (selectedDetailIds.length === 0) return;
+    if (!window.confirm(`Hapus ${selectedDetailIds.length} data penilaian terpilih secara permanen dari database?`)) {
+      return;
+    }
+    setIsDeletingDetailAssessments(true);
+    try {
+      const res = await fetch('/api/merdeka-assessments/batch-delete', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ids: selectedDetailIds })
+      });
+      if (res.ok) {
+        const data = await res.json().catch(() => null);
+        const idSet = new Set(selectedDetailIds);
+        if (Array.isArray(data?.merdekaAssessments)) {
+          setLiveAssessments(data.merdekaAssessments);
+        } else {
+          setLiveAssessments(prev => prev.filter(item => !idSet.has(item.id)));
+        }
+        if (expandedRowId && idSet.has(expandedRowId)) setExpandedRowId(null);
+        setSelectedDetailIds([]);
+        if (onRefreshData) onRefreshData();
+      } else {
+        const errData = await res.json().catch(() => ({}));
+        setCopySuccessAlert(errData.error || 'Gagal menghapus data penilaian terpilih.');
+        setTimeout(() => setCopySuccessAlert(null), 4000);
+      }
+    } catch (err) {
+      setCopySuccessAlert('Terjadi kesalahan koneksi saat menghapus data penilaian terpilih.');
+      setTimeout(() => setCopySuccessAlert(null), 4000);
+    } finally {
+      setIsDeletingDetailAssessments(false);
     }
   };
 
@@ -5108,11 +5195,56 @@ export default function WakaKurikulumPanel({
             </div>
           </div>
 
+          {/* Bulk Selection Delete Bar */}
+          {selectedDetailIds.length > 0 && (
+            <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5 bg-rose-50 border border-rose-200 rounded-2xl text-xs">
+              <div className="flex items-center gap-2 font-extrabold text-rose-900">
+                <Trash2 size={15} className="text-rose-600" />
+                <span>{selectedDetailIds.length} data penilaian dipilih</span>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setSelectedDetailIds([])}
+                  disabled={isDeletingDetailAssessments}
+                  className="px-3 py-1.5 bg-white hover:bg-slate-100 text-slate-700 border border-slate-200 rounded-xl font-bold text-xs cursor-pointer transition-all"
+                >
+                  Batal Pilih
+                </button>
+                <button
+                  type="button"
+                  onClick={handleDeleteSelectedDetailAssessments}
+                  disabled={isDeletingDetailAssessments}
+                  className="px-3.5 py-1.5 bg-rose-600 hover:bg-rose-700 disabled:opacity-50 text-white rounded-xl font-extrabold text-xs cursor-pointer transition-all flex items-center gap-1.5 shadow-sm"
+                >
+                  <Trash2 size={13} />
+                  <span>{isDeletingDetailAssessments ? 'Menghapus...' : `Hapus Nilai Terpilih (${selectedDetailIds.length})`}</span>
+                </button>
+              </div>
+            </div>
+          )}
+
           {/* Main Inspection Table */}
           <div className="overflow-x-auto border border-slate-200 rounded-2xl">
             <table className="w-full text-left text-xs border-collapse">
               <thead>
                 <tr className="bg-slate-900 text-white font-black uppercase text-[10px] tracking-wider">
+                  <th className="py-3 px-2.5 w-10 text-center">
+                    <input
+                      type="checkbox"
+                      checked={
+                        detailedAssessmentsList.length > 0 &&
+                        detailedAssessmentsList.every(item => item.id && selectedDetailIds.includes(item.id))
+                      }
+                      onChange={() => {
+                        const visibleIds = detailedAssessmentsList.map(item => item.id).filter(Boolean);
+                        const allSelected = visibleIds.length > 0 && visibleIds.every(id => selectedDetailIds.includes(id));
+                        setSelectedDetailIds(allSelected ? [] : visibleIds);
+                      }}
+                      title="Pilih semua data penilaian yang tampil"
+                      className="w-3.5 h-3.5 rounded accent-rose-500 cursor-pointer"
+                    />
+                  </th>
                   <th className="py-3 px-3">Siswa (NIS & Nama)</th>
                   <th className="py-3 px-3">Kelas & Mapel</th>
                   <th className="py-3 px-3">Guru Mapel (Penginput)</th>
@@ -5126,7 +5258,7 @@ export default function WakaKurikulumPanel({
               <tbody className="divide-y divide-slate-100 font-semibold text-slate-700">
                 {detailedAssessmentsList.length === 0 ? (
                   <tr>
-                    <td colSpan={8} className="py-12 text-center text-slate-400 font-bold">
+                    <td colSpan={9} className="py-12 text-center text-slate-400 font-bold">
                       <div className="flex flex-col items-center justify-center gap-2.5 max-w-lg mx-auto">
                         <div className="w-12 h-12 rounded-2xl bg-amber-50 border border-amber-200 flex items-center justify-center text-amber-600 shadow-2xs">
                           <AlertCircle size={24} />
@@ -5195,9 +5327,20 @@ export default function WakaKurikulumPanel({
                     );
                     const scheduledTeacherName = sched?.teacherName?.trim();
 
+                    const isChecked = Boolean(a.id && selectedDetailIds.includes(a.id));
+
                     return (
                       <React.Fragment key={a.id || idx}>
-                        <tr className={`hover:bg-slate-50 transition-colors ${isExpanded ? 'bg-indigo-50/30' : ''}`}>
+                        <tr className={`hover:bg-slate-50 transition-colors ${isChecked ? 'bg-rose-50/50' : isExpanded ? 'bg-indigo-50/30' : ''}`}>
+                          <td className="py-3 px-2.5 text-center">
+                            <input
+                              type="checkbox"
+                              checked={isChecked}
+                              onChange={() => a.id && toggleSelectDetailId(a.id)}
+                              title={`Pilih nilai ${a.studentName}`}
+                              className="w-3.5 h-3.5 rounded accent-rose-600 cursor-pointer"
+                            />
+                          </td>
                           <td className="py-3 px-3">
                             <div className="flex flex-col">
                               <span className="font-mono font-bold text-slate-500 text-[10px]">NIS: {getStudentNis(a.studentId, a.studentName)}</span>
@@ -5295,6 +5438,16 @@ export default function WakaKurikulumPanel({
                                   <span>Kartu Nilai</span>
                                 </button>
                               )}
+
+                              <button
+                                type="button"
+                                onClick={() => handleDeleteSingleDetailAssessment(a)}
+                                disabled={isDeletingDetailAssessments}
+                                className="p-1.5 bg-rose-50 hover:bg-rose-100 text-rose-600 border border-rose-200 rounded-lg text-[10px] font-bold transition-all cursor-pointer disabled:opacity-50"
+                                title={`Hapus nilai ${a.studentName} (${a.subject})`}
+                              >
+                                <Trash2 size={13} />
+                              </button>
                             </div>
                           </td>
                         </tr>
@@ -5302,7 +5455,7 @@ export default function WakaKurikulumPanel({
                         {/* Accordion Expanded Details */}
                         {isExpanded && (
                           <tr className="bg-slate-50 border-b border-indigo-100">
-                            <td colSpan={8} className="p-4 sm:p-5">
+                            <td colSpan={9} className="p-4 sm:p-5">
                               <div className="p-4 bg-white border border-indigo-150 rounded-2xl space-y-4 shadow-xs">
                                 <div className="flex items-center justify-between border-b border-slate-100 pb-2">
                                   <h5 className="font-extrabold text-xs text-indigo-900 flex items-center gap-1.5">

@@ -3565,6 +3565,268 @@ function extractMerdekaAssessmentsFromSnapshotPayload(raw: any): MerdekaAssessme
   return [];
 }
 
+interface KokurikulerSnapshotEntry {
+  studentId: string;
+  studentName?: string;
+  className?: string;
+  semester: string;
+  academicYear: string;
+  score: number;
+  updatedAt: string;
+}
+
+let kokurikulerSnapshotMap: Record<string, KokurikulerSnapshotEntry> = {};
+let kokurikulerSnapshotLoaded = false;
+
+function getKokurikulerSnapshotKey(studentId: string, semester?: string, academicYear?: string): string {
+  const sid = String(studentId || "").trim();
+  const sem = String(semester || "Ganjil").trim().toLowerCase();
+  const yr = String(academicYear || "2026/2027").trim().toLowerCase();
+  return `${sid}::${sem}::${yr}`;
+}
+
+function lookupStudentPositiveKokurikuler(studentId: string, semester?: string, academicYear?: string): number | undefined {
+  const sem = semester || (schoolIdentity as any).activeSemester || "Ganjil";
+  const yr = academicYear || (schoolIdentity as any).activeAcademicYear || "2026/2027";
+  for (const a of merdekaAssessments) {
+    if (
+      a.studentId === studentId &&
+      isSameSemester(a.semester, sem) &&
+      isSameAcademicYear(a.academicYear, yr) &&
+      Number(a.nilaiKokurikuler) > 0
+    ) {
+      return Number(a.nilaiKokurikuler);
+    }
+  }
+  const snap = kokurikulerSnapshotMap[getKokurikulerSnapshotKey(studentId, sem, yr)];
+  if (snap && Number(snap.score) > 0) {
+    return Number(snap.score);
+  }
+  return undefined;
+}
+
+function recordPositiveKokurikulerEntries(
+  entries: Array<{ studentId: string; studentName?: string; className?: string; semester?: string; academicYear?: string; score: number }>,
+  persistToMysql = true
+): boolean {
+  let changed = false;
+  const nowIso = new Date().toISOString();
+  for (const e of entries) {
+    if (!e.studentId || !(Number(e.score) > 0)) continue;
+    const sem = e.semester || (schoolIdentity as any).activeSemester || "Ganjil";
+    const yr = e.academicYear || (schoolIdentity as any).activeAcademicYear || "2026/2027";
+    const key = getKokurikulerSnapshotKey(e.studentId, sem, yr);
+    const prev = kokurikulerSnapshotMap[key];
+    if (!prev || Number(prev.score) !== Number(e.score)) {
+      kokurikulerSnapshotMap[key] = {
+        studentId: String(e.studentId).trim(),
+        studentName: e.studentName || prev?.studentName || "",
+        className: e.className || prev?.className || "",
+        semester: sem,
+        academicYear: yr,
+        score: Number(e.score),
+        updatedAt: nowIso
+      };
+      changed = true;
+    }
+  }
+  if (changed && persistToMysql) {
+    saveConfigToMysql("kokurikulerSnapshot", kokurikulerSnapshotMap).catch(() => {});
+  }
+  return changed;
+}
+
+async function ensureKokurikulerSnapshotLoaded(): Promise<void> {
+  if (kokurikulerSnapshotLoaded) return;
+  kokurikulerSnapshotLoaded = true;
+  try {
+    const saved = await getConfigFromMysql<Record<string, KokurikulerSnapshotEntry>>("kokurikulerSnapshot");
+    if (saved && typeof saved === "object") {
+      kokurikulerSnapshotMap = { ...saved, ...kokurikulerSnapshotMap };
+    }
+  } catch {}
+}
+
+// Compact persistent MySQL safety snapshot for TP 1-4, PTS, and PAS scores
+// Format per natural key: [tp1T1, tp1Uh, tp2T1, tp2Uh, tp3T1, tp3Uh, tp4T1, tp4Uh, pts, pas]
+type CompactGradeSnapshotTuple = [string, string, string, string, string, string, string, string, number, number];
+let assessmentTpSnapshotMap: Record<string, CompactGradeSnapshotTuple> = {};
+let assessmentTpSnapshotLoaded = false;
+let assessmentTpSnapshotTimer: NodeJS.Timeout | null = null;
+
+function getAssessmentNaturalKey(a: Partial<MerdekaAssessment>): string {
+  const sid = String(a.studentId || "").trim();
+  const subj = toMasterSubjectName(String(a.subject || "").trim()).toLowerCase();
+  const sem = String(a.semester || (schoolIdentity as any)?.activeSemester || "Ganjil").trim().toLowerCase();
+  const yr = String(a.academicYear || (schoolIdentity as any)?.activeAcademicYear || "2026/2027").trim().toLowerCase();
+  return `${sid}__${subj}__${sem}__${yr}`;
+}
+
+async function ensureAssessmentTpSnapshotLoaded(): Promise<void> {
+  if (assessmentTpSnapshotLoaded) return;
+  assessmentTpSnapshotLoaded = true;
+  try {
+    const saved = await getConfigFromMysql<Record<string, CompactGradeSnapshotTuple>>("assessmentTpSnapshot");
+    if (saved && typeof saved === "object") {
+      assessmentTpSnapshotMap = { ...saved, ...assessmentTpSnapshotMap };
+    }
+  } catch {}
+}
+
+function recordAssessmentTpSnapshotEntries(items: MerdekaAssessment[], persistToMysql = true): boolean {
+  let changed = false;
+  for (const a of items) {
+    if (!a || !a.studentId || !a.subject) continue;
+    const key = getAssessmentNaturalKey(a);
+    const prev: CompactGradeSnapshotTuple = assessmentTpSnapshotMap[key] || ["", "", "", "", "", "", "", "", 0, 0];
+    const cleanStr = (v: any) => (v !== undefined && v !== null && String(v).trim() !== "" && String(v).trim() !== "-") ? String(v).trim() : "";
+    const next: CompactGradeSnapshotTuple = [
+      cleanStr(a.tp1Tugas1) || prev[0],
+      cleanStr(a.tp1Uh) || prev[1],
+      cleanStr(a.tp2Tugas1) || prev[2],
+      cleanStr(a.tp2Uh) || prev[3],
+      cleanStr(a.tp3Tugas1) || prev[4],
+      cleanStr(a.tp3Uh) || prev[5],
+      cleanStr(a.tp4Tugas1) || prev[6],
+      cleanStr(a.tp4Uh) || prev[7],
+      Number(a.nilaiPts) > 0 ? Number(a.nilaiPts) : prev[8],
+      Number(a.nilaiPas) > 0 ? Number(a.nilaiPas) : prev[9]
+    ];
+    const hasAny = next.slice(0, 8).some(s => s !== "") || next[8] > 0 || next[9] > 0;
+    if (!hasAny) continue;
+    if (JSON.stringify(prev) !== JSON.stringify(next)) {
+      assessmentTpSnapshotMap[key] = next;
+      changed = true;
+    }
+  }
+  if (changed && persistToMysql) {
+    if (assessmentTpSnapshotTimer) clearTimeout(assessmentTpSnapshotTimer);
+    assessmentTpSnapshotTimer = setTimeout(() => {
+      assessmentTpSnapshotTimer = null;
+      saveConfigToMysql("assessmentTpSnapshot", assessmentTpSnapshotMap).catch(() => {});
+    }, 1500);
+  }
+  return changed;
+}
+
+function scoreAssessmentCompleteness(a: MerdekaAssessment): number {
+  let score = 0;
+  for (const n of [1, 2, 3, 4] as const) {
+    if (isFilledAssessmentVal((a as any)[`tp${n}Tugas1`])) score += 3;
+    if (isFilledAssessmentVal((a as any)[`tp${n}Tugas2`])) score += 1;
+    if (isFilledAssessmentVal((a as any)[`tp${n}Uh`])) score += 3;
+    if (isPositiveAssessmentNum((a as any)[`nilaiTp${n}`])) score += 2;
+    if (isFilledAssessmentVal((a as any)[`tp${n}Name`])) score += 0.5;
+  }
+  if (isPositiveAssessmentNum(a.nilaiPts)) score += 2;
+  if (isPositiveAssessmentNum(a.nilaiPas)) score += 2;
+  if (isPositiveAssessmentNum(a.nilaiKokurikuler)) score += 2;
+  return score;
+}
+
+function deduplicateMerdekaAssessments(workingList: MerdekaAssessment[]): {
+  mergedCanonical: MerdekaAssessment[];
+  removedDuplicateIds: string[];
+  healedSlots: number;
+} {
+  const groups = new Map<string, number[]>();
+  workingList.forEach((a, idx) => {
+    if (!a || !a.studentId || !a.subject) return;
+    const key = getAssessmentNaturalKey(a);
+    const list = groups.get(key);
+    if (list) list.push(idx);
+    else groups.set(key, [idx]);
+  });
+
+  const indicesToRemove = new Set<number>();
+  const removedDuplicateIds: string[] = [];
+  const mergedCanonical: MerdekaAssessment[] = [];
+  let healedSlots = 0;
+
+  for (const idxList of groups.values()) {
+    if (idxList.length <= 1) continue;
+
+    // Choose richest row (most filled grade slots; tie-break by latest updatedAt/createdAt)
+    const sorted = [...idxList].sort((iA, iB) => {
+      const a = workingList[iA];
+      const b = workingList[iB];
+      const scoreDiff = scoreAssessmentCompleteness(b) - scoreAssessmentCompleteness(a);
+      if (scoreDiff !== 0) return scoreDiff;
+      const tA = Date.parse(a.updatedAt || a.createdAt || "") || 0;
+      const tB = Date.parse(b.updatedAt || b.createdAt || "") || 0;
+      return tB - tA;
+    });
+
+    const keepIdx = sorted[0];
+    const canonical = workingList[keepIdx];
+
+    for (let k = 1; k < sorted.length; k++) {
+      const dupIdx = sorted[k];
+      const dup = workingList[dupIdx];
+      indicesToRemove.add(dupIdx);
+      if (dup?.id && dup.id !== canonical.id) {
+        removedDuplicateIds.push(dup.id);
+      }
+
+      // Non-destructively merge any filled slots from dup into canonical
+      for (const n of [1, 2, 3, 4] as const) {
+        const t1Key = `tp${n}Tugas1`;
+        const t2Key = `tp${n}Tugas2`;
+        const uhKey = `tp${n}Uh`;
+        const gradeKey = `tp${n}Grade`;
+        const nameKey = `tp${n}Name`;
+        const idKey = `tp${n}Id`;
+        if (!isFilledAssessmentVal((canonical as any)[t1Key]) && isFilledAssessmentVal((dup as any)[t1Key])) {
+          (canonical as any)[t1Key] = (dup as any)[t1Key];
+          healedSlots++;
+        }
+        if (!isFilledAssessmentVal((canonical as any)[t2Key]) && isFilledAssessmentVal((dup as any)[t2Key])) {
+          (canonical as any)[t2Key] = (dup as any)[t2Key];
+          healedSlots++;
+        }
+        if (!isFilledAssessmentVal((canonical as any)[uhKey]) && isFilledAssessmentVal((dup as any)[uhKey])) {
+          (canonical as any)[uhKey] = (dup as any)[uhKey];
+          healedSlots++;
+        }
+        if (!isPositiveAssessmentNum((canonical as any)[gradeKey]) && isPositiveAssessmentNum((dup as any)[gradeKey])) {
+          (canonical as any)[gradeKey] = Number((dup as any)[gradeKey]);
+          healedSlots++;
+        }
+        if (!isFilledAssessmentVal((canonical as any)[nameKey]) && isFilledAssessmentVal((dup as any)[nameKey])) {
+          (canonical as any)[nameKey] = (dup as any)[nameKey];
+        }
+        if (!isFilledAssessmentVal((canonical as any)[idKey]) && isFilledAssessmentVal((dup as any)[idKey])) {
+          (canonical as any)[idKey] = (dup as any)[idKey];
+        }
+      }
+      if (!isPositiveAssessmentNum(canonical.nilaiPts) && isPositiveAssessmentNum(dup.nilaiPts)) {
+        canonical.nilaiPts = Number(dup.nilaiPts);
+        healedSlots++;
+      }
+      if (!isPositiveAssessmentNum(canonical.nilaiPas) && isPositiveAssessmentNum(dup.nilaiPas)) {
+        canonical.nilaiPas = Number(dup.nilaiPas);
+        healedSlots++;
+      }
+      if (!isPositiveAssessmentNum(canonical.nilaiKokurikuler) && isPositiveAssessmentNum(dup.nilaiKokurikuler)) {
+        canonical.nilaiKokurikuler = Number(dup.nilaiKokurikuler);
+        healedSlots++;
+      }
+    }
+
+    recalculateAssessmentScoresTopLevel(canonical);
+    mergedCanonical.push(canonical);
+  }
+
+  if (indicesToRemove.size > 0) {
+    const descIndices = Array.from(indicesToRemove).sort((a, b) => b - a);
+    for (const i of descIndices) {
+      workingList.splice(i, 1);
+    }
+  }
+
+  return { mergedCanonical, removedDuplicateIds, healedSlots };
+}
+
 async function recoverMissingAssessmentsFromBackups(options?: {
   backupId?: string;
   uploadedSnapshot?: any;
@@ -3710,7 +3972,111 @@ async function recoverMissingAssessmentsFromBackups(options?: {
     res.updatedItems.forEach(item => allTouchedById.set(item.id, item));
   }
 
+  // 1. Deduplicate any duplicate (studentId, subject, semester, academicYear) rows first
+  //    merging all filled TP/PTS/PAS/Kokurikuler fields so empty duplicates can never shadow filled grades!
+  const dedupRes = deduplicateMerdekaAssessments(workingTarget);
+  if (dedupRes.mergedCanonical.length > 0) {
+    dedupRes.mergedCanonical.forEach(item => allTouchedById.set(item.id, item));
+    totalHealed += dedupRes.mergedCanonical.length;
+    totalSlots += dedupRes.healedSlots;
+    if (!dryRun && persistToMysql && dedupRes.removedDuplicateIds.length > 0) {
+      try {
+        await directDeleteEntitiesBatchFromMysql("merdekaAssessments", dedupRes.removedDuplicateIds);
+        console.log(`[Deduplicate Penilaian] Menggabungkan ${dedupRes.mergedCanonical.length} data ganda & menghapus ${dedupRes.removedDuplicateIds.length} baris duplikat kosong di MySQL (${dedupRes.healedSlots} slot nilai dipulihkan).`);
+      } catch (dedupErr) {
+        console.warn("[Deduplicate Penilaian] Gagal menghapus baris duplikat di MySQL:", dedupErr);
+      }
+    }
+  }
+
+  // 2. Load persistent MySQL kokurikulerSnapshot & cross-heal any row with nilaiKokurikuler <= 0
+  //    whenever the same student has a positive Kokurikuler score in another subject or in kokurikulerSnapshot
+  await ensureKokurikulerSnapshotLoaded();
+  await ensureAssessmentTpSnapshotLoaded();
+
+  // Heal any empty TP1-TP4 / PTS / PAS slots from persistent MySQL assessmentTpSnapshot
+  let tpSnapHealed = 0;
+  workingTarget.forEach(a => {
+    if (!a?.studentId || !a?.subject) return;
+    const snap = assessmentTpSnapshotMap[getAssessmentNaturalKey(a)];
+    if (!snap) return;
+    let changed = false;
+    const pairs: Array<[keyof MerdekaAssessment, number]> = [
+      ["tp1Tugas1", 0], ["tp1Uh", 1],
+      ["tp2Tugas1", 2], ["tp2Uh", 3],
+      ["tp3Tugas1", 4], ["tp3Uh", 5],
+      ["tp4Tugas1", 6], ["tp4Uh", 7]
+    ];
+    for (const [field, idx] of pairs) {
+      if (!isFilledAssessmentVal((a as any)[field]) && snap[idx]) {
+        (a as any)[field] = snap[idx];
+        changed = true;
+        totalSlots++;
+      }
+    }
+    if (!isPositiveAssessmentNum(a.nilaiPts) && snap[8] > 0) {
+      a.nilaiPts = snap[8];
+      changed = true;
+      totalSlots++;
+    }
+    if (!isPositiveAssessmentNum(a.nilaiPas) && snap[9] > 0) {
+      a.nilaiPas = snap[9];
+      changed = true;
+      totalSlots++;
+    }
+    if (changed) {
+      recalculateAssessmentScoresTopLevel(a);
+      allTouchedById.set(a.id, a);
+      tpSnapHealed++;
+    }
+  });
+  if (tpSnapHealed > 0) totalHealed += tpSnapHealed;
+
+  const bestKokuByKey = new Map<string, number>();
+  Object.entries(kokurikulerSnapshotMap).forEach(([k, v]) => {
+    if (v && Number(v.score) > 0) bestKokuByKey.set(k, Number(v.score));
+  });
+  workingTarget.forEach(a => {
+    if (a?.studentId && Number(a.nilaiKokurikuler) > 0) {
+      const k = getKokurikulerSnapshotKey(a.studentId, a.semester, a.academicYear);
+      if (!bestKokuByKey.has(k)) bestKokuByKey.set(k, Number(a.nilaiKokurikuler));
+    }
+  });
+  let kokuCrossHealed = 0;
+  workingTarget.forEach(a => {
+    if (!a?.studentId || Number(a.nilaiKokurikuler) > 0) return;
+    const k = getKokurikulerSnapshotKey(a.studentId, a.semester, a.academicYear);
+    const best = bestKokuByKey.get(k);
+    if (best && best > 0) {
+      a.nilaiKokurikuler = best;
+      recalculateAssessmentScoresTopLevel(a);
+      allTouchedById.set(a.id, a);
+      kokuCrossHealed++;
+      totalSlots++;
+    }
+  });
+  if (kokuCrossHealed > 0) {
+    totalHealed += kokuCrossHealed;
+  }
+
   let mysqlSaved = false;
+  if (!dryRun) {
+    // Keep persistent MySQL kokurikulerSnapshot & assessmentTpSnapshot synchronized with all currently positive scores
+    const snapshotSeedEntries = workingTarget
+      .filter(a => a?.studentId && Number(a.nilaiKokurikuler) > 0)
+      .map(a => ({
+        studentId: a.studentId,
+        studentName: a.studentName,
+        className: a.className,
+        semester: a.semester,
+        academicYear: a.academicYear,
+        score: Number(a.nilaiKokurikuler)
+      }));
+    if (snapshotSeedEntries.length > 0) {
+      recordPositiveKokurikulerEntries(snapshotSeedEntries, persistToMysql);
+    }
+    recordAssessmentTpSnapshotEntries(workingTarget, persistToMysql);
+  }
   if (!dryRun && allTouchedById.size > 0) {
     const touchedList = Array.from(allTouchedById.values());
     if (persistToMysql) {
@@ -9365,23 +9731,78 @@ async function startServer() {
       const sem = semester || (schoolIdentity as any).activeSemester || "Ganjil";
       const year = academicYear || (schoolIdentity as any).activeAcademicYear || "2026/2027";
 
-      const existingIdx = merdekaAssessments.findIndex(
-        a => a.studentId === studentId &&
-             isSameSubject(a.subject, subject) &&
-             isSameSemester(a.semester, sem) &&
-             isSameAcademicYear(a.academicYear, year)
-      );
+      const matchingIndices: number[] = [];
+      merdekaAssessments.forEach((a, idx) => {
+        if (
+          a.studentId === studentId &&
+          isSameSubject(a.subject, subject) &&
+          isSameSemester(a.semester, sem) &&
+          isSameAcademicYear(a.academicYear, year)
+        ) {
+          matchingIndices.push(idx);
+        }
+      });
+
+      // Jika ada baris duplikat, gabungkan dulu menjadi 1 baris kanonik dan tandai duplikatnya untuk dihapus
+      let existingIdx = matchingIndices.length > 0 ? matchingIndices[0] : -1;
+      if (matchingIndices.length > 1) {
+        const sortedMatches = [...matchingIndices].sort(
+          (iA, iB) => scoreAssessmentCompleteness(merdekaAssessments[iB]) - scoreAssessmentCompleteness(merdekaAssessments[iA])
+        );
+        existingIdx = sortedMatches[0];
+        const primary = merdekaAssessments[existingIdx];
+        const redundantIds: string[] = [];
+        for (let k = 1; k < sortedMatches.length; k++) {
+          const dup = merdekaAssessments[sortedMatches[k]];
+          if (dup?.id && dup.id !== primary.id) redundantIds.push(dup.id);
+          for (const n of [1, 2, 3, 4] as const) {
+            for (const suffix of ["Tugas1", "Tugas2", "Uh", "Name", "Id"]) {
+              const key = `tp${n}${suffix}`;
+              if (!isFilledAssessmentVal((primary as any)[key]) && isFilledAssessmentVal((dup as any)[key])) {
+                (primary as any)[key] = (dup as any)[key];
+              }
+            }
+          }
+          if (!isPositiveAssessmentNum(primary.nilaiPts) && isPositiveAssessmentNum(dup.nilaiPts)) primary.nilaiPts = Number(dup.nilaiPts);
+          if (!isPositiveAssessmentNum(primary.nilaiPas) && isPositiveAssessmentNum(dup.nilaiPas)) primary.nilaiPas = Number(dup.nilaiPas);
+          if (!isPositiveAssessmentNum(primary.nilaiKokurikuler) && isPositiveAssessmentNum(dup.nilaiKokurikuler)) primary.nilaiKokurikuler = Number(dup.nilaiKokurikuler);
+        }
+        const toRemoveDesc = sortedMatches.slice(1).sort((a, b) => b - a);
+        for (const rmIdx of toRemoveDesc) {
+          if (rmIdx < existingIdx) existingIdx--;
+          merdekaAssessments.splice(rmIdx, 1);
+        }
+        if (redundantIds.length > 0) {
+          directDeleteEntitiesBatchFromMysql("merdekaAssessments", redundantIds).catch(() => {});
+        }
+      }
 
       const existing = existingIdx !== -1 ? merdekaAssessments[existingIdx] : null;
 
-      const preserveEmpty = Boolean(item.preserveExistingOnEmpty || item.mergeMode === "preserve_existing");
-      const resolveTpField = (incoming: any, existingVal: any) => {
+      // Proteksi Anti-Wipe TP 1-4 / PTS / PAS:
+      // Secara default, string kosong "" TIDAK BOLEH menimpa nilai TP yang sudah terisi di database
+      // (mencegah tab lama / draft lokal / pre-fetch menghapus TP 3!), kecuali field tersebut
+      // memang secara eksplisit dihapus oleh guru (explicitlyClearedFields) atau allowEmptyOverwrite === true.
+      const allowEmptyOverwrite = Boolean(item.allowEmptyOverwrite);
+      const explicitlyClearedSet = new Set<string>(
+        Array.isArray(item.explicitlyClearedFields)
+          ? item.explicitlyClearedFields.map((f: any) => String(f || "").trim())
+          : []
+      );
+      const resolveTpField = (fieldName: string, incoming: any, existingVal: any) => {
         if (incoming === undefined || incoming === null) return existingVal;
         const str = String(incoming).trim();
-        if (preserveEmpty && (str === "" || str === "-" || str === "–" || str === "—")) {
-          return existingVal;
+        const isIncomingEmpty = str === "" || str === "-" || str === "–" || str === "—";
+        if (isIncomingEmpty) {
+          if (allowEmptyOverwrite || explicitlyClearedSet.has(fieldName)) {
+            return "";
+          }
+          if (existingVal !== undefined && existingVal !== null && String(existingVal).trim() !== "") {
+            return existingVal;
+          }
+          return "";
         }
-        return incoming;
+        return str;
       };
       const parseOptionalNum = (val: any): number | undefined => {
         if (val === undefined || val === null) return undefined;
@@ -9411,31 +9832,53 @@ async function startServer() {
 
         tp1Id: tp1Id || (existing ? existing.tp1Id : undefined),
         tp1Name: tp1Name || (existing ? existing.tp1Name : undefined),
-        tp1Tugas1: resolveTpField(tp1Tugas1, existing?.tp1Tugas1),
-        tp1Tugas2: resolveTpField(tp1Tugas2, existing?.tp1Tugas2),
-        tp1Uh: resolveTpField(tp1Uh, existing?.tp1Uh),
+        tp1Tugas1: resolveTpField("tp1Tugas1", tp1Tugas1, existing?.tp1Tugas1),
+        tp1Tugas2: resolveTpField("tp1Tugas2", tp1Tugas2, existing?.tp1Tugas2),
+        tp1Uh: resolveTpField("tp1Uh", tp1Uh, existing?.tp1Uh),
 
         tp2Id: tp2Id || (existing ? existing.tp2Id : undefined),
         tp2Name: tp2Name || (existing ? existing.tp2Name : undefined),
-        tp2Tugas1: resolveTpField(tp2Tugas1, existing?.tp2Tugas1),
-        tp2Tugas2: resolveTpField(tp2Tugas2, existing?.tp2Tugas2),
-        tp2Uh: resolveTpField(tp2Uh, existing?.tp2Uh),
+        tp2Tugas1: resolveTpField("tp2Tugas1", tp2Tugas1, existing?.tp2Tugas1),
+        tp2Tugas2: resolveTpField("tp2Tugas2", tp2Tugas2, existing?.tp2Tugas2),
+        tp2Uh: resolveTpField("tp2Uh", tp2Uh, existing?.tp2Uh),
 
         tp3Id: tp3Id || (existing ? existing.tp3Id : undefined),
         tp3Name: tp3Name || (existing ? existing.tp3Name : undefined),
-        tp3Tugas1: resolveTpField(tp3Tugas1, existing?.tp3Tugas1),
-        tp3Tugas2: resolveTpField(tp3Tugas2, existing?.tp3Tugas2),
-        tp3Uh: resolveTpField(tp3Uh, existing?.tp3Uh),
+        tp3Tugas1: resolveTpField("tp3Tugas1", tp3Tugas1, existing?.tp3Tugas1),
+        tp3Tugas2: resolveTpField("tp3Tugas2", tp3Tugas2, existing?.tp3Tugas2),
+        tp3Uh: resolveTpField("tp3Uh", tp3Uh, existing?.tp3Uh),
 
         tp4Id: tp4Id || (existing ? existing.tp4Id : undefined),
         tp4Name: tp4Name || (existing ? existing.tp4Name : undefined),
-        tp4Tugas1: resolveTpField(tp4Tugas1, existing?.tp4Tugas1),
-        tp4Tugas2: resolveTpField(tp4Tugas2, existing?.tp4Tugas2),
-        tp4Uh: resolveTpField(tp4Uh, existing?.tp4Uh),
+        tp4Tugas1: resolveTpField("tp4Tugas1", tp4Tugas1, existing?.tp4Tugas1),
+        tp4Tugas2: resolveTpField("tp4Tugas2", tp4Tugas2, existing?.tp4Tugas2),
+        tp4Uh: resolveTpField("tp4Uh", tp4Uh, existing?.tp4Uh),
 
-        nilaiKokurikuler: parsedKoku !== undefined ? parsedKoku : (existing?.nilaiKokurikuler ?? 0),
-        nilaiPts: parsedPts !== undefined ? parsedPts : (existing?.nilaiPts ?? 0),
-        nilaiPas: parsedPas !== undefined ? parsedPas : (existing?.nilaiPas ?? 0),
+        // Lindungi nilai Kokurikuler: jangan pernah menimpa nilai > 0 menjadi 0 secara tidak sengaja,
+        // dan otomatis warisi nilai Kokurikuler siswa dari mapel lain / snapshot jika mapel baru dibuat
+        nilaiKokurikuler: (() => {
+          const existingOrPeerKoku =
+            existing && Number(existing.nilaiKokurikuler) > 0
+              ? Number(existing.nilaiKokurikuler)
+              : (lookupStudentPositiveKokurikuler(studentId, sem, year) ?? 0);
+          if (parsedKoku !== undefined && parsedKoku > 0) return parsedKoku;
+          if (existingOrPeerKoku > 0) return existingOrPeerKoku;
+          return parsedKoku !== undefined ? parsedKoku : (existing?.nilaiKokurikuler ?? 0);
+        })(),
+        nilaiPts: (() => {
+          if (parsedPts !== undefined && parsedPts > 0) return parsedPts;
+          if (allowEmptyOverwrite || explicitlyClearedSet.has("pts") || explicitlyClearedSet.has("nilaiPts")) {
+            return parsedPts ?? 0;
+          }
+          return existing && Number(existing.nilaiPts) > 0 ? Number(existing.nilaiPts) : (parsedPts ?? existing?.nilaiPts ?? 0);
+        })(),
+        nilaiPas: (() => {
+          if (parsedPas !== undefined && parsedPas > 0) return parsedPas;
+          if (allowEmptyOverwrite || explicitlyClearedSet.has("pas") || explicitlyClearedSet.has("nilaiPas")) {
+            return parsedPas ?? 0;
+          }
+          return existing && Number(existing.nilaiPas) > 0 ? Number(existing.nilaiPas) : (parsedPas ?? existing?.nilaiPas ?? 0);
+        })(),
 
         // legacy compatibility
         tp1Grade: parsedTp1Legacy !== undefined ? parsedTp1Legacy : existing?.tp1Grade,
@@ -9456,6 +9899,24 @@ async function startServer() {
       }
       results.push(assessmentItem);
     });
+
+    // Rekam nilai TP 1-4 / PTS / PAS & Kokurikuler positif ke snapshot permanen MySQL
+    if (results.length > 0) {
+      recordAssessmentTpSnapshotEntries(results, true);
+    }
+    const positiveKokuToSnapshot = results
+      .filter(r => Number(r.nilaiKokurikuler) > 0)
+      .map(r => ({
+        studentId: r.studentId,
+        studentName: r.studentName,
+        className: r.className,
+        semester: r.semester,
+        academicYear: r.academicYear,
+        score: Number(r.nilaiKokurikuler)
+      }));
+    if (positiveKokuToSnapshot.length > 0) {
+      recordPositiveKokurikulerEntries(positiveKokuToSnapshot, true);
+    }
 
     // Simpan deskripsi TP ke curriculumConfig untuk mapel & kelas terkait (abaikan TP yang sudah dihapus Waka Kurikulum)
     if (!(curriculumConfig as any).tpDescriptions) {
@@ -11097,30 +11558,46 @@ async function startServer() {
     res.json({ success: true, updatedCount, mysqlSaved, mysqlError, merdekaAssessments });
   });
 
-  // Batch Save Kokurikuler by Wali Kelas
+  // Batch Save Kokurikuler by Wali Kelas (Dilengkapi proteksi anti-timpa nilai 0 & isolasi kelas)
   app.post("/api/kokurikuler/batch-save", async (req, res) => {
-    const { className, semester, academicYear, scores, preserveExistingOnEmpty } = req.body;
+    const { className, semester, academicYear, scores, allowZeroOverwrite } = req.body;
     if (!scores || typeof scores !== 'object') {
       return res.status(400).json({ error: "Data nilai kokurikuler tidak valid." });
     }
 
     const sem = semester || (schoolIdentity as any).activeSemester || "Ganjil";
     const year = academicYear || (schoolIdentity as any).activeAcademicYear || "2026/2027";
+    const normCls = (c: any) => String(c || "").replace(/[^a-zA-Z0-9]/g, "").toUpperCase();
+    const targetNormClass = className ? normCls(className) : "";
     let updatedCount = 0;
+    let skippedZeroProtected = 0;
     const affectedAssessments: MerdekaAssessment[] = [];
+    const positiveSnapshots: Array<{ studentId: string; studentName?: string; className?: string; semester: string; academicYear: string; score: number }> = [];
 
     Object.entries(scores).forEach(([studentId, scoreVal]) => {
       const rawStr = scoreVal === undefined || scoreVal === null ? "" : String(scoreVal).trim();
       const isEmptyCell = rawStr === "" || rawStr === "-" || rawStr === "–" || rawStr === "—";
-      if (preserveExistingOnEmpty && isEmptyCell) {
+      if (isEmptyCell) {
         return;
       }
       const parsedNum = Number(rawStr.replace(",", "."));
-      if (preserveExistingOnEmpty && isNaN(parsedNum)) {
+      if (isNaN(parsedNum)) {
         return;
       }
-      const kokuScore = isNaN(parsedNum) ? 0 : parsedNum;
-      
+      const kokuScore = parsedNum;
+
+      // Proteksi krusial: jangan pernah menimpa nilai Kokurikuler yang sudah terisi dengan 0 secara tidak sengaja
+      if (kokuScore <= 0 && !allowZeroOverwrite) {
+        skippedZeroProtected++;
+        return;
+      }
+
+      const studentObj = students.find(s => s.id === studentId);
+      // Isolasi kelas: jika className dikirim, pastikan siswa benar-benar berasal dari kelas tersebut
+      if (targetNormClass && studentObj && studentObj.class && normCls(studentObj.class) !== targetNormClass) {
+        return;
+      }
+
       // Update all existing subject assessments for this student in this sem & year
       const matchedAssessments = merdekaAssessments.filter(a =>
         a.studentId === studentId &&
@@ -11135,34 +11612,46 @@ async function startServer() {
           affectedAssessments.push(ass);
           updatedCount++;
         });
-      } else {
-        // If student has no assessments created yet, pre-create empty assessments for subjects in student's class
-        const studentObj = students.find(s => s.id === studentId);
-        if (studentObj) {
-          const distinctSubjects = Array.from(new Set(subjectTeachers.map(st => st.subject)));
-          distinctSubjects.forEach(subj => {
-            const newAss: MerdekaAssessment = {
-              id: `ma-${Date.now()}-${Math.random().toString(36).substr(2, 6)}`,
-              studentId: studentObj.id,
-              studentName: studentObj.name,
-              className: studentObj.class,
-              subject: toMasterSubjectName(subj),
-              teacherName: "Guru Mapel",
-              semester: sem,
-              academicYear: year,
-              nilaiKokurikuler: kokuScore,
-              nilaiPts: 0,
-              nilaiPas: 0,
-              createdAt: new Date().toISOString()
-            };
-            recalculateAssessmentScores(newAss);
-            merdekaAssessments.unshift(newAss);
-            affectedAssessments.push(newAss);
-            updatedCount++;
-          });
-        }
+      } else if (studentObj && kokuScore > 0) {
+        // If student has no assessments created yet, pre-create assessments for subjects in student's class
+        const distinctSubjects = Array.from(new Set(subjectTeachers.map(st => st.subject)));
+        distinctSubjects.forEach(subj => {
+          const newAss: MerdekaAssessment = {
+            id: `ma-${Date.now()}-${Math.random().toString(36).substr(2, 6)}`,
+            studentId: studentObj.id,
+            studentName: studentObj.name,
+            className: studentObj.class,
+            subject: toMasterSubjectName(subj),
+            teacherName: "Guru Mapel",
+            semester: sem,
+            academicYear: year,
+            nilaiKokurikuler: kokuScore,
+            nilaiPts: 0,
+            nilaiPas: 0,
+            createdAt: new Date().toISOString()
+          };
+          recalculateAssessmentScores(newAss);
+          merdekaAssessments.unshift(newAss);
+          affectedAssessments.push(newAss);
+          updatedCount++;
+        });
+      }
+
+      if (kokuScore > 0) {
+        positiveSnapshots.push({
+          studentId,
+          studentName: studentObj?.name || matchedAssessments[0]?.studentName || "",
+          className: studentObj?.class || matchedAssessments[0]?.className || className || "",
+          semester: sem,
+          academicYear: year,
+          score: kokuScore
+        });
       }
     });
+
+    if (positiveSnapshots.length > 0) {
+      recordPositiveKokurikulerEntries(positiveSnapshots, true);
+    }
 
     let mysqlSaved = false;
     let mysqlError: string | null = null;
@@ -11180,7 +11669,7 @@ async function startServer() {
     }
 
     saveState();
-    res.json({ success: true, updatedCount, mysqlSaved, mysqlError, merdekaAssessments });
+    res.json({ success: true, updatedCount, skippedZeroProtected, mysqlSaved, mysqlError, merdekaAssessments });
   });
 
   app.delete("/api/merdeka-assessments/:id", async (req, res) => {

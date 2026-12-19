@@ -836,7 +836,9 @@ export default function HomeroomPanel({
 
   // Anti-Wipe Protection & Unsaved Manual Grade Tracking for Wali Kelas
   const dirtyStudentsRef = useRef<Set<string>>(new Set());
+  const explicitlyClearedFieldsRef = useRef<Record<string, Set<string>>>({});
   const lastGradingScopeRef = useRef<string>('');
+  const hasFetchedAssessmentsRef = useRef<boolean>(false);
   const [hasUnsavedGrades, setHasUnsavedGrades] = useState<boolean>(false);
   const [unsavedCount, setUnsavedCount] = useState<number>(0);
   const [isApplyingExcelImport, setIsApplyingExcelImport] = useState<boolean>(false);
@@ -1652,9 +1654,11 @@ export default function HomeroomPanel({
         addSubject(s);
       });
     }
+    // Selalu sertakan pilihan mapel Kokurikuler agar Wali Kelas dapat menginput nilai Kokurikuler pada kelas binaan
+    addSubject('Kokurikuler');
     const arr = Array.from(set);
     if (arr.length > 0) return arr.sort((a, b) => a.localeCompare(b));
-    return currentTeacher?.subject ? [toMasterSubjectName(currentTeacher.subject, masterCurriculumSubjects)] : ['Pendidikan Pancasila'];
+    return currentTeacher?.subject ? [toMasterSubjectName(currentTeacher.subject, masterCurriculumSubjects), 'Kokurikuler'] : ['Pendidikan Pancasila', 'Kokurikuler'];
   }, [teacherSchedules, currentTeacher, masterCurriculumSubjects]);
 
   const homeroomGradingClasses = useMemo(() => {
@@ -1671,6 +1675,20 @@ export default function HomeroomPanel({
     });
     return Array.from(set).sort((a, b) => a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' }));
   }, [currentTeacher?.className, teacherSchedules]);
+
+  // Aturan pengisian Nilai Kokurikuler:
+  // HANYA AKTIF jika Wali Kelas memilih dropdown mapel "Kokurikuler" DAN kelas yang dipilih adalah kelas binaannya sendiri.
+  const isGradingOwnHomeroomClass = useMemo(() => {
+    const targetCls = selectedGradingClass || currentTeacher?.className || '';
+    return Boolean(currentTeacher?.className && isSameClass(targetCls, currentTeacher.className));
+  }, [selectedGradingClass, currentTeacher?.className]);
+
+  const isKokurikulerSubjectSelected = useMemo(() => {
+    const norm = (selectedSubjectForGrading || '').trim().toLowerCase();
+    return norm === 'kokurikuler' || norm.includes('kokurikuler');
+  }, [selectedSubjectForGrading]);
+
+  const canEditKokurikuler = isGradingOwnHomeroomClass && isKokurikulerSubjectSelected;
 
   // Otomatis sinkronisasi pilihan mapel & kelas penilaian wali kelas jika di luar daftar
   useEffect(() => {
@@ -2546,6 +2564,7 @@ export default function HomeroomPanel({
       const res = await fetch('/api/merdeka-assessments');
       if (res.ok) {
         const data = await res.json();
+        hasFetchedAssessmentsRef.current = true;
         setMerdekaAssessments(data);
       }
     } catch (err) {
@@ -2589,6 +2608,11 @@ export default function HomeroomPanel({
 
   useEffect(() => {
     if (activeSubTab === 'kokurikuler' && gradingStudents.length > 0) {
+      // Jangan isi state dengan "0" sebelum data penilaian selesai dimuat dari server!
+      if (!hasFetchedAssessmentsRef.current && merdekaAssessments.length === 0) {
+        return;
+      }
+
       const initialMap: Record<string, string> = {};
       const fullGradeMap: Record<string, any> = {};
 
@@ -2612,42 +2636,43 @@ export default function HomeroomPanel({
           (a.academicYear || '').toLowerCase() === kokurikulerYear.toLowerCase()
         );
 
-        // General kokurikuler score
+        // General kokurikuler score (cari nilai positif dari mapel mana pun di semester & tahun ajaran ini)
         const generalMatch = merdekaAssessments.find(a =>
           a.studentId === st.id &&
           (a.semester || '').toLowerCase() === kokurikulerSemester.toLowerCase() &&
           (a.academicYear || '').toLowerCase() === kokurikulerYear.toLowerCase() &&
           a.nilaiKokurikuler !== undefined &&
-          a.nilaiKokurikuler > 0
+          Number(a.nilaiKokurikuler) > 0
         );
 
-        const currentKoku = generalMatch?.nilaiKokurikuler !== undefined 
+        const currentKoku = generalMatch?.nilaiKokurikuler !== undefined && Number(generalMatch.nilaiKokurikuler) > 0
           ? String(generalMatch.nilaiKokurikuler) 
-          : (match?.nilaiKokurikuler !== undefined ? String(match.nilaiKokurikuler) : "0");
+          : (match?.nilaiKokurikuler !== undefined && Number(match.nilaiKokurikuler) > 0 ? String(match.nilaiKokurikuler) : "");
 
         initialMap[st.id] = currentKoku;
 
         if (match) {
+          const cleanTpStr = (v: any) => (v !== undefined && v !== null ? String(v) : '');
           fullGradeMap[st.id] = {
-            tp1Tugas1: match.tp1Tugas1 !== undefined ? String(match.tp1Tugas1) : '',
-            tp1Tugas2: match.tp1Tugas2 !== undefined ? String(match.tp1Tugas2) : '',
-            tp1Uh: match.tp1Uh !== undefined ? String(match.tp1Uh) : '',
+            tp1Tugas1: cleanTpStr(match.tp1Tugas1),
+            tp1Tugas2: cleanTpStr(match.tp1Tugas2),
+            tp1Uh: cleanTpStr(match.tp1Uh),
 
-            tp2Tugas1: match.tp2Tugas1 !== undefined ? String(match.tp2Tugas1) : '',
-            tp2Tugas2: match.tp2Tugas2 !== undefined ? String(match.tp2Tugas2) : '',
-            tp2Uh: match.tp2Uh !== undefined ? String(match.tp2Uh) : '',
+            tp2Tugas1: cleanTpStr(match.tp2Tugas1),
+            tp2Tugas2: cleanTpStr(match.tp2Tugas2),
+            tp2Uh: cleanTpStr(match.tp2Uh),
 
-            tp3Tugas1: match.tp3Tugas1 !== undefined ? String(match.tp3Tugas1) : '',
-            tp3Tugas2: match.tp3Tugas2 !== undefined ? String(match.tp3Tugas2) : '',
-            tp3Uh: match.tp3Uh !== undefined ? String(match.tp3Uh) : '',
+            tp3Tugas1: cleanTpStr(match.tp3Tugas1),
+            tp3Tugas2: cleanTpStr(match.tp3Tugas2),
+            tp3Uh: cleanTpStr(match.tp3Uh),
 
-            tp4Tugas1: match.tp4Tugas1 !== undefined ? String(match.tp4Tugas1) : '',
-            tp4Tugas2: match.tp4Tugas2 !== undefined ? String(match.tp4Tugas2) : '',
-            tp4Uh: match.tp4Uh !== undefined ? String(match.tp4Uh) : '',
+            tp4Tugas1: cleanTpStr(match.tp4Tugas1),
+            tp4Tugas2: cleanTpStr(match.tp4Tugas2),
+            tp4Uh: cleanTpStr(match.tp4Uh),
 
             kokurikuler: currentKoku,
-            pts: match.nilaiPts !== undefined ? String(match.nilaiPts) : '',
-            pas: match.nilaiPas !== undefined ? String(match.nilaiPas) : '',
+            pts: match.nilaiPts !== undefined && match.nilaiPts !== null && Number(match.nilaiPts) > 0 ? String(match.nilaiPts) : '',
+            pas: match.nilaiPas !== undefined && match.nilaiPas !== null && Number(match.nilaiPas) > 0 ? String(match.nilaiPas) : '',
             deskripsi: match.deskripsiCapaian || ''
           };
         } else {
@@ -2666,6 +2691,7 @@ export default function HomeroomPanel({
 
       if (isScopeChange) {
         lastGradingScopeRef.current = currentScopeKey;
+        explicitlyClearedFieldsRef.current = {};
         setSelectedGradeStudentIds([]);
         let restoredFromDraft = false;
         try {
@@ -2675,10 +2701,17 @@ export default function HomeroomPanel({
             if (draftObj && typeof draftObj === 'object') {
               gradingStudents.forEach(st => {
                 if (draftObj[st.id]) {
-                  fullGradeMap[st.id] = mergeNonEmptyGradeFields(fullGradeMap[st.id], draftObj[st.id]);
+                  const safeDraft = { ...draftObj[st.id] };
+                  // Jangan pernah biarkan draft "0" menimpa nilai Kokurikuler positif dari database
+                  const dbKokuNum = Number(initialMap[st.id]) || 0;
+                  const draftKokuNum = Number(safeDraft.kokurikuler) || 0;
+                  if (dbKokuNum > 0 && draftKokuNum <= 0) {
+                    safeDraft.kokurikuler = initialMap[st.id];
+                  }
+                  fullGradeMap[st.id] = mergeNonEmptyGradeFields(fullGradeMap[st.id], safeDraft);
                   dirtyStudentsRef.current.add(st.id);
-                  if (draftObj[st.id].kokurikuler !== undefined && String(draftObj[st.id].kokurikuler).trim() !== '') {
-                    initialMap[st.id] = String(draftObj[st.id].kokurikuler);
+                  if (safeDraft.kokurikuler !== undefined && Number(safeDraft.kokurikuler) > 0) {
+                    initialMap[st.id] = String(safeDraft.kokurikuler);
                   }
                 }
               });
@@ -2697,32 +2730,57 @@ export default function HomeroomPanel({
           setHasUnsavedGrades(true);
           setUnsavedCount(dirtyStudentsRef.current.size);
         }
-        setKokurikulerScores(prev => ({ ...initialMap, ...prev }));
+        // Set bersih berdasarkan scope kelas aktif agar tidak membawa nilai "0" atau siswa kelas lain
+        setKokurikulerScores(initialMap);
         setGradeInputMap(fullGradeMap);
       } else {
         // Background sync, SSE, student array update, or background polling:
-        // CRITICAL: Protect dirty inputs from being wiped out!
+        // CRITICAL: Protect dirty inputs tanpa membiarkan string kosong lama menimpa nilai DB terbaru (termasuk TP 3 & Kokurikuler)!
         setGradeInputMap(prev => {
           const merged: Record<string, any> = { ...fullGradeMap };
           Object.keys(prev).forEach(studId => {
             if (dirtyStudentsRef.current.has(studId) && prev[studId]) {
-              merged[studId] = { ...fullGradeMap[studId], ...prev[studId] };
+              const prevEntry = { ...prev[studId] };
+              const dbKoku = Number(fullGradeMap[studId]?.kokurikuler) || 0;
+              const prevKoku = Number(prevEntry.kokurikuler) || 0;
+              if (dbKoku > 0 && prevKoku <= 0) {
+                prevEntry.kokurikuler = fullGradeMap[studId].kokurikuler;
+              }
+              const combined = mergeNonEmptyGradeFields(fullGradeMap[studId] || {}, prevEntry);
+              const clearedSet = explicitlyClearedFieldsRef.current[studId];
+              if (clearedSet && clearedSet.size > 0) {
+                clearedSet.forEach(f => { combined[f] = ''; });
+              }
+              merged[studId] = combined;
             }
           });
           return merged;
         });
-        setKokurikulerScores(prev => ({ ...initialMap, ...prev }));
+        setKokurikulerScores(prev => {
+          const next: Record<string, string> = { ...initialMap };
+          Object.keys(prev).forEach(studId => {
+            if (dirtyStudentsRef.current.has(studId) && Number(prev[studId]) > 0) {
+              next[studId] = prev[studId];
+            }
+          });
+          return next;
+        });
       }
     }
   }, [activeSubTab, merdekaAssessments, selectedSubjectForGrading, gradingStudents, kokurikulerSemester, kokurikulerYear, selectedGradingClass, currentTeacher?.id, currentTeacher?.className]);
 
   const handleSaveFullGrades = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (loadingAssessments) {
+      setNotifMsg({ type: 'error', text: 'Mohon tunggu data penilaian selesai dimuat sebelum menyimpan.' });
+      return;
+    }
     setIsSavingFullGrades(true);
     setNotifMsg(null);
     try {
-      const newKokuScores = { ...kokurikulerScores };
       const targetClass = selectedGradingClass || currentTeacher.className;
+      const allowSaveKokurikuler = isSameClass(targetClass, currentTeacher.className) && isKokurikulerSubjectSelected;
+      const kokuScoresToSave: Record<string, string> = {};
 
       const batchData = gradingStudents.map(s => {
         const inputState = gradeInputMap[s.id] || {
@@ -2730,11 +2788,25 @@ export default function HomeroomPanel({
           tp2Tugas1: '', tp2Tugas2: '', tp2Uh: '',
           tp3Tugas1: '', tp3Tugas2: '', tp3Uh: '',
           tp4Tugas1: '', tp4Tugas2: '', tp4Uh: '',
-          kokurikuler: '0', pts: '', pas: '', deskripsi: ''
+          kokurikuler: '', pts: '', pas: '', deskripsi: ''
         };
 
-        const kokuVal = Number(inputState.kokurikuler) || Number(kokurikulerScores[s.id]) || 0;
-        newKokuScores[s.id] = String(kokuVal);
+        const dbPeerKoku = merdekaAssessments.find(a =>
+          a.studentId === s.id &&
+          (a.semester || '').toLowerCase() === kokurikulerSemester.toLowerCase() &&
+          (a.academicYear || '').toLowerCase() === kokurikulerYear.toLowerCase() &&
+          Number(a.nilaiKokurikuler) > 0
+        )?.nilaiKokurikuler;
+
+        const typedKoku = Number(inputState.kokurikuler) || 0;
+        const stateKoku = Number(kokurikulerScores[s.id]) || 0;
+        const resolvedKoku = allowSaveKokurikuler
+          ? (typedKoku > 0 ? typedKoku : (stateKoku > 0 ? stateKoku : (Number(dbPeerKoku) || 0)))
+          : 0;
+
+        if (allowSaveKokurikuler && resolvedKoku > 0) {
+          kokuScoresToSave[s.id] = String(resolvedKoku);
+        }
 
         return {
           studentId: s.id,
@@ -2745,6 +2817,8 @@ export default function HomeroomPanel({
           teacherId: currentTeacher.username || currentTeacher.id,
           semester: kokurikulerSemester,
           academicYear: kokurikulerYear,
+          preserveExistingOnEmpty: true,
+          explicitlyClearedFields: Array.from(explicitlyClearedFieldsRef.current[s.id] || []).filter(f => allowSaveKokurikuler || f !== 'kokurikuler'),
           tp1Id: tp1Id || undefined,
           tp1Name: tp1InputName,
           tp1Tugas1: inputState.tp1Tugas1,
@@ -2769,14 +2843,16 @@ export default function HomeroomPanel({
           tp4Tugas2: inputState.tp4Tugas2,
           tp4Uh: inputState.tp4Uh,
 
-          nilaiKokurikuler: kokuVal,
+          nilaiKokurikuler: allowSaveKokurikuler && resolvedKoku > 0 ? resolvedKoku : undefined,
           nilaiPts: inputState.pts !== '' ? Number(inputState.pts) : undefined,
           nilaiPas: inputState.pas !== '' ? Number(inputState.pas) : undefined,
           deskripsiCapaian: inputState.deskripsi || undefined
         };
       });
 
-      setKokurikulerScores(newKokuScores);
+      if (allowSaveKokurikuler && Object.keys(kokuScoresToSave).length > 0) {
+        setKokurikulerScores(prev => ({ ...prev, ...kokuScoresToSave }));
+      }
 
       const res1 = await fetch('/api/merdeka-assessments', {
         method: 'POST',
@@ -2784,19 +2860,24 @@ export default function HomeroomPanel({
         body: JSON.stringify(batchData)
       });
 
-      await fetch('/api/kokurikuler/batch-save', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          className: currentTeacher.className,
-          semester: kokurikulerSemester,
-          academicYear: kokurikulerYear,
-          scores: newKokuScores
-        })
-      });
+      // Hanya sinkronkan batch Kokurikuler jika memilih mapel Kokurikuler pada kelas binaan sendiri
+      if (allowSaveKokurikuler && Object.keys(kokuScoresToSave).length > 0) {
+        await fetch('/api/kokurikuler/batch-save', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            className: targetClass,
+            semester: kokurikulerSemester,
+            academicYear: kokurikulerYear,
+            scores: kokuScoresToSave,
+            preserveExistingOnEmpty: true
+          })
+        });
+      }
 
       if (res1.ok) {
         dirtyStudentsRef.current.clear();
+        explicitlyClearedFieldsRef.current = {};
         setHasUnsavedGrades(false);
         setUnsavedCount(0);
         try {
@@ -2847,7 +2928,9 @@ export default function HomeroomPanel({
         tp4Tugas2: cur.tp4Tugas2 || String(base + 2),
         tp4Uh: cur.tp4Uh || String(base + 1),
 
-        kokurikuler: cur.kokurikuler && cur.kokurikuler !== '0' ? cur.kokurikuler : String(base + 3 > 100 ? 92 : base + 3),
+        kokurikuler: canEditKokurikuler
+          ? (cur.kokurikuler && cur.kokurikuler !== '0' ? cur.kokurikuler : String(base + 3 > 100 ? 92 : base + 3))
+          : (cur.kokurikuler || ''),
         pts: cur.pts || String(base + 1),
         pas: cur.pas || String(base + 2)
       };
@@ -3172,7 +3255,9 @@ export default function HomeroomPanel({
           updatedKoku[item.studentId] && String(updatedKoku[item.studentId]) !== '0' ? updatedKoku[item.studentId] : '',
           existingDb?.nilaiKokurikuler && Number(existingDb.nilaiKokurikuler) > 0 ? existingDb.nilaiKokurikuler : ''
         );
-        const mergedKoku = mergeTracked(item.kokurikuler, existingKokuFallback);
+        const mergedKoku = canEditKokurikuler
+          ? mergeTracked(item.kokurikuler, existingKokuFallback)
+          : existingKokuFallback;
 
         const mergedEntry = {
           ...existingState,
@@ -3188,7 +3273,7 @@ export default function HomeroomPanel({
           tp4Tugas1: mergeTracked(item.tp4Tugas1, existingVal(existingState.tp4Tugas1, existingDb?.tp4Tugas1, existingDb?.tp4Grade)),
           tp4Uh: mergeTracked(item.tp4Uh, existingVal(existingState.tp4Uh, existingDb?.tp4Uh)),
 
-          kokurikuler: mergedKoku || existingState.kokurikuler || '0',
+          kokurikuler: mergedKoku || (existingState.kokurikuler && String(existingState.kokurikuler) !== '0' ? existingState.kokurikuler : ''),
           pts: mergeTracked(item.pts, existingVal(existingState.pts, existingDb?.nilaiPts && Number(existingDb.nilaiPts) > 0 ? existingDb.nilaiPts : '')),
           pas: mergeTracked(item.pas, existingVal(existingState.pas, existingDb?.nilaiPas && Number(existingDb.nilaiPas) > 0 ? existingDb.nilaiPas : ''))
         };
@@ -3196,10 +3281,13 @@ export default function HomeroomPanel({
         updatedMap[item.studentId] = mergedEntry;
         importedStudentIds.push(item.studentId);
 
-        if (isImportedGradeFilled(item.kokurikuler)) {
+        if (canEditKokurikuler && isImportedGradeFilled(item.kokurikuler)) {
           const cleanKoku = pickImportedGradeValue(item.kokurikuler, updatedKoku[item.studentId]);
-          updatedKoku[item.studentId] = cleanKoku;
-          filledKokuScores[item.studentId] = cleanKoku;
+          const numericKoku = Number(cleanKoku);
+          if (!Number.isNaN(numericKoku) && numericKoku > 0) {
+            updatedKoku[item.studentId] = cleanKoku;
+            filledKokuScores[item.studentId] = cleanKoku;
+          }
         }
 
         importBatchData.push({
@@ -3232,7 +3320,7 @@ export default function HomeroomPanel({
           tp4Tugas1: mergedEntry.tp4Tugas1,
           tp4Tugas2: mergedEntry.tp4Tugas2,
           tp4Uh: mergedEntry.tp4Uh,
-          nilaiKokurikuler: mergedKoku !== '' ? Number(mergedKoku) : undefined,
+          nilaiKokurikuler: canEditKokurikuler && mergedKoku !== '' ? Number(mergedKoku) : undefined,
           nilaiPts: mergedEntry.pts !== '' ? Number(mergedEntry.pts) : undefined,
           nilaiPas: mergedEntry.pas !== '' ? Number(mergedEntry.pas) : undefined,
           deskripsiCapaian: mergedEntry.deskripsi || undefined
@@ -3243,7 +3331,9 @@ export default function HomeroomPanel({
     });
 
     setGradeInputMap(updatedMap);
-    setKokurikulerScores(updatedKoku);
+    if (canEditKokurikuler) {
+      setKokurikulerScores(updatedKoku);
+    }
 
     let savedToServer = false;
     if (importBatchData.length > 0) {
@@ -3253,7 +3343,7 @@ export default function HomeroomPanel({
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(importBatchData)
         });
-        if (Object.keys(filledKokuScores).length > 0) {
+        if (canEditKokurikuler && Object.keys(filledKokuScores).length > 0) {
           await fetch('/api/kokurikuler/batch-save', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
@@ -3433,17 +3523,27 @@ export default function HomeroomPanel({
 
   const handleSaveKokurikulerBatch = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (loadingAssessments) return;
     setIsSavingKokurikuler(true);
     setNotifMsg(null);
     try {
+      const targetClass = selectedGradingClass || currentTeacher.className;
+      const filteredScores: Record<string, string> = {};
+      gradingStudents.forEach(s => {
+        const val = kokurikulerScores[s.id];
+        if (val !== undefined && Number(val) > 0) {
+          filteredScores[s.id] = String(val);
+        }
+      });
       const res = await fetch('/api/kokurikuler/batch-save', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          className: selectedGradingClass || currentTeacher.className,
+          className: targetClass,
           semester: kokurikulerSemester,
           academicYear: kokurikulerYear,
-          scores: kokurikulerScores
+          scores: filteredScores,
+          preserveExistingOnEmpty: true
         })
       });
       if (res.ok) {
@@ -10100,13 +10200,18 @@ Wassalamualaikum Wr. Wb.
 
                     <button
                       type="submit"
-                      disabled={isSavingFullGrades || gradingStudents.length === 0}
+                      disabled={isSavingFullGrades || loadingAssessments || gradingStudents.length === 0}
                       className="px-5 py-2.5 bg-purple-600 hover:bg-purple-700 disabled:opacity-50 text-white rounded-xl font-bold text-xs flex items-center gap-2 shadow-md hover:shadow-lg transition-all cursor-pointer"
                     >
                       {isSavingFullGrades ? (
                         <>
                           <div className="w-3.5 h-3.5 border-2 border-white border-t-transparent rounded-full animate-spin" />
                           <span>Menyimpan...</span>
+                        </>
+                      ) : loadingAssessments ? (
+                        <>
+                          <Loader2 size={14} className="animate-spin" />
+                          <span>Memuat Nilai...</span>
                         </>
                       ) : (
                         <>
@@ -10139,11 +10244,11 @@ Wassalamualaikum Wr. Wb.
                       </div>
                       <button
                         type="submit"
-                        disabled={isSavingFullGrades || gradingStudents.length === 0}
+                        disabled={isSavingFullGrades || loadingAssessments || gradingStudents.length === 0}
                         className="px-4 py-2 bg-amber-600 hover:bg-amber-700 text-white font-extrabold text-xs rounded-xl transition-all shadow-md shadow-amber-600/20 cursor-pointer flex items-center gap-2 whitespace-nowrap shrink-0 disabled:opacity-50"
                       >
-                        {isSavingFullGrades ? <Loader2 size={14} className="animate-spin" /> : <Save size={14} />}
-                        <span>Simpan Sekarang ({unsavedCount} Siswa)</span>
+                        {isSavingFullGrades || loadingAssessments ? <Loader2 size={14} className="animate-spin" /> : <Save size={14} />}
+                        <span>{loadingAssessments ? 'Memuat Nilai...' : `Simpan Sekarang (${unsavedCount} Siswa)`}</span>
                       </button>
                     </div>
                   ) : (
@@ -10215,7 +10320,12 @@ Wassalamualaikum Wr. Wb.
                           <th className="py-3 px-2 text-center border-r border-slate-700 bg-slate-700/60" colSpan={2}>TP 3</th>
                           <th className="py-3 px-2 text-center border-r border-slate-700 bg-slate-700/60" colSpan={2}>TP 4</th>
                           <th className="py-3 px-3 text-center border-r border-slate-700 bg-indigo-900/80">Rata TP</th>
-                          <th className="py-3 px-3 text-center border-r border-slate-700 bg-purple-900/80 text-amber-300">⭐ Kokurikuler</th>
+                          <th
+                            className={`py-3 px-3 text-center border-r border-slate-700 ${canEditKokurikuler ? 'bg-purple-900/80 text-amber-300' : 'bg-slate-700/80 text-slate-400'}`}
+                            title={canEditKokurikuler ? `Aktif untuk pengisian Kokurikuler kelas binaan ${currentTeacher.className}` : `Non-aktif. Pilih mapel Kokurikuler pada kelas binaan (${currentTeacher.className}) untuk mengedit.`}
+                          >
+                            {canEditKokurikuler ? '⭐ Kokurikuler' : '🔒 Kokurikuler'}
+                          </th>
                           <th className="py-3 px-3 text-center border-r border-slate-700 bg-slate-700/60">PTS</th>
                           <th className="py-3 px-3 text-center border-r border-slate-700 bg-slate-700/60">PAS</th>
                           <th className="py-3 px-3 text-center border-r border-slate-700 bg-emerald-900/90 text-emerald-200">NA Mapel</th>
@@ -10234,7 +10344,9 @@ Wassalamualaikum Wr. Wb.
                           <th className="py-1 px-1 text-center w-11 border-r border-slate-600">Tugas</th>
                           <th className="py-1 px-1 text-center w-11 border-r border-slate-600">UH</th>
                           <th className="py-1 px-1 text-center w-12 border-r border-slate-600">Formative</th>
-                          <th className="py-1 px-1 text-center w-20 border-r border-slate-600 text-amber-300">Wali Kelas</th>
+                          <th className={`py-1 px-1 text-center w-20 border-r border-slate-600 ${canEditKokurikuler ? 'text-amber-300' : 'text-slate-400'}`}>
+                            {canEditKokurikuler ? 'Aktif' : 'Terkunci'}
+                          </th>
                           <th className="py-1 px-1 text-center w-12 border-r border-slate-600">Mid</th>
                           <th className="py-1 px-1 text-center w-12 border-r border-slate-600">Final</th>
                           <th className="py-1 px-1 text-center w-14 border-r border-slate-600">Rapor</th>
@@ -10279,6 +10391,15 @@ Wassalamualaikum Wr. Wb.
                             : null;
 
                           const updateField = (field: string, val: string) => {
+                            if (field === 'kokurikuler' && !canEditKokurikuler) return;
+                            if (!explicitlyClearedFieldsRef.current[st.id]) {
+                              explicitlyClearedFieldsRef.current[st.id] = new Set<string>();
+                            }
+                            if (val.trim() === '') {
+                              explicitlyClearedFieldsRef.current[st.id].add(field);
+                            } else {
+                              explicitlyClearedFieldsRef.current[st.id].delete(field);
+                            }
                             dirtyStudentsRef.current.add(st.id);
                             setHasUnsavedGrades(true);
                             setUnsavedCount(dirtyStudentsRef.current.size);
@@ -10376,16 +10497,28 @@ Wassalamualaikum Wr. Wb.
                                 {avgTp !== null ? avgTp : '-'}
                               </td>
 
-                              {/* KOKURIKULER (EDITABLE FOR WALI KELAS!) */}
-                              <td className="p-1 border-r border-slate-100 text-center bg-purple-50/80">
+                              {/* KOKURIKULER (Hanya aktif jika Wali Kelas memilih mapel Kokurikuler pada kelas binaannya) */}
+                              <td className={`p-1 border-r border-slate-100 text-center ${canEditKokurikuler ? 'bg-purple-50/80' : 'bg-slate-50/80'}`}>
                                 <input
                                   type="number"
                                   min={0}
                                   max={100}
                                   value={state.kokurikuler}
-                                  onChange={e => updateField('kokurikuler', e.target.value)}
-                                  className="w-16 text-center font-black text-purple-900 bg-white border border-purple-300 focus:border-purple-600 rounded-lg px-1 py-1 text-xs shadow-sm"
-                                  placeholder="0-100"
+                                  disabled={!canEditKokurikuler}
+                                  readOnly={!canEditKokurikuler}
+                                  onChange={e => {
+                                    if (!canEditKokurikuler) return;
+                                    updateField('kokurikuler', e.target.value);
+                                  }}
+                                  title={canEditKokurikuler
+                                    ? `Input Nilai Kokurikuler Kelas Binaan ${currentTeacher.className}`
+                                    : `Kolom non-aktif. Pilih mapel "Kokurikuler" pada kelas binaan (${currentTeacher.className}) untuk mengisi nilai Kokurikuler.`}
+                                  className={`w-16 text-center rounded-lg px-1 py-1 text-xs ${
+                                    canEditKokurikuler
+                                      ? 'font-black text-purple-900 bg-white border border-purple-300 focus:border-purple-600 shadow-sm'
+                                      : 'font-semibold text-slate-400 bg-slate-100 border border-slate-200 cursor-not-allowed'
+                                  }`}
+                                  placeholder={canEditKokurikuler ? '0-100' : '-'}
                                 />
                               </td>
 

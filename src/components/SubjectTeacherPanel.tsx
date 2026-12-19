@@ -674,6 +674,8 @@ export default function SubjectTeacherPanel({
 
   // Anti-Wipe Protection & Unsaved Manual Grade Tracking
   const dirtyStudentsRef = useRef<Set<string>>(new Set());
+  const explicitlyClearedFieldsRef = useRef<Record<string, Set<string>>>({});
+  const hasFetchedAssessmentsRef = useRef<boolean>(false);
   const lastGradingScopeRef = useRef<string>('');
   const [hasUnsavedGrades, setHasUnsavedGrades] = useState<boolean>(false);
   const [unsavedCount, setUnsavedCount] = useState<number>(0);
@@ -1047,6 +1049,7 @@ export default function SubjectTeacherPanel({
       if (res.ok) {
         const data = await res.json();
         setMerdekaAssessments(data);
+        hasFetchedAssessmentsRef.current = true;
       }
     } catch (err) {
       console.error(err);
@@ -1073,6 +1076,9 @@ export default function SubjectTeacherPanel({
   }, [students, selectedGradeClass]);
 
   useEffect(() => {
+    // Jangan isi form dengan string kosong sebelum fetchAssessments() selesai pertama kali
+    if (!hasFetchedAssessmentsRef.current && merdekaAssessments.length === 0) return;
+
     const newMap: Record<string, any> = {};
 
     gradingClassStudents.forEach(s => {
@@ -1123,6 +1129,7 @@ export default function SubjectTeacherPanel({
 
     if (isScopeChange) {
       lastGradingScopeRef.current = currentScopeKey;
+      explicitlyClearedFieldsRef.current = {};
       setSelectedGradeStudentIds([]);
       let restoredFromDraft = false;
       try {
@@ -1154,12 +1161,17 @@ export default function SubjectTeacherPanel({
       setGradeInputMap(newMap);
     } else {
       // Background sync, SSE, student array update, or background polling:
-      // CRITICAL: Protect dirty inputs from being wiped out!
+      // CRITICAL: Protect dirty inputs tanpa membiarkan string kosong lama menimpa nilai DB terbaru (termasuk TP 3)!
       setGradeInputMap(prev => {
         const merged: Record<string, any> = { ...newMap };
         Object.keys(prev).forEach(studId => {
           if (dirtyStudentsRef.current.has(studId) && prev[studId]) {
-            merged[studId] = { ...newMap[studId], ...prev[studId] };
+            const combined = mergeNonEmptyGradeFields(newMap[studId] || {}, prev[studId]);
+            const clearedSet = explicitlyClearedFieldsRef.current[studId];
+            if (clearedSet && clearedSet.size > 0) {
+              clearedSet.forEach(f => { combined[f] = ''; });
+            }
+            merged[studId] = combined;
           }
         });
         return merged;
@@ -3622,6 +3634,7 @@ export default function SubjectTeacherPanel({
                 <button
                   type="button"
                   onClick={async () => {
+                    if (loadingAssessments) return;
                     setIsSaving(true);
                     try {
                       const batchData = gradingClassStudents.map(s => {
@@ -3648,6 +3661,8 @@ export default function SubjectTeacherPanel({
                           teacherId: currentTeacher.username || currentTeacher.id,
                           semester: selectedSemesterGrading,
                           academicYear: selectedYearGrading,
+                          preserveExistingOnEmpty: true,
+                          explicitlyClearedFields: Array.from(explicitlyClearedFieldsRef.current[s.id] || []),
                           tp1Id: tp1Id || undefined,
                           tp1Name: tp1InputName,
                           tp1Tugas1: inputState.tp1Tugas1,
@@ -3670,7 +3685,7 @@ export default function SubjectTeacherPanel({
 
                           nilaiPts: (inputState as any).pts !== undefined && (inputState as any).pts !== '' ? Number((inputState as any).pts) : (matched?.nilaiPts !== undefined ? Number(matched.nilaiPts) : undefined),
                           nilaiPas: (inputState as any).pas !== undefined && (inputState as any).pas !== '' ? Number((inputState as any).pas) : (matched?.nilaiPas !== undefined ? Number(matched.nilaiPas) : undefined),
-                          nilaiKokurikuler: (inputState as any).kokurikuler !== undefined && (inputState as any).kokurikuler !== '' ? Number((inputState as any).kokurikuler) : (matched?.nilaiKokurikuler !== undefined ? Number(matched.nilaiKokurikuler) : undefined)
+                          nilaiKokurikuler: (inputState as any).kokurikuler !== undefined && (inputState as any).kokurikuler !== '' && Number((inputState as any).kokurikuler) > 0 ? Number((inputState as any).kokurikuler) : (matched?.nilaiKokurikuler !== undefined && Number(matched.nilaiKokurikuler) > 0 ? Number(matched.nilaiKokurikuler) : undefined)
                         };
                       });
 
@@ -3682,6 +3697,7 @@ export default function SubjectTeacherPanel({
 
                       if (res.ok) {
                         dirtyStudentsRef.current.clear();
+                        explicitlyClearedFieldsRef.current = {};
                         setHasUnsavedGrades(false);
                         setUnsavedCount(0);
                         try {
@@ -3707,7 +3723,7 @@ export default function SubjectTeacherPanel({
                       setIsSaving(false);
                     }
                   }}
-                  disabled={isSaving || gradingClassStudents.length === 0}
+                  disabled={isSaving || loadingAssessments || gradingClassStudents.length === 0}
                   className="px-4 py-2 bg-amber-600 hover:bg-amber-700 text-white font-extrabold text-xs rounded-xl transition-all shadow-md shadow-amber-600/20 cursor-pointer flex items-center gap-2 whitespace-nowrap shrink-0 disabled:opacity-50"
                 >
                   {isSaving ? <Loader2 size={14} className="animate-spin" /> : <Save size={14} />}
@@ -3862,6 +3878,14 @@ export default function SubjectTeacherPanel({
                           const numVal = parseInt(val);
                           if (isNaN(numVal)) cleanIdx = '';
                           else cleanIdx = String(Math.min(100, Math.max(0, numVal)));
+                        }
+                        if (!explicitlyClearedFieldsRef.current[s.id]) {
+                          explicitlyClearedFieldsRef.current[s.id] = new Set<string>();
+                        }
+                        if (cleanIdx === '') {
+                          explicitlyClearedFieldsRef.current[s.id].add(field);
+                        } else {
+                          explicitlyClearedFieldsRef.current[s.id].delete(field);
                         }
                         dirtyStudentsRef.current.add(s.id);
                         setHasUnsavedGrades(true);
@@ -4031,6 +4055,7 @@ export default function SubjectTeacherPanel({
               <button
                 type="button"
                 onClick={async () => {
+                  if (loadingAssessments) return;
                   setIsSaving(true);
                   try {
                     const batchData = gradingClassStudents.map(s => {
@@ -4057,6 +4082,8 @@ export default function SubjectTeacherPanel({
                         teacherId: currentTeacher.username || currentTeacher.id,
                         semester: selectedSemesterGrading,
                         academicYear: selectedYearGrading,
+                        preserveExistingOnEmpty: true,
+                        explicitlyClearedFields: Array.from(explicitlyClearedFieldsRef.current[s.id] || []),
                         tp1Id: tp1Id || undefined,
                         tp1Name: tp1InputName,
                         tp1Tugas1: inputState.tp1Tugas1,
@@ -4079,7 +4106,7 @@ export default function SubjectTeacherPanel({
 
                         nilaiPts: (inputState as any).pts !== undefined && (inputState as any).pts !== '' ? Number((inputState as any).pts) : (matched?.nilaiPts !== undefined ? Number(matched.nilaiPts) : undefined),
                         nilaiPas: (inputState as any).pas !== undefined && (inputState as any).pas !== '' ? Number((inputState as any).pas) : (matched?.nilaiPas !== undefined ? Number(matched.nilaiPas) : undefined),
-                        nilaiKokurikuler: (inputState as any).kokurikuler !== undefined && (inputState as any).kokurikuler !== '' ? Number((inputState as any).kokurikuler) : (matched?.nilaiKokurikuler !== undefined ? Number(matched.nilaiKokurikuler) : undefined)
+                        nilaiKokurikuler: (inputState as any).kokurikuler !== undefined && (inputState as any).kokurikuler !== '' && Number((inputState as any).kokurikuler) > 0 ? Number((inputState as any).kokurikuler) : (matched?.nilaiKokurikuler !== undefined && Number(matched.nilaiKokurikuler) > 0 ? Number(matched.nilaiKokurikuler) : undefined)
                       };
                     });
 
@@ -4091,6 +4118,7 @@ export default function SubjectTeacherPanel({
 
                     if (res.ok) {
                       dirtyStudentsRef.current.clear();
+                      explicitlyClearedFieldsRef.current = {};
                       setHasUnsavedGrades(false);
                       setUnsavedCount(0);
                       try {
@@ -4117,7 +4145,7 @@ export default function SubjectTeacherPanel({
                   }
                 }}
                 className="px-5 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white font-extrabold text-xs tracking-wider rounded-xl cursor-pointer transition-all flex items-center gap-2 shadow-md shadow-indigo-100 disabled:opacity-50"
-                disabled={isSaving || gradingClassStudents.length === 0}
+                disabled={isSaving || loadingAssessments || gradingClassStudents.length === 0}
               >
                 {isSaving ? (
                   <>

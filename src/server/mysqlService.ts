@@ -18,15 +18,18 @@ import { recordFailoverEvent } from './resilienceService';
 const CONFIG_FILE = path.join(process.cwd(), 'mysql_config.json');
 
 function sanitizeFallbackHosts(raw: unknown): string[] {
-  const list = Array.isArray(raw)
-    ? raw
-    : typeof raw === 'string'
-      ? raw.split(',')
+  const normalizedRaw = typeof raw === 'string'
+    ? raw.trim().replace(/^["']+|["']+$/g, '')
+    : raw;
+  const list = Array.isArray(normalizedRaw)
+    ? normalizedRaw
+    : typeof normalizedRaw === 'string'
+      ? normalizedRaw.split(',')
       : [];
   const seen = new Set<string>();
   const clean: string[] = [];
   for (const item of list) {
-    const h = String(item || '').trim();
+    const h = String(item || '').trim().replace(/^["']+|["']+$/g, '').trim();
     if (!h || !/^[a-zA-Z0-9.-]+$/.test(h)) continue;
     const key = h.toLowerCase();
     if (!seen.has(key)) {
@@ -37,9 +40,12 @@ function sanitizeFallbackHosts(raw: unknown): string[] {
   return clean;
 }
 
-const DEFAULT_FALLBACK_HOSTS = sanitizeFallbackHosts(
-  process.env.MYSQL_FALLBACK_HOSTS || 'localhost,127.0.0.1,srv1521.hstgr.io'
-);
+const DEFAULT_FALLBACK_HOSTS = sanitizeFallbackHosts([
+  ...sanitizeFallbackHosts(process.env.MYSQL_FALLBACK_HOSTS || ''),
+  'localhost',
+  '127.0.0.1',
+  'srv1521.hstgr.io'
+]);
 
 // Default initial configuration based on Hostinger Remote MySQL
 let currentConfig: MysqlDatabaseConfig = {
@@ -663,7 +669,8 @@ export async function connectWithHostingerFailover(): Promise<{
   }
 
   const candidates = sanitizeFallbackHosts([
-    ...(currentConfig.fallbackHosts || DEFAULT_FALLBACK_HOSTS),
+    ...(Array.isArray(currentConfig.fallbackHosts) ? currentConfig.fallbackHosts : []),
+    ...DEFAULT_FALLBACK_HOSTS,
     'localhost',
     '127.0.0.1'
   ]).filter((h) => h.toLowerCase() !== String(primaryHost || '').toLowerCase());
@@ -5219,7 +5226,11 @@ export async function directDeleteEntitiesBatchFromMysql(entityType: string, ids
       sharedlearningobjective: 'shared_learning_objectives',
       sharedlearningobjectives: 'shared_learning_objectives',
       shared_tp: 'shared_learning_objectives',
-      shared_tps: 'shared_learning_objectives'
+      shared_tps: 'shared_learning_objectives',
+      merdekaassessment: 'merdeka_assessments',
+      merdekaassessments: 'merdeka_assessments',
+      merdeka_assessment: 'merdeka_assessments',
+      merdeka_assessments: 'merdeka_assessments'
     };
 
     const tableName = tableMap[typeKey] || typeKey;

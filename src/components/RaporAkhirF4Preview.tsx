@@ -537,13 +537,13 @@ export const RaporAkhirF4Preview: React.FC<RaporAkhirF4PreviewProps> = ({
                 <td className="w-1/3 text-center align-top">
                   Mengetahui,<br />
                   Orang Tua / Wali Murid
-                  <div className="h-14" />
+                  <div className="h-[2.5cm]" />
                   ( ........................................ )
                 </td>
                 <td className="w-1/3 text-center align-top">
                   {place}, {formattedDateStr}<br />
                   Wali Kelas {classDisplay}
-                  <div className="h-14" />
+                  <div className="h-[2.5cm]" />
                   {homeroomTeacherName && homeroomTeacherName !== 'Wali Kelas' ? (
                     <u><strong>{homeroomTeacherName}</strong></u>
                   ) : (
@@ -553,12 +553,12 @@ export const RaporAkhirF4Preview: React.FC<RaporAkhirF4PreviewProps> = ({
                 <td className="w-1/3 text-center align-top">
                   Mengetahui,<br />
                   Kepala Sekolah
-                  <div className="h-14 flex items-center justify-center">
+                  <div className="h-[2.5cm] flex items-center justify-center">
                     {schoolIdentity?.principalSignature ? (
                       <img
                         src={schoolIdentity.principalSignature}
                         alt="TTD Kepala Sekolah"
-                        className="max-h-13 object-contain mx-auto"
+                        className="h-[2.5cm] w-auto max-w-full object-contain mx-auto block"
                       />
                     ) : null}
                   </div>

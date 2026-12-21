@@ -916,20 +916,20 @@ export function printRaporAkhirSemesterF4(params: {
               <td style="width: 33%; text-align: center; vertical-align: top;">
                 Mengetahui,<br/>
                 Orang Tua / Wali Murid
-                <div style="height: 52px;"></div>
+                <div style="height: 2.5cm;"></div>
                 ( ........................................ )
               </td>
               <td style="width: 34%; text-align: center; vertical-align: top;">
                 ${place}, ${formattedDateStr}<br/>
                 Wali Kelas ${formatClassLabelForRapor(st.class)}
-                <div style="height: 52px;"></div>
+                <div style="height: 2.5cm;"></div>
                 ${homeroomName && homeroomName !== 'Wali Kelas' ? `<u><strong>${homeroomName}</strong></u>` : '( ........................................ )'}
               </td>
               <td style="width: 33%; text-align: center; vertical-align: top;">
                 Mengetahui,<br/>
                 Kepala Sekolah
-                <div style="height: 52px; display: flex; align-items: center; justify-content: center; position: relative;">
-                  ${schoolIdentity?.principalSignature ? `<img src="${schoolIdentity.principalSignature}" style="max-height: 46px; max-width: 130px; object-fit: contain; display: block; margin: 0 auto;" alt="TTD" />` : ''}
+                <div style="height: 2.5cm; display: flex; align-items: center; justify-content: center; position: relative;">
+                  ${schoolIdentity?.principalSignature ? `<img src="${schoolIdentity.principalSignature}" style="height: 2.5cm; width: auto; max-width: 100%; object-fit: contain; display: block; margin: 0 auto;" alt="TTD" />` : ''}
                 </div>
                 <u><strong>${principalName}</strong></u>
               </td>

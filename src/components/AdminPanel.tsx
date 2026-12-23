@@ -686,15 +686,17 @@ export default function AdminPanel({
       studentsById.get(bill.studentId) ||
       students.find((st) => st.id === bill.studentId);
     const savBal = Math.max(0, Number(student?.savingsBalance || 0));
-    const suggested =
-      initialMethod === "savings" && savBal > 0
-        ? Math.min(remaining, savBal)
-        : remaining;
+    const existingCartItem = paymentCart.find((item) => item.type === "misc" && item.billId === bill.id);
+    const suggested = existingCartItem
+      ? Math.min(remaining, Math.max(1, Number(existingCartItem.amount || remaining)))
+      : initialMethod === "savings" && savBal > 0
+      ? Math.min(remaining, savBal)
+      : remaining;
 
     setInstallmentPayBill(bill);
-    setInstallmentPayMethod(initialMethod);
+    setInstallmentPayMethod(existingCartItem?.paymentSource || initialMethod);
     setInstallmentPayAmount(suggested > 0 ? String(suggested) : "");
-    setInstallmentPayNote("");
+    setInstallmentPayNote(existingCartItem?.installmentNote || "");
   };
 
   const handleSubmitInstallmentPay = async (e: React.FormEvent) => {
@@ -3755,6 +3757,13 @@ export default function AdminPanel({
       month?: string;
       year?: number;
       notes?: string;
+      isInstallment?: boolean;
+      installmentNote?: string;
+      paymentSource?: "cash" | "savings";
+      billTotalAmount?: number;
+      paidBefore?: number;
+      remainingAfter?: number;
+      billTitle?: string;
     }>
   >([]);
   const [processingCart, setProcessingCart] = useState(false);
@@ -4014,25 +4023,144 @@ export default function AdminPanel({
     }
   };
 
-  const addToCartMisc = (bill: MiscBill, student: Student) => {
-    if (
-      paymentCart.some((item) => item.type === "misc" && item.billId === bill.id)
-    ) {
-      alert(
-        `Tagihan "${bill.title}" untuk ${student.name} sudah ada di dalam ringkasan keranjang belanja!`,
-      );
-      return;
+  const addToCartMisc = (
+    bill: MiscBill,
+    student: Student,
+    options?: {
+      customAmount?: number;
+      note?: string;
+      paymentSource?: "cash" | "savings";
+      replaceIfExists?: boolean;
     }
-    const remainingAmount = Math.max(0, Number(bill.amount || 0) - Number(bill.paidAmount || 0));
+  ): boolean => {
+    const existingIdx = paymentCart.findIndex(
+      (item) => item.type === "misc" && item.billId === bill.id
+    );
+    if (existingIdx >= 0 && !options?.replaceIfExists) {
+      alert(
+        `Tagihan "${bill.title}" untuk ${student.name} sudah ada di dalam ringkasan keranjang belanja!`
+      );
+      return false;
+    }
+
+    const totalBillAmt = Math.max(0, Number(bill.amount || 0));
+    const paidBefore = Math.max(0, Number(bill.paidAmount || 0));
+    const remainingBefore = Math.max(0, totalBillAmt - paidBefore);
+    if (remainingBefore <= 0 || bill.status === "paid") {
+      alert(`Tagihan "${bill.title}" sudah lunas.`);
+      return false;
+    }
+
+    const paymentSource: "cash" | "savings" = options?.paymentSource === "savings" ? "savings" : "cash";
+    const payAmount =
+      options?.customAmount !== undefined
+        ? Math.round(Number(options.customAmount))
+        : remainingBefore;
+
+    if (!Number.isFinite(payAmount) || payAmount <= 0) {
+      alert("Nominal pembayaran cicilan harus lebih dari Rp 0.");
+      return false;
+    }
+    if (!bill.allowInstallment && payAmount < remainingBefore) {
+      alert(`Tagihan "${bill.title}" tidak mendukung cicilan sebagian.`);
+      return false;
+    }
+    if (payAmount > remainingBefore) {
+      alert(
+        `Nominal cicilan tidak boleh melebihi sisa tagihan (Rp ${remainingBefore.toLocaleString("id-ID")}).`
+      );
+      return false;
+    }
+
+    if (paymentSource === "savings") {
+      const otherSavingsUsage = paymentCart
+        .filter(
+          (item) =>
+            item.type === "misc" &&
+            item.paymentSource === "savings" &&
+            item.student.id === student.id &&
+            item.billId !== bill.id
+        )
+        .reduce((sum, item) => sum + item.amount, 0);
+      const otherSavingsDeposits = paymentCart
+        .filter((item) => item.type === "savings_deposit" && item.student.id === student.id)
+        .reduce((sum, item) => sum + item.amount, 0);
+      const availableSavings = Math.max(
+        0,
+        Number(student.savingsBalance || 0) + otherSavingsDeposits - otherSavingsUsage
+      );
+      if (payAmount > availableSavings) {
+        alert(
+          `Saldo tabungan ${student.name} tidak mencukupi (Sisa tersedia: Rp ${availableSavings.toLocaleString("id-ID")}, nominal cicilan: Rp ${payAmount.toLocaleString("id-ID")}).`
+        );
+        return false;
+      }
+    }
+
+    const remainingAfter = Math.max(0, remainingBefore - payAmount);
+    const isInstallment = Boolean(
+      bill.allowInstallment || paidBefore > 0 || payAmount < remainingBefore || paymentSource === "savings"
+    );
+    const trimmedNote = options?.note ? options.note.trim() : "";
+    const displayLabel =
+      remainingAfter > 0
+        ? `Cicilan ${bill.title}`
+        : paidBefore > 0
+        ? `Pelunasan ${bill.title}`
+        : bill.title;
+
     const newItem = {
       id: `cart-misc-${bill.id}`,
       type: "misc" as const,
       student,
-      amount: bill.allowInstallment && remainingAmount > 0 ? remainingAmount : bill.amount,
+      amount: payAmount,
       billId: bill.id,
-      notes: bill.paidAmount && bill.paidAmount > 0 ? `Sisa ${bill.title}` : bill.title,
+      notes: displayLabel,
+      isInstallment,
+      installmentNote: trimmedNote || undefined,
+      paymentSource,
+      billTotalAmount: totalBillAmt,
+      paidBefore,
+      remainingAfter,
+      billTitle: bill.title,
     };
-    setPaymentCart((prev) => [...prev, newItem]);
+
+    setPaymentCart((prev) => {
+      const idx = prev.findIndex((item) => item.type === "misc" && item.billId === bill.id);
+      if (idx >= 0) {
+        const next = [...prev];
+        next[idx] = newItem;
+        return next;
+      }
+      return [...prev, newItem];
+    });
+    return true;
+  };
+
+  const handleAddInstallmentToCart = () => {
+    if (!installmentPayBill) return;
+    const liveBill = miscBills.find((b) => b.id === installmentPayBill.id) || installmentPayBill;
+    const targetStudent =
+      studentsById.get(liveBill.studentId) ||
+      students.find((st) => st.id === liveBill.studentId) ||
+      selectedStudent;
+    if (!targetStudent) {
+      alert("Data siswa untuk tagihan ini tidak ditemukan.");
+      return;
+    }
+    const payVal = Math.round(Number(installmentPayAmount));
+    const added = addToCartMisc(liveBill, targetStudent, {
+      customAmount: payVal,
+      note: installmentPayNote.trim(),
+      paymentSource: installmentPayMethod,
+      replaceIfExists: true,
+    });
+    if (added) {
+      setInstallmentPayBill(null);
+      setInstallmentPayAmount("");
+      setInstallmentPayNote("");
+      setInstallmentPayMethod("cash");
+    }
   };
 
   const addToCartSavings = (
@@ -4070,14 +4198,29 @@ export default function AdminPanel({
 
   const handleProcessCartMidtransCheckout = async () => {
     if (isProcessingCartMidtrans || processingCart || paymentCart.length === 0) return;
+    if (paymentCart.some((item) => item.type === "misc" && item.paymentSource === "savings")) {
+      alert(
+        "Keranjang berisi item cicilan dengan metode Potong Tabungan. Silakan klik tombol 'Bayar Kasir / Proses Keranjang' untuk memproses potong tabungan & cetak kuitansi."
+      );
+      return;
+    }
     setIsProcessingCartMidtrans(true);
     try {
       const sppBillIds = paymentCart
         .filter((item) => item.type === "spp" && item.billId)
         .map((item) => item.billId!);
 
+      const miscInstallments = paymentCart
+        .filter((item) => item.type === "misc" && item.billId && item.isInstallment)
+        .map((item) => ({
+          billId: item.billId!,
+          amount: item.amount,
+          note: item.installmentNote,
+        }));
+      const installmentIds = new Set(miscInstallments.map((x) => x.billId));
+
       const miscBillIds = paymentCart
-        .filter((item) => item.type === "misc" && item.billId)
+        .filter((item) => item.type === "misc" && item.billId && !installmentIds.has(item.billId))
         .map((item) => item.billId!);
 
       const savingsDeposits = paymentCart
@@ -4093,6 +4236,7 @@ export default function AdminPanel({
         {
           sppBillIds,
           miscBillIds,
+          miscInstallments,
           savingsDeposits,
           billIds: [...sppBillIds, ...miscBillIds],
           studentId: selectedStudent?.id || paymentCart[0]?.student?.id,
@@ -4136,31 +4280,67 @@ export default function AdminPanel({
         }
       : printStudentBase;
 
-    const executedItems = cartSnapshot.map((item) => ({
-      name:
-        item.type === "spp"
-          ? `SPP Bulanan (${item.month} ${item.year})`
-          : item.type === "misc"
-          ? `Lain-lain (${item.notes})`
-          : `Setoran Tabungan (${item.notes || "Setoran"})`,
-      amount: item.amount,
-      desc: `Siswa: ${item.student.name} (${item.student.nis} - Kelas ${item.student.class})`,
-      type: item.type,
-      billId: item.billId,
-      month: item.month,
-      year: item.year,
-      studentId: item.student.id,
-      studentNis: item.student.nis,
-      notes: item.notes,
-      balanceAfter:
-        item.type === "savings_deposit"
-          ? (item.student.savingsBalance || 0) + item.amount
-          : undefined,
-    }));
+    const executedItems = cartSnapshot.map((item) => {
+      if (item.type === "misc" && item.isInstallment) {
+        const liveBill = miscBills.find((b) => b.id === item.billId);
+        const instNum = (Array.isArray(liveBill?.installments) ? liveBill!.installments.length : 0) + 1;
+        const totalBill = item.billTotalAmount ?? Number(liveBill?.amount || item.amount);
+        const paidNow = Math.min(totalBill, (item.paidBefore ?? Number(liveBill?.paidAmount || 0)) + item.amount);
+        const remAfter = Math.max(0, totalBill - paidNow);
+        const title = item.billTitle || liveBill?.title || item.notes || "Lain-lain";
+        const statusInfo =
+          remAfter > 0
+            ? `Cicilan ke-${instNum} • Total: Rp ${totalBill.toLocaleString("id-ID")} • Terbayar: Rp ${paidNow.toLocaleString("id-ID")} • Sisa: Rp ${remAfter.toLocaleString("id-ID")}`
+            : `LUNAS • Total: Rp ${totalBill.toLocaleString("id-ID")} • Sisa: Rp 0`;
+        return {
+          name: remAfter > 0 ? `Cicilan #${instNum} - ${title}` : `Pelunasan - ${title}`,
+          amount: item.amount,
+          desc: `Siswa: ${item.student.name} (${item.student.nis} - Kelas ${item.student.class}) • ${statusInfo}${item.installmentNote ? ` • Memo: "${item.installmentNote}"` : ""}`,
+          type: item.type,
+          billId: item.billId,
+          studentId: item.student.id,
+          studentNis: item.student.nis,
+          notes: item.notes,
+        };
+      }
+      return {
+        name:
+          item.type === "spp"
+            ? `SPP Bulanan (${item.month} ${item.year})`
+            : item.type === "misc"
+            ? `Lain-lain (${item.notes})`
+            : `Setoran Tabungan (${item.notes || "Setoran"})`,
+        amount: item.amount,
+        desc: `Siswa: ${item.student.name} (${item.student.nis} - Kelas ${item.student.class})`,
+        type: item.type,
+        billId: item.billId,
+        month: item.month,
+        year: item.year,
+        studentId: item.student.id,
+        studentNis: item.student.nis,
+        notes: item.notes,
+        balanceAfter:
+          item.type === "savings_deposit"
+            ? (item.student.savingsBalance || 0) + item.amount
+            : undefined,
+      };
+    });
 
     const totalAmount = cartSnapshot.reduce((sum, item) => sum + item.amount, 0);
     const nowIso = new Date().toISOString();
     const orderId = cartSnapOrderId || `CART-MIDTRANS-${Date.now()}`;
+
+    const miscInstallmentsEvent = cartSnapshot
+      .filter((i) => i.type === "misc" && i.billId && i.isInstallment)
+      .map((i) => ({
+        billId: i.billId!,
+        amount: i.amount,
+        note: i.installmentNote,
+        paymentSource: i.paymentSource || "cash",
+        studentId: i.student.id,
+        billTitle: i.billTitle || i.notes,
+      }));
+    const instBillIdSet = new Set(miscInstallmentsEvent.map((x) => x.billId));
 
     setReceiptToPrint({
       type: "consolidated",
@@ -4182,7 +4362,10 @@ export default function AdminPanel({
       new CustomEvent("admin-local-payment", {
         detail: {
           sppBillIds: cartSnapshot.filter((i) => i.type === "spp" && i.billId).map((i) => i.billId!),
-          miscBillIds: cartSnapshot.filter((i) => i.type === "misc" && i.billId).map((i) => i.billId!),
+          miscBillIds: cartSnapshot
+            .filter((i) => i.type === "misc" && i.billId && !instBillIdSet.has(i.billId))
+            .map((i) => i.billId!),
+          miscInstallments: miscInstallmentsEvent,
           savingsDeposits: cartSnapshot
             .filter((i) => i.type === "savings_deposit")
             .map((i) => ({ studentId: i.student.id, amount: i.amount, notes: i.notes || "Setoran Tabungan" })),
@@ -4206,8 +4389,20 @@ export default function AdminPanel({
       .filter((item) => item.type === "spp" && item.billId)
       .map((item) => item.billId!);
 
+    const miscInstallments = cartSnapshot
+      .filter((item) => item.type === "misc" && item.billId && item.isInstallment)
+      .map((item) => ({
+        billId: item.billId!,
+        amount: item.amount,
+        note: item.installmentNote,
+        paymentSource: item.paymentSource || "cash",
+        studentId: item.student.id,
+        billTitle: item.billTitle || item.notes,
+      }));
+    const instBillIdSet = new Set(miscInstallments.map((x) => x.billId));
+
     const miscBillIds = cartSnapshot
-      .filter((item) => item.type === "misc" && item.billId)
+      .filter((item) => item.type === "misc" && item.billId && !instBillIdSet.has(item.billId))
       .map((item) => item.billId!);
 
     const savingsDeposits = cartSnapshot
@@ -4228,7 +4423,45 @@ export default function AdminPanel({
           : (item.student.savingsBalance || 0);
         balanceAfter = baseBal + item.amount;
         runningBalanceByStudent.set(item.student.id, balanceAfter);
+      } else if (item.type === "misc" && item.paymentSource === "savings") {
+        const baseBal = runningBalanceByStudent.has(item.student.id)
+          ? runningBalanceByStudent.get(item.student.id)!
+          : (item.student.savingsBalance || 0);
+        balanceAfter = Math.max(0, baseBal - item.amount);
+        runningBalanceByStudent.set(item.student.id, balanceAfter);
       }
+
+      if (item.type === "misc" && item.isInstallment) {
+        const liveBill = miscBills.find((b) => b.id === item.billId);
+        const instNum = (Array.isArray(liveBill?.installments) ? liveBill!.installments.length : 0) + 1;
+        const totalBill = item.billTotalAmount ?? Number(liveBill?.amount || item.amount);
+        const paidBefore = item.paidBefore ?? Number(liveBill?.paidAmount || 0);
+        const paidNow = Math.min(totalBill, paidBefore + item.amount);
+        const remAfter = Math.max(0, totalBill - paidNow);
+        const title = item.billTitle || liveBill?.title || item.notes || "Lain-lain";
+        const isSav = item.paymentSource === "savings";
+        const statusDesc =
+          remAfter > 0
+            ? `Cicilan ke-${instNum} • Total: Rp ${totalBill.toLocaleString("id-ID")} • Terbayar: Rp ${paidNow.toLocaleString("id-ID")} • Sisa: Rp ${remAfter.toLocaleString("id-ID")}`
+            : `LUNAS • Total: Rp ${totalBill.toLocaleString("id-ID")} • Sisa: Rp 0`;
+        return {
+          name:
+            remAfter > 0
+              ? `Cicilan #${instNum} - ${title}`
+              : paidBefore > 0
+              ? `Pelunasan Cicilan #${instNum} - ${title}`
+              : `Lain-lain (${title})`,
+          amount: item.amount,
+          desc: `Siswa: ${item.student.name} (${item.student.nis} - Kelas ${item.student.class}) • ${statusDesc}${isSav ? " • Potong Tabungan" : ""}${item.installmentNote ? ` • Memo: "${item.installmentNote}"` : ""}`,
+          type: item.type,
+          billId: item.billId,
+          studentId: item.student.id,
+          studentNis: item.student.nis,
+          notes: item.notes,
+          balanceAfter,
+        };
+      }
+
       return {
         name:
           item.type === "spp"
@@ -4253,22 +4486,44 @@ export default function AdminPanel({
     const tempOrderId = `CART-BULK-${Date.now()}`;
     const nowIso = new Date().toISOString();
     const firstStudent = cartSnapshot[0].student;
-    const savingsInCart = cartSnapshot
+    const savingsDepositDelta = cartSnapshot
       .filter(
         (item) =>
           item.type === "savings_deposit" &&
           (item.student.id === firstStudent.id || item.student.nis === firstStudent.nis),
       )
       .reduce((sum, item) => sum + item.amount, 0);
+    const savingsWithdrawDelta = cartSnapshot
+      .filter(
+        (item) =>
+          item.type === "misc" &&
+          item.paymentSource === "savings" &&
+          (item.student.id === firstStudent.id || item.student.nis === firstStudent.nis),
+      )
+      .reduce((sum, item) => sum + item.amount, 0);
+    const netSavingsDelta = savingsDepositDelta - savingsWithdrawDelta;
 
     const optimisticPrintStudent = {
       ...firstStudent,
-      savingsBalance: (firstStudent.savingsBalance || 0) + savingsInCart,
+      savingsBalance: Math.max(0, (firstStudent.savingsBalance || 0) + netSavingsDelta),
     };
 
-    if (selectedStudent && selectedStudent.id === firstStudent.id && savingsInCart > 0) {
+    if (selectedStudent && selectedStudent.id === firstStudent.id && netSavingsDelta !== 0) {
       setSelectedStudent(optimisticPrintStudent);
     }
+
+    const hasSavingsPaymentInCart = miscInstallments.some((x) => x.paymentSource === "savings");
+    const hasCashPaymentInCart =
+      sppBillIds.length > 0 ||
+      miscBillIds.length > 0 ||
+      savingsDeposits.length > 0 ||
+      miscInstallments.some((x) => x.paymentSource !== "savings");
+    const receiptPaymentMethod =
+      hasSavingsPaymentInCart && !hasCashPaymentInCart
+        ? "Potong Tabungan (Kolektif)"
+        : hasSavingsPaymentInCart
+        ? "Manual Teller & Potong Tabungan (Kolektif)"
+        : "Manual Teller (Kolektif)";
 
     // 1. Open Receipt Print Preview Modal immediately (0ms)!
     setReceiptToPrint({
@@ -4278,7 +4533,7 @@ export default function AdminPanel({
         amount: totalAmount,
         items: optimisticExecutedItems,
         paidAt: nowIso,
-        paymentMethod: "Manual Teller (Kolektif)",
+        paymentMethod: receiptPaymentMethod,
         student: optimisticPrintStudent,
       },
       student: optimisticPrintStudent,
@@ -4292,10 +4547,11 @@ export default function AdminPanel({
         detail: {
           sppBillIds,
           miscBillIds,
+          miscInstallments,
           savingsDeposits,
           paidAt: nowIso,
           orderId: tempOrderId,
-          paymentMethod: "Manual Teller (Kolektif)",
+          paymentMethod: receiptPaymentMethod,
         },
       }),
     );
@@ -4304,7 +4560,18 @@ export default function AdminPanel({
     try {
       const { ok, data } = await postJsonWithRetry(
         "/api/admin/pay-cart-bulk",
-        { sppBillIds, miscBillIds, savingsDeposits, clientRequestId },
+        {
+          sppBillIds,
+          miscBillIds,
+          miscInstallments: miscInstallments.map(({ billId, amount, note, paymentSource }) => ({
+            billId,
+            amount,
+            note,
+            paymentSource,
+          })),
+          savingsDeposits,
+          clientRequestId,
+        },
         2
       );
 
@@ -4327,7 +4594,7 @@ export default function AdminPanel({
         // Restore cart & resync authoritative state if backend rejected the payment
         setReceiptToPrint(null);
         setPaymentCart(cartSnapshot);
-        if (previousSelectedStudent && previousSelectedStudent.id === firstStudent.id && savingsInCart > 0) {
+        if (previousSelectedStudent && previousSelectedStudent.id === firstStudent.id && netSavingsDelta !== 0) {
           setSelectedStudent(previousSelectedStudent);
         }
         onRefresh();
@@ -4337,7 +4604,7 @@ export default function AdminPanel({
       console.error("Error processing cart payment:", error);
       setReceiptToPrint(null);
       setPaymentCart(cartSnapshot);
-      if (previousSelectedStudent && previousSelectedStudent.id === firstStudent.id && savingsInCart > 0) {
+      if (previousSelectedStudent && previousSelectedStudent.id === firstStudent.id && netSavingsDelta !== 0) {
         setSelectedStudent(previousSelectedStudent);
       }
       onRefresh();
@@ -4345,6 +4612,233 @@ export default function AdminPanel({
     } finally {
       setProcessingCart(false);
     }
+  };
+
+  const renderPaymentCartBox = () => {
+    if (paymentCart.length === 0) return null;
+    const hasSavingsCutInCart = paymentCart.some(
+      (item) => item.type === "misc" && item.paymentSource === "savings"
+    );
+    const installmentCount = paymentCart.filter(
+      (item) => item.type === "misc" && item.isInstallment
+    ).length;
+    const regularMiscCount = paymentCart.filter(
+      (item) => item.type === "misc" && !item.isInstallment
+    ).length;
+
+    return (
+      <motion.div
+        initial={{ opacity: 0, scale: 0.98 }}
+        animate={{ opacity: 1, scale: 1 }}
+        className="bg-amber-50/80 border-2 border-amber-300 rounded-2xl p-4 flex flex-col gap-3 relative shadow-sm"
+      >
+        <div className="flex flex-wrap justify-between items-center border-b border-amber-200 pb-2.5 gap-2">
+          <div className="flex items-center flex-wrap gap-2">
+            <div className="p-1 px-2.5 bg-gradient-to-r from-amber-500 to-orange-500 text-white rounded-xl text-[10px] font-black flex items-center gap-1.5 shadow-sm">
+              <ShoppingCart size={13} className="animate-bounce" />
+              <span>KERANJANG PEMBAYARAN ({paymentCart.length} ITEM)</span>
+            </div>
+            <div className="flex items-center flex-wrap gap-1.5">
+              {paymentCart.filter((i) => i.type === "spp").length > 0 && (
+                <span className="px-2 py-0.5 bg-indigo-100 text-indigo-800 rounded-lg text-[10px] font-black">
+                  {paymentCart.filter((i) => i.type === "spp").length} SPP
+                </span>
+              )}
+              {paymentCart.filter((i) => i.type === "savings_deposit").length > 0 && (
+                <span className="px-2 py-0.5 bg-emerald-100 text-emerald-800 rounded-lg text-[10px] font-black">
+                  {paymentCart.filter((i) => i.type === "savings_deposit").length} Tabungan
+                </span>
+              )}
+              {regularMiscCount > 0 && (
+                <span className="px-2 py-0.5 bg-amber-100 text-amber-800 rounded-lg text-[10px] font-black">
+                  {regularMiscCount} Lain-lain
+                </span>
+              )}
+              {installmentCount > 0 && (
+                <span className="px-2 py-0.5 bg-purple-100 text-purple-800 rounded-lg text-[10px] font-black">
+                  {installmentCount} Cicilan Lain-lain
+                </span>
+              )}
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => setPaymentCart([])}
+            className="text-rose-600 hover:text-rose-800 text-[10px] font-black uppercase hover:underline cursor-pointer transition-colors"
+          >
+            Kosongkan Keranjang
+          </button>
+        </div>
+
+        <div className="divide-y divide-amber-200/60 max-h-56 overflow-y-auto pr-1">
+          {paymentCart.map((item) => {
+            const matchedBill =
+              item.type === "misc" && item.billId
+                ? miscBills.find((b) => b.id === item.billId)
+                : undefined;
+            return (
+              <div
+                key={item.id}
+                className="py-2.5 flex justify-between items-center gap-2 text-xs"
+              >
+                <div className="flex flex-col text-left">
+                  <div className="flex items-center flex-wrap gap-1.5">
+                    <span className="font-extrabold text-slate-800">
+                      {item.type === "spp"
+                        ? `SPP Bulanan (${item.month} ${item.year})`
+                        : item.type === "misc"
+                        ? item.isInstallment
+                          ? item.notes || `Cicilan ${item.billTitle || "Lain-lain"}`
+                          : `Lain-lain (${item.notes})`
+                        : "Setoran Tabungan"}
+                    </span>
+                    <span
+                      className={`text-[9px] font-black px-1.5 py-0.5 rounded uppercase ${
+                        item.type === "spp"
+                          ? "bg-indigo-50 text-indigo-700 border border-indigo-200"
+                          : item.type === "savings_deposit"
+                          ? "bg-emerald-50 text-emerald-700 border border-emerald-200"
+                          : item.isInstallment
+                          ? "bg-purple-50 text-purple-700 border border-purple-200"
+                          : "bg-amber-50 text-amber-700 border border-amber-200"
+                      }`}
+                    >
+                      {item.type === "spp"
+                        ? "SPP"
+                        : item.type === "savings_deposit"
+                        ? "Tabungan"
+                        : item.isInstallment
+                        ? "Cicilan Lain-lain"
+                        : "Lainnya"}
+                    </span>
+                    {item.type === "misc" && item.paymentSource === "savings" && (
+                      <span className="text-[9px] font-black px-1.5 py-0.5 rounded uppercase bg-indigo-100 text-indigo-800 border border-indigo-200">
+                        Potong Tabungan
+                      </span>
+                    )}
+                  </div>
+                  <span className="text-[10px] text-slate-600 font-medium mt-0.5">
+                    Siswa:{" "}
+                    <strong className="text-slate-800">{item.student.name}</strong> (
+                    {item.student.nis} - Kelas {item.student.class})
+                    {item.type === "misc" && item.isInstallment && typeof item.remainingAfter === "number" && (
+                      <>
+                        {" "}
+                        &bull;{" "}
+                        <span className={item.remainingAfter > 0 ? "text-rose-700 font-bold" : "text-emerald-700 font-bold"}>
+                          {item.remainingAfter > 0
+                            ? `Sisa setelah bayar: Rp ${item.remainingAfter.toLocaleString("id-ID")}`
+                            : "Lunas setelah bayar"}
+                        </span>
+                      </>
+                    )}
+                    {item.installmentNote && ` • Catatan: "${item.installmentNote}"`}
+                    {!item.isInstallment && item.notes && item.type === "savings_deposit" && ` • Memo: "${item.notes}"`}
+                  </span>
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  <span className="font-mono font-extrabold text-slate-900">
+                    Rp {item.amount.toLocaleString("id-ID")},00
+                  </span>
+                  {item.type === "misc" && matchedBill?.allowInstallment && (
+                    <button
+                      type="button"
+                      onClick={() => handleOpenInstallmentPayModal(matchedBill, item.paymentSource || "cash")}
+                      className="text-indigo-600 hover:text-indigo-800 cursor-pointer p-1 transition-colors hover:bg-indigo-50 rounded"
+                      title="Ubah nominal cicilan di keranjang"
+                    >
+                      <Edit size={13} />
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => removeFromCart(item.id)}
+                    className="text-slate-400 hover:text-rose-600 cursor-pointer p-1 transition-colors hover:bg-rose-50 rounded"
+                    title="Hapus dari keranjang"
+                  >
+                    <Trash2 size={13} />
+                  </button>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+
+        <div className="flex flex-wrap justify-between items-center pt-3 border-t border-amber-200 gap-3 font-bold text-sm bg-amber-100/40 -mx-4 -mb-4 p-4 rounded-b-2xl">
+          <div className="flex flex-col text-left">
+            <span className="text-[9px] uppercase tracking-wider text-amber-900 font-black">
+              Total Tagihan Keranjang ({paymentCart.length} Item)
+            </span>
+            <span className="font-mono text-slate-900 font-extrabold text-base">
+              Rp{" "}
+              {paymentCart
+                .reduce((total, item) => total + item.amount, 0)
+                .toLocaleString("id-ID")}
+              ,00
+            </span>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            {/* Tombol Bayar via Midtrans Online */}
+            <button
+              type="button"
+              disabled={isProcessingCartMidtrans || processingCart || hasSavingsCutInCart}
+              onClick={handleProcessCartMidtransCheckout}
+              className={`px-4 py-2.5 bg-gradient-to-r from-emerald-600 to-teal-600 text-white font-extrabold rounded-xl text-xs uppercase tracking-wider transition-all flex items-center gap-1.5 shadow-md ${
+                isProcessingCartMidtrans || processingCart || hasSavingsCutInCart
+                  ? "opacity-50 cursor-not-allowed shadow-none"
+                  : "hover:from-emerald-700 hover:to-teal-700 active:scale-95 cursor-pointer"
+              }`}
+              title={
+                hasSavingsCutInCart
+                  ? "Terdapat item Potong Tabungan — proses melalui tombol Bayar Kasir / Proses Keranjang"
+                  : "Bayar online menggunakan gateway Midtrans (QRIS, VA Bank, Gopay, ShopeePay)"
+              }
+            >
+              {isProcessingCartMidtrans ? (
+                <>
+                  <RefreshCw size={13} className="animate-spin" />
+                  <span>Menyiapkan Midtrans...</span>
+                </>
+              ) : (
+                <>
+                  <Zap size={13} className="text-amber-300 fill-amber-300" />
+                  <span>Bayar via Midtrans (QRIS/VA) ⚡</span>
+                </>
+              )}
+            </button>
+
+            {/* Tombol Bayar Kasir Tunai / Teller */}
+            <button
+              type="button"
+              disabled={processingCart || isProcessingCartMidtrans}
+              onClick={handleProcessCartCheckout}
+              className={`px-4 py-2.5 bg-gradient-to-r from-amber-500 to-orange-500 text-white font-extrabold rounded-xl text-xs uppercase tracking-wider transition-all flex items-center gap-1.5 shadow-md ${
+                processingCart || isProcessingCartMidtrans
+                  ? "opacity-50 cursor-not-allowed shadow-none"
+                  : "hover:from-amber-600 hover:to-orange-600 active:scale-95 cursor-pointer"
+              }`}
+              title="Bayar langsung di kasir (termasuk cicilan & potong tabungan) dan cetak kuitansi kolektif"
+            >
+              {processingCart ? (
+                <>
+                  <RefreshCw size={13} className="animate-spin" />
+                  <span>Sedang Memproses...</span>
+                </>
+              ) : (
+                <>
+                  <CheckCircle size={13} />
+                  <span>
+                    {hasSavingsCutInCart
+                      ? "Proses Keranjang & Cetak 🖨"
+                      : "Bayar Tunai & Cetak 🖨"}
+                  </span>
+                </>
+              )}
+            </button>
+          </div>
+        </div>
+      </motion.div>
+    );
   };
 
   // SPP Prestasi Waiver Handlers
@@ -7296,174 +7790,7 @@ export default function AdminPanel({
                   </div>
 
                   {/* RINGKASAN KERANJANG BELANJA PEMBAYARAN GABUNGAN/KOLEKTIF */}
-                  {paymentCart.length > 0 && (
-                    <motion.div
-                      initial={{ opacity: 0, scale: 0.98 }}
-                      animate={{ opacity: 1, scale: 1 }}
-                      className="bg-amber-50/80 border-2 border-amber-300 rounded-2xl p-4 flex flex-col gap-3 relative shadow-sm"
-                    >
-                      <div className="flex flex-wrap justify-between items-center border-b border-amber-200 pb-2.5 gap-2">
-                        <div className="flex items-center flex-wrap gap-2">
-                          <div className="p-1 px-2.5 bg-gradient-to-r from-amber-500 to-orange-500 text-white rounded-xl text-[10px] font-black flex items-center gap-1.5 shadow-sm">
-                            <ShoppingCart
-                              size={13}
-                              className="animate-bounce"
-                            />
-                            <span>
-                              KERANJANG PEMBAYARAN ({paymentCart.length} ITEM)
-                            </span>
-                          </div>
-                          <div className="flex items-center gap-1.5">
-                            {paymentCart.filter((i) => i.type === "spp").length > 0 && (
-                              <span className="px-2 py-0.5 bg-indigo-100 text-indigo-800 rounded-lg text-[10px] font-black">
-                                {paymentCart.filter((i) => i.type === "spp").length} SPP
-                              </span>
-                            )}
-                            {paymentCart.filter((i) => i.type === "savings_deposit").length > 0 && (
-                              <span className="px-2 py-0.5 bg-emerald-100 text-emerald-800 rounded-lg text-[10px] font-black">
-                                {paymentCart.filter((i) => i.type === "savings_deposit").length} Tabungan
-                              </span>
-                            )}
-                            {paymentCart.filter((i) => i.type === "misc").length > 0 && (
-                              <span className="px-2 py-0.5 bg-amber-100 text-amber-800 rounded-lg text-[10px] font-black">
-                                {paymentCart.filter((i) => i.type === "misc").length} Lain-lain
-                              </span>
-                            )}
-                          </div>
-                        </div>
-                        <button
-                          type="button"
-                          onClick={() => setPaymentCart([])}
-                          className="text-rose-600 hover:text-rose-800 text-[10px] font-black uppercase hover:underline cursor-pointer transition-colors"
-                        >
-                          Kosongkan Keranjang
-                        </button>
-                      </div>
-
-                      <div className="divide-y divide-amber-200/60 max-h-48 overflow-y-auto pr-1">
-                        {paymentCart.map((item) => (
-                          <div
-                            key={item.id}
-                            className="py-2.5 flex justify-between items-center text-xs"
-                          >
-                            <div className="flex flex-col text-left">
-                              <div className="flex items-center gap-2">
-                                <span className="font-extrabold text-slate-800">
-                                  {item.type === "spp"
-                                    ? `SPP Bulanan (${item.month} ${item.year})`
-                                    : item.type === "misc"
-                                    ? `Lain-lain (${item.notes})`
-                                    : "Setoran Tabungan"}
-                                </span>
-                                <span
-                                  className={`text-[9px] font-black px-1.5 py-0.2 rounded uppercase ${
-                                    item.type === "spp"
-                                      ? "bg-indigo-50 text-indigo-700 border border-indigo-200"
-                                      : item.type === "savings_deposit"
-                                      ? "bg-emerald-50 text-emerald-700 border border-emerald-200"
-                                      : "bg-amber-50 text-amber-700 border border-amber-200"
-                                  }`}
-                                >
-                                  {item.type === "spp"
-                                    ? "SPP"
-                                    : item.type === "savings_deposit"
-                                    ? "Tabungan"
-                                    : "Lainnya"}
-                                </span>
-                              </div>
-                              <span className="text-[10px] text-slate-550 font-medium">
-                                Siswa:{" "}
-                                <strong className="text-slate-700">
-                                  {item.student.name}
-                                </strong>{" "}
-                                ({item.student.nis} - Kelas {item.student.class}
-                                ){item.notes && ` • Memo: "${item.notes}"`}
-                              </span>
-                            </div>
-                            <div className="flex items-center gap-4 shrink-0">
-                              <span className="font-mono font-extrabold text-slate-900">
-                                Rp {item.amount.toLocaleString("id-ID")},00
-                              </span>
-                              <button
-                                type="button"
-                                onClick={() => removeFromCart(item.id)}
-                                className="text-slate-400 hover:text-rose-600 cursor-pointer p-1 transition-colors hover:bg-rose-50 rounded"
-                                title="Hapus dari keranjang"
-                              >
-                                <Trash2 size={13} />
-                              </button>
-                            </div>
-                          </div>
-                        ))}
-                      </div>
-
-                      <div className="flex flex-wrap justify-between items-center pt-3 border-t border-amber-200 gap-3 font-bold text-sm bg-amber-100/40 -mx-4 -mb-4 p-4 rounded-b-2xl">
-                        <div className="flex flex-col text-left">
-                          <span className="text-[9px] uppercase tracking-wider text-amber-900 font-black">
-                            Total Tagihan Keranjang ({paymentCart.length} Item)
-                          </span>
-                          <span className="font-mono text-slate-900 font-extrabold text-base">
-                            Rp{" "}
-                            {paymentCart
-                              .reduce((total, item) => total + item.amount, 0)
-                              .toLocaleString("id-ID")}
-                            ,00
-                          </span>
-                        </div>
-                        <div className="flex flex-wrap items-center gap-2">
-                          {/* Tombol Bayar via Midtrans Online */}
-                          <button
-                            type="button"
-                            disabled={isProcessingCartMidtrans || processingCart}
-                            onClick={handleProcessCartMidtransCheckout}
-                            className={`px-4 py-2.5 bg-gradient-to-r from-emerald-600 to-teal-600 text-white font-extrabold rounded-xl text-xs uppercase tracking-wider transition-all flex items-center gap-1.5 shadow-md ${
-                              isProcessingCartMidtrans || processingCart
-                                ? "opacity-50 cursor-not-allowed shadow-none"
-                                : "hover:from-emerald-700 hover:to-teal-700 active:scale-95 cursor-pointer"
-                            }`}
-                            title="Bayar online menggunakan gateway Midtrans (QRIS, VA Bank, Gopay, ShopeePay)"
-                          >
-                            {isProcessingCartMidtrans ? (
-                              <>
-                                <RefreshCw size={13} className="animate-spin" />
-                                <span>Menyiapkan Midtrans...</span>
-                              </>
-                            ) : (
-                              <>
-                                <Zap size={13} className="text-amber-300 fill-amber-300" />
-                                <span>Bayar via Midtrans (QRIS/VA) ⚡</span>
-                              </>
-                            )}
-                          </button>
-
-                          {/* Tombol Bayar Kasir Tunai / Teller */}
-                          <button
-                            type="button"
-                            disabled={processingCart || isProcessingCartMidtrans}
-                            onClick={handleProcessCartCheckout}
-                            className={`px-4 py-2.5 bg-gradient-to-r from-amber-500 to-orange-500 text-white font-extrabold rounded-xl text-xs uppercase tracking-wider transition-all flex items-center gap-1.5 shadow-md ${
-                              processingCart || isProcessingCartMidtrans
-                                ? "opacity-50 cursor-not-allowed shadow-none"
-                                : "hover:from-amber-600 hover:to-orange-600 active:scale-95 cursor-pointer"
-                            }`}
-                            title="Bayar langsung secara tunai di kasir dan cetak kuitansi kolektif"
-                          >
-                            {processingCart ? (
-                              <>
-                                <RefreshCw size={13} className="animate-spin" />
-                                <span>Sedang Memproses...</span>
-                              </>
-                            ) : (
-                              <>
-                                <CheckCircle size={13} />
-                                <span>Bayar Tunai & Cetak 🖨</span>
-                              </>
-                            )}
-                          </button>
-                        </div>
-                      </div>
-                    </motion.div>
-                  )}
+                  {renderPaymentCartBox()}
 
                   {/* Switcher Tab utama: Memisahkan tampilan SPP Bulanan, Histori Tabungan, dan Lain-lain secara mandiri */}
                   <div className="flex flex-wrap border border-slate-200 p-1 bg-slate-50 rounded-xl gap-2 font-sans">
@@ -8651,16 +8978,39 @@ export default function AdminPanel({
                                                         )}
                                                         <button
                                                           type="button"
-                                                          onClick={() => addToCartMisc(bill, selectedStudent)}
-                                                          disabled={isInCart}
+                                                          onClick={() => {
+                                                            if (bill.allowInstallment) {
+                                                              handleOpenInstallmentPayModal(bill, "cash");
+                                                            } else {
+                                                              addToCartMisc(bill, selectedStudent);
+                                                            }
+                                                          }}
+                                                          disabled={isInCart && !bill.allowInstallment}
+                                                          title={
+                                                            bill.allowInstallment
+                                                              ? isInCart
+                                                                ? "Ubah nominal cicilan yang sudah ada di keranjang"
+                                                                : "Input nominal cicilan lain-lain lalu tambahkan ke keranjang"
+                                                              : isInCart
+                                                              ? "Tagihan sudah ada di keranjang"
+                                                              : "Tambahkan tagihan ke keranjang"
+                                                          }
                                                           className={`px-2 py-1 font-bold rounded text-[9px] uppercase tracking-wider flex items-center gap-1 transition-all cursor-pointer ${
-                                                            isInCart
+                                                            isInCart && !bill.allowInstallment
                                                               ? "bg-slate-100 border border-slate-200 text-slate-400 cursor-not-allowed"
+                                                              : isInCart && bill.allowInstallment
+                                                              ? "bg-purple-600 hover:bg-purple-700 border border-purple-700 text-white shadow-xs"
                                                               : "bg-amber-500 hover:bg-amber-600 border border-amber-600 text-white shadow-xs"
                                                           }`}
                                                         >
                                                           <ShoppingCart size={9} />
-                                                          {isInCart ? "Di Keranjang" : "+ Keranjang"}
+                                                          {isInCart
+                                                            ? bill.allowInstallment
+                                                              ? "Edit Keranjang"
+                                                              : "Di Keranjang"
+                                                            : bill.allowInstallment
+                                                            ? "+ Keranjang (Cicil)"
+                                                            : "+ Keranjang"}
                                                         </button>
                                                         {paidAmt > 0 && (
                                                           <button
@@ -10926,6 +11276,9 @@ export default function AdminPanel({
               })()}
             </div>
 
+            {/* Ringkasan Keranjang Pembayaran (termasuk Cicilan Lain-lain) */}
+            {renderPaymentCartBox()}
+
             {/* List and Table */}
             <div className="bg-white rounded-2xl border border-slate-150 overflow-hidden shadow-xs">
               <div className="overflow-x-auto">
@@ -11180,6 +11533,49 @@ export default function AdminPanel({
                                         <span>Cetak Nota</span>
                                       </button>
                                     )}
+                                    {s && (() => {
+                                      const isMiscInCart = paymentCart.some((c) => c.type === "misc" && c.billId === bill.id);
+                                      return (
+                                        <button
+                                          type="button"
+                                          onClick={() => {
+                                            if (bill.allowInstallment) {
+                                              handleOpenInstallmentPayModal(bill, "cash");
+                                            } else {
+                                              addToCartMisc(bill, s);
+                                            }
+                                          }}
+                                          disabled={isMiscInCart && !bill.allowInstallment}
+                                          title={
+                                            bill.allowInstallment
+                                              ? isMiscInCart
+                                                ? "Ubah nominal cicilan di keranjang"
+                                                : "Input nominal cicilan lain-lain lalu tambahkan ke keranjang"
+                                              : isMiscInCart
+                                              ? "Sudah ada di keranjang"
+                                              : "Tambahkan tagihan ke keranjang"
+                                          }
+                                          className={`px-2.5 py-1 font-bold rounded-lg text-[10px] transition-all flex items-center gap-1 shadow-2xs ${
+                                            isMiscInCart && !bill.allowInstallment
+                                              ? "bg-slate-100 text-slate-400 border border-slate-200 cursor-not-allowed"
+                                              : isMiscInCart && bill.allowInstallment
+                                              ? "bg-purple-600 hover:bg-purple-700 text-white cursor-pointer"
+                                              : "bg-amber-500 hover:bg-amber-600 text-white cursor-pointer"
+                                          }`}
+                                        >
+                                          <ShoppingCart size={11} />
+                                          <span>
+                                            {isMiscInCart
+                                              ? bill.allowInstallment
+                                                ? "Edit Keranjang"
+                                                : "Di Keranjang"
+                                              : bill.allowInstallment
+                                              ? "+ Keranjang (Cicil)"
+                                              : "+ Keranjang"}
+                                          </span>
+                                        </button>
+                                      );
+                                    })()}
                                     {bill.allowInstallment && (
                                       <button
                                         type="button"
@@ -23153,33 +23549,49 @@ export default function AdminPanel({
                       />
                     </div>
 
-                    <div className="flex gap-2 pt-2 border-t border-slate-100">
+                    <div className="flex flex-col gap-2 pt-2 border-t border-slate-100">
                       <button
                         type="button"
-                        disabled={isSubmittingInstallmentPay}
-                        onClick={() => setInstallmentPayBill(null)}
-                        className="flex-1 py-2.5 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold rounded-xl cursor-pointer"
+                        disabled={isSubmittingInstallmentPay || isSavingsInsufficient || parsedPayAmt <= 0 || parsedPayAmt > remAmt}
+                        onClick={handleAddInstallmentToCart}
+                        className="w-full py-2.5 bg-amber-500 hover:bg-amber-600 text-white font-extrabold rounded-xl cursor-pointer flex items-center justify-center gap-1.5 shadow-sm disabled:opacity-50 disabled:cursor-not-allowed transition-all"
+                        title="Masukkan nominal cicilan ini ke keranjang agar bisa dibayar sekaligus bersama tagihan lain dalam 1 kuitansi"
                       >
-                        Tutup
-                      </button>
-                      <button
-                        type="submit"
-                        disabled={isSubmittingInstallmentPay || isSavingsInsufficient}
-                        className={`flex-1 py-2.5 text-white font-bold rounded-xl cursor-pointer flex items-center justify-center gap-1.5 shadow-sm disabled:opacity-50 disabled:cursor-not-allowed ${
-                          installmentPayMethod === "savings"
-                            ? "bg-indigo-600 hover:bg-indigo-700"
-                            : "bg-emerald-600 hover:bg-emerald-700"
-                        }`}
-                      >
-                        <CheckCircle size={14} />
+                        <ShoppingCart size={14} />
                         <span>
-                          {isSubmittingInstallmentPay
-                            ? "Memproses..."
-                            : installmentPayMethod === "savings"
-                            ? "Potong Tabungan"
-                            : "Simpan Pembayaran"}
+                          {paymentCart.some((c) => c.type === "misc" && c.billId === liveBill.id)
+                            ? `Perbarui Cicilan di Keranjang (Rp ${parsedPayAmt.toLocaleString("id-ID")})`
+                            : `Tambah Cicilan ke Keranjang (Rp ${parsedPayAmt.toLocaleString("id-ID")})`}
                         </span>
                       </button>
+                      <div className="flex gap-2">
+                        <button
+                          type="button"
+                          disabled={isSubmittingInstallmentPay}
+                          onClick={() => setInstallmentPayBill(null)}
+                          className="flex-1 py-2.5 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold rounded-xl cursor-pointer"
+                        >
+                          Tutup
+                        </button>
+                        <button
+                          type="submit"
+                          disabled={isSubmittingInstallmentPay || isSavingsInsufficient}
+                          className={`flex-1 py-2.5 text-white font-bold rounded-xl cursor-pointer flex items-center justify-center gap-1.5 shadow-sm disabled:opacity-50 disabled:cursor-not-allowed ${
+                            installmentPayMethod === "savings"
+                              ? "bg-indigo-600 hover:bg-indigo-700"
+                              : "bg-emerald-600 hover:bg-emerald-700"
+                          }`}
+                        >
+                          <CheckCircle size={14} />
+                          <span>
+                            {isSubmittingInstallmentPay
+                              ? "Memproses..."
+                              : installmentPayMethod === "savings"
+                              ? "Bayar Potong Tabungan"
+                              : "Bayar Langsung"}
+                          </span>
+                        </button>
+                      </div>
                     </div>
                   </form>
                 ) : (

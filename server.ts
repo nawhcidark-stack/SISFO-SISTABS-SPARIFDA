@@ -14849,9 +14849,15 @@ async function startServer() {
     res.json(responsePayload);
   });
 
-  // Admin Unified Cart Bulk Payment (Instant batch processing for SPP + Savings + Misc)
+  // Admin Unified Cart Bulk Payment (Instant batch processing for SPP + Savings + Misc + Misc Installments)
   app.post("/api/admin/pay-cart-bulk", async (req, res) => {
-    const { sppBillIds = [], miscBillIds = [], savingsDeposits = [], clientRequestId } = req.body || {};
+    const {
+      sppBillIds = [],
+      miscBillIds = [],
+      miscInstallments = [],
+      savingsDeposits = [],
+      clientRequestId
+    } = req.body || {};
 
     const cached = getCachedBulkPayment("cart-bulk", clientRequestId);
     if (cached) {
@@ -14863,8 +14869,26 @@ async function startServer() {
     const normalizedSppIds = Array.isArray(sppBillIds)
       ? sppBillIds.map((id: any) => String(id || "").trim()).filter(Boolean)
       : [];
+    const normalizedMiscInstallments: Array<{
+      billId: string;
+      amount: number;
+      note?: string;
+      paymentSource: "cash" | "savings";
+    }> = Array.isArray(miscInstallments)
+      ? miscInstallments
+          .map((entry: any) => ({
+            billId: String(entry?.billId || "").trim(),
+            amount: Math.round(Number(entry?.amount || 0)),
+            note: entry?.note ? String(entry.note).trim() : undefined,
+            paymentSource: (entry?.paymentSource === "savings" ? "savings" : "cash") as "cash" | "savings"
+          }))
+          .filter((entry) => Boolean(entry.billId) && Number.isFinite(entry.amount) && entry.amount > 0)
+      : [];
+    const installmentBillIdSet = new Set(normalizedMiscInstallments.map((x) => x.billId));
     const normalizedMiscIds = Array.isArray(miscBillIds)
-      ? miscBillIds.map((id: any) => String(id || "").trim()).filter(Boolean)
+      ? miscBillIds
+          .map((id: any) => String(id || "").trim())
+          .filter((id: string) => Boolean(id) && !installmentBillIdSet.has(id))
       : [];
     const normalizedSavings = Array.isArray(savingsDeposits) ? savingsDeposits : [];
 
@@ -14876,11 +14900,65 @@ async function startServer() {
 
     // Self-healing sync: if any requested bill or student is missing from RAM (e.g. multi-worker or recent restart), refresh from MySQL once
     const hasMissingSpp = normalizedSppIds.some((id: string) => !sppBills.some(b => b.id === id));
-    const hasMissingMisc = normalizedMiscIds.some((id: string) => !miscBills.some(b => b.id === id));
+    const hasMissingMisc =
+      normalizedMiscIds.some((id: string) => !miscBills.some(b => b.id === id)) ||
+      normalizedMiscInstallments.some((entry) => !miscBills.some(b => b.id === entry.billId));
     const hasMissingStudent = normalizedSavings.some((item: any) => !findStudentFlexible(item?.studentId));
 
     if (hasMissingSpp || hasMissingMisc || hasMissingStudent) {
       await ensureMysqlHydratedForRequest(12000, true);
+    }
+
+    // Pre-validate miscInstallments (amounts and savings balance) BEFORE mutating any state
+    if (normalizedMiscInstallments.length > 0) {
+      const requiredSavingsByStudent = new Map<string, number>();
+      // Account for savings deposits in the same cart (if any) only after checking existing balance? Safer: validate against current balance + deposits in cart
+      const depositByStudent = new Map<string, number>();
+      for (const item of normalizedSavings) {
+        const st = findStudentFlexible(item?.studentId);
+        const val = Number(item?.amount || 0);
+        if (st && Number.isFinite(val) && val > 0) {
+          depositByStudent.set(st.id, (depositByStudent.get(st.id) || 0) + val);
+        }
+      }
+
+      for (const entry of normalizedMiscInstallments) {
+        const bill = miscBills.find(b => b.id === entry.billId);
+        if (!bill) {
+          return res.status(404).json({ error: `Tagihan lain-lain tidak ditemukan (${entry.billId}).` });
+        }
+        if (bill.status === "paid") continue;
+        const currentPaid = Math.max(0, Number(bill.paidAmount || 0));
+        const remainingAmount = Math.max(0, Number(bill.amount || 0) - currentPaid);
+        if (remainingAmount <= 0) continue;
+        if (!bill.allowInstallment && entry.amount < remainingAmount) {
+          return res.status(400).json({
+            error: `Tagihan "${bill.title}" tidak mendukung cicilan sebagian. Nominal harus sesuai sisa tagihan (Rp ${remainingAmount.toLocaleString("id-ID")}).`
+          });
+        }
+        if (entry.amount > remainingAmount) {
+          return res.status(400).json({
+            error: `Nominal cicilan "${bill.title}" (Rp ${entry.amount.toLocaleString("id-ID")}) melebihi sisa tagihan (Rp ${remainingAmount.toLocaleString("id-ID")}).`
+          });
+        }
+        if (entry.paymentSource === "savings") {
+          const st = findStudentFlexible(bill.studentId);
+          if (!st) {
+            return res.status(404).json({ error: `Data siswa tidak ditemukan untuk potong tabungan (${bill.title}).` });
+          }
+          requiredSavingsByStudent.set(st.id, (requiredSavingsByStudent.get(st.id) || 0) + entry.amount);
+        }
+      }
+
+      for (const [sid, reqAmt] of requiredSavingsByStudent.entries()) {
+        const st = findStudentFlexible(sid);
+        const avail = Math.max(0, Number(st?.savingsBalance || 0)) + (depositByStudent.get(sid) || 0);
+        if (avail < reqAmt) {
+          return res.status(400).json({
+            error: `Saldo tabungan ${st?.name || "siswa"} tidak mencukupi untuk potong tabungan (Saldo: Rp ${avail.toLocaleString("id-ID")}, Dibutuhkan: Rp ${reqAmt.toLocaleString("id-ID")}).`
+          });
+        }
+      }
     }
 
     const now = new Date();
@@ -14896,6 +14974,13 @@ async function startServer() {
       year?: number;
       studentId?: string;
       balanceAfter?: number;
+      isInstallment?: boolean;
+      installmentNumber?: number;
+      billTotalAmount?: number;
+      paidAmount?: number;
+      remainingAmount?: number;
+      isFullyPaid?: boolean;
+      paymentMethod?: string;
     }> = [];
     const paidSppBills: SppBill[] = [];
     const paidMiscBills: MiscBill[] = [];
@@ -14940,32 +15025,7 @@ async function startServer() {
       }
     }
 
-    // 2. Process Misc Bills
-    if (normalizedMiscIds.length > 0) {
-      const targetMiscBills = miscBills.filter(b => normalizedMiscIds.includes(b.id));
-      for (const bill of targetMiscBills) {
-        if (bill.status === "paid") continue;
-        bill.status = "paid";
-        delete bill.isVoidedByAdmin;
-        delete bill.voidedAt;
-        delete bill.voidReason;
-        bill.paidAt = nowIso;
-        bill.paymentMethod = "Manual Teller (Kolektif)";
-        bill.orderId = batchOrderId;
-        paidMiscBills.push(bill);
-        const student = findStudentFlexible(bill.studentId);
-        executedItems.push({
-          name: `Lain-lain: ${bill.title}`,
-          amount: bill.amount,
-          desc: `Siswa: ${student?.name || "Siswa"} (Kelas ${student?.class || "-"})`,
-          type: "misc",
-          billId: bill.id,
-          studentId: bill.studentId
-        });
-      }
-    }
-
-    // 3. Process Savings Deposits
+    // 2. Process Savings Deposits FIRST before savings withdrawals so balance stays accurate
     if (normalizedSavings.length > 0) {
       for (const item of normalizedSavings) {
         const { studentId, amount, notes } = item || {};
@@ -15000,10 +15060,149 @@ async function startServer() {
       }
     }
 
+    // 3. Process Misc Bills (Full Payment)
+    if (normalizedMiscIds.length > 0) {
+      const targetMiscBills = miscBills.filter(b => normalizedMiscIds.includes(b.id));
+      for (const bill of targetMiscBills) {
+        if (bill.status === "paid") continue;
+        const currentPaid = Math.max(0, Number(bill.paidAmount || 0));
+        const remainingAmount = Math.max(0, Number(bill.amount || 0) - currentPaid);
+        const payAmount = remainingAmount > 0 ? remainingAmount : Number(bill.amount || 0);
+
+        if (bill.allowInstallment || currentPaid > 0) {
+          if (!Array.isArray(bill.installments)) bill.installments = [];
+          bill.installments.push({
+            id: `inst-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+            amount: payAmount,
+            paidAt: nowIso,
+            paymentMethod: "Manual Teller (Kolektif)",
+            orderId: batchOrderId,
+            note: currentPaid > 0 ? "Pelunasan (Keranjang)" : "Lunas (Keranjang)"
+          });
+        }
+        bill.status = "paid";
+        bill.paidAmount = Number(bill.amount || 0);
+        delete bill.isVoidedByAdmin;
+        delete bill.voidedAt;
+        delete bill.voidReason;
+        bill.paidAt = nowIso;
+        bill.paymentMethod = "Manual Teller (Kolektif)";
+        bill.orderId = batchOrderId;
+        paidMiscBills.push(bill);
+        const student = findStudentFlexible(bill.studentId);
+        executedItems.push({
+          name: currentPaid > 0 ? `Pelunasan: ${bill.title}` : `Lain-lain: ${bill.title}`,
+          amount: payAmount,
+          desc: `Siswa: ${student?.name || "Siswa"} (Kelas ${student?.class || "-"})`,
+          type: "misc",
+          billId: bill.id,
+          studentId: bill.studentId,
+          isInstallment: Boolean(bill.allowInstallment || currentPaid > 0),
+          billTotalAmount: Number(bill.amount || 0),
+          paidAmount: Number(bill.amount || 0),
+          remainingAmount: 0,
+          isFullyPaid: true,
+          paymentMethod: "Manual Teller (Kolektif)"
+        });
+      }
+    }
+
+    // 4. Process Misc Installments (Cicilan Lain-lain via Keranjang — Tunai atau Potong Tabungan)
+    if (normalizedMiscInstallments.length > 0) {
+      for (const entry of normalizedMiscInstallments) {
+        const bill = miscBills.find(b => b.id === entry.billId);
+        if (!bill || bill.status === "paid") continue;
+        const currentPaid = Math.max(0, Number(bill.paidAmount || 0));
+        const totalBillAmt = Math.max(0, Number(bill.amount || 0));
+        const remainingAmount = Math.max(0, totalBillAmt - currentPaid);
+        if (remainingAmount <= 0) continue;
+
+        const payAmount = Math.min(remainingAmount, Math.max(1, entry.amount));
+        const isSavingsSource = entry.paymentSource === "savings";
+        const paymentMethod = isSavingsSource ? "Potong Tabungan (Kolektif)" : "Manual Teller (Kolektif)";
+        const student = findStudentFlexible(bill.studentId);
+
+        if (!Array.isArray(bill.installments)) bill.installments = [];
+        const installmentRecord = {
+          id: `${isSavingsSource ? "inst-sav" : "inst"}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          amount: payAmount,
+          paidAt: nowIso,
+          paymentMethod,
+          orderId: batchOrderId,
+          note: entry.note || (isSavingsSource ? "Potong Tabungan (Keranjang)" : "Cicilan (Keranjang)")
+        };
+        bill.installments.push(installmentRecord);
+
+        const totalPaidNow = Math.min(totalBillAmt, currentPaid + payAmount);
+        const isNowFullyPaid = totalPaidNow >= totalBillAmt;
+        const newRemaining = Math.max(0, totalBillAmt - totalPaidNow);
+        const instNum = bill.installments.length;
+
+        bill.paidAmount = totalPaidNow;
+        bill.status = isNowFullyPaid ? "paid" : "unpaid";
+        delete bill.isVoidedByAdmin;
+        delete bill.voidedAt;
+        delete bill.voidReason;
+        bill.paidAt = nowIso;
+        bill.paymentMethod = paymentMethod;
+        bill.orderId = isNowFullyPaid ? batchOrderId : undefined;
+        paidMiscBills.push(bill);
+
+        let balanceAfterSavings: number | undefined = undefined;
+        if (isSavingsSource && student) {
+          student.savingsBalance = Math.max(0, Number(student.savingsBalance || 0) - payAmount);
+          balanceAfterSavings = student.savingsBalance;
+          if (!affectedStudents.some(s => s.id === student.id)) {
+            affectedStudents.push(student);
+          }
+          const baseNote = isNowFullyPaid
+            ? `Bayar tagihan (Keranjang): ${bill.title}`
+            : `Cicilan ke-${instNum} tagihan (Keranjang): ${bill.title}`;
+          const savTx: SavingsTransaction = {
+            id: `sav-tx-misc-cart-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+            studentId: student.id,
+            type: "withdrawal",
+            amount: payAmount,
+            status: "success",
+            createdAt: nowIso,
+            paymentMethod: "Potong Tabungan (Kolektif)",
+            orderId: batchOrderId,
+            notes: entry.note ? `${baseNote} (${entry.note})` : baseNote
+          };
+          savingsTransactions.push(savTx);
+          newSavingsTxs.push(savTx);
+        }
+
+        const itemLabel = isNowFullyPaid
+          ? (currentPaid > 0 ? `Pelunasan Cicilan #${instNum} - ${bill.title}` : `Lain-lain: ${bill.title}`)
+          : `Cicilan #${instNum} - ${bill.title}`;
+        const statusDesc = isNowFullyPaid
+          ? `LUNAS (Total: Rp ${totalBillAmt.toLocaleString("id-ID")} | Sisa: Rp 0)`
+          : `Cicilan ke-${instNum} • Total: Rp ${totalBillAmt.toLocaleString("id-ID")} • Terbayar: Rp ${totalPaidNow.toLocaleString("id-ID")} • Sisa: Rp ${newRemaining.toLocaleString("id-ID")}`;
+
+        executedItems.push({
+          name: itemLabel,
+          amount: payAmount,
+          desc: `Siswa: ${student?.name || "Siswa"} (Kelas ${student?.class || "-"}) • ${statusDesc}${isSavingsSource ? " • Potong Tabungan" : ""}${entry.note ? ` • Memo: "${entry.note}"` : ""}`,
+          type: "misc",
+          billId: bill.id,
+          studentId: bill.studentId,
+          balanceAfter: balanceAfterSavings,
+          isInstallment: true,
+          installmentNumber: instNum,
+          billTotalAmount: totalBillAmt,
+          paidAmount: totalPaidNow,
+          remainingAmount: newRemaining,
+          isFullyPaid: isNowFullyPaid,
+          paymentMethod
+        });
+      }
+    }
+
     if (executedItems.length > 0) {
       const totalAmount = executedItems.reduce((sum, item) => sum + item.amount, 0);
 
-      // Broadcast per-student notification so ONLY the specific student(s) receive their Lunas notification
+      // Broadcast per-student notification so ONLY the specific student(s) receive their payment notification
       const itemsByStudent = new Map<string, typeof executedItems>();
       for (const item of executedItems) {
         const sid = item.studentId ? String(item.studentId).trim() : "";
@@ -15019,9 +15218,10 @@ async function startServer() {
         const hasSpp = studentItems.some(it => it.type === "spp");
         const hasMisc = studentItems.some(it => it.type === "misc");
         const hasSav = studentItems.some(it => it.type === "savings_deposit");
+        const hasPartialInstallment = studentItems.some(it => it.isInstallment && it.isFullyPaid === false);
         const typeLabels: string[] = [];
         if (hasSpp) typeLabels.push("SPP");
-        if (hasMisc) typeLabels.push("Pembayaran Lain-lain");
+        if (hasMisc) typeLabels.push(hasPartialInstallment ? "Cicilan Lain-lain" : "Pembayaran Lain-lain");
         if (hasSav) typeLabels.push("Tabungan");
         const titleLabel = typeLabels.length > 0 ? typeLabels.join(" & ") : "Tagihan";
         const itemNames = studentItems.map(it => it.name).join(", ");
@@ -15029,8 +15229,10 @@ async function startServer() {
         const notification: RealtimeNotification = {
           id: `notif-cart-bulk-${Date.now()}-${sid}`,
           studentId: sid,
-          title: `Pembayaran ${titleLabel} Lunas ✅`,
-          message: `Pembayaran (${itemNames}) a.n. ${st?.name || "Siswa"} total Rp ${stTotal.toLocaleString("id-ID")} telah LUNAS diverifikasi.`,
+          title: hasPartialInstallment
+            ? `Pembayaran ${titleLabel} Diterima ✅`
+            : `Pembayaran ${titleLabel} Lunas ✅`,
+          message: `Pembayaran (${itemNames}) a.n. ${st?.name || "Siswa"} total Rp ${stTotal.toLocaleString("id-ID")} telah diverifikasi.`,
           type: "payment",
           category: "pembayaran",
           createdAt: nowIso
@@ -15057,13 +15259,20 @@ async function startServer() {
         if (!r.success) console.error("Error persisting cart students to MySQL:", r.error);
       }
 
-      const responsePayload = { success: true, executedItems, totalAmount, orderId: batchOrderId, affectedStudents };
+      const responsePayload = {
+        success: true,
+        executedItems,
+        totalAmount,
+        orderId: batchOrderId,
+        affectedStudents,
+        updatedMiscBills: paidMiscBills
+      };
       setCachedBulkPayment("cart-bulk", clientRequestId, responsePayload);
       return res.json(responsePayload);
     }
 
     // Idempotent guard: if this is a retry right after bills were already marked paid within the last 2 minutes
-    if (normalizedSavings.length === 0) {
+    if (normalizedSavings.length === 0 && normalizedMiscInstallments.length === 0) {
       const recentlyPaidSpp = normalizedSppIds
         .map((id: string) => sppBills.find(b => b.id === id))
         .filter((b): b is SppBill => !!b && b.status === "paid" && !!b.paidAt && (Date.now() - new Date(b.paidAt).getTime()) < 120000);
@@ -17684,12 +17893,53 @@ async function startServer() {
           });
           matchedMisc.forEach(b => {
             if (b.status !== "paid") {
-              b.status = "paid";
-              b.paidAt = resolvedPaidAt;
-              b.paymentMethod = actualPaymentType;
-              b.orderId = targetOrderId;
-              if (targetTransactionId) b.transactionId = targetTransactionId;
-              countSettled++;
+              const pendingInstAmt = Number((b as any).pendingCartInstallmentAmount || 0);
+              const pendingInstNote = (b as any).pendingCartInstallmentNote;
+              const currentPaid = Math.max(0, Number(b.paidAmount || 0));
+              const totalBillAmt = Math.max(0, Number(b.amount || 0));
+              const remainingAmt = Math.max(0, totalBillAmt - currentPaid);
+
+              if (b.allowInstallment || (pendingInstAmt > 0 && pendingInstAmt < remainingAmt) || currentPaid > 0) {
+                if (!Array.isArray(b.installments)) b.installments = [];
+                const alreadyRecorded = b.installments.some(inst =>
+                  (inst.orderId && (inst.orderId === targetOrderId || inst.orderId === cleanOrderId)) ||
+                  (targetTransactionId && inst.transactionId === targetTransactionId)
+                );
+                if (!alreadyRecorded) {
+                  const appliedAmt = pendingInstAmt > 0 ? Math.min(remainingAmt, Math.round(pendingInstAmt)) : remainingAmt;
+                  b.installments.push({
+                    id: `inst-mt-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+                    amount: appliedAmt,
+                    paidAt: resolvedPaidAt,
+                    paymentMethod: actualPaymentType,
+                    orderId: targetOrderId,
+                    transactionId: targetTransactionId,
+                    note: pendingInstNote || "Cicilan (Keranjang Online)"
+                  });
+                  const totalPaidNow = Math.min(totalBillAmt, currentPaid + appliedAmt);
+                  const isNowFullyPaid = totalPaidNow >= totalBillAmt;
+                  b.paidAmount = totalPaidNow;
+                  b.status = isNowFullyPaid ? "paid" : "unpaid";
+                  b.paidAt = resolvedPaidAt;
+                  b.paymentMethod = actualPaymentType;
+                  b.orderId = isNowFullyPaid ? targetOrderId : undefined;
+                  if (isNowFullyPaid && targetTransactionId) b.transactionId = targetTransactionId;
+                  else if (!isNowFullyPaid) b.transactionId = undefined;
+                  delete (b as any).pendingCartInstallmentAmount;
+                  delete (b as any).pendingCartInstallmentNote;
+                  countSettled++;
+                }
+              } else {
+                b.status = "paid";
+                b.paidAmount = totalBillAmt;
+                b.paidAt = resolvedPaidAt;
+                b.paymentMethod = actualPaymentType;
+                b.orderId = targetOrderId;
+                if (targetTransactionId) b.transactionId = targetTransactionId;
+                delete (b as any).pendingCartInstallmentAmount;
+                delete (b as any).pendingCartInstallmentNote;
+                countSettled++;
+              }
             }
           });
           matchedSavings.forEach(t => {
@@ -17721,7 +17971,7 @@ async function startServer() {
               id: `notif-cart-auto-${Date.now()}`,
               studentId: targetStudentId || "",
               title: "Pembayaran Keranjang Terverifikasi (Auto-Sync)",
-              message: `Pembayaran keranjang multi-tagihan (${countSettled} item) ${student?.name || ""} via ${paymentType} telah LUNAS terverifikasi.`,
+              message: `Pembayaran keranjang multi-tagihan (${countSettled} item) ${student?.name || ""} via ${paymentType} telah diverifikasi.`,
               type: "payment",
               createdAt: new Date().toISOString()
             };
@@ -17729,7 +17979,14 @@ async function startServer() {
           }
         } else if (isExpired) {
           matchedSpp.forEach(b => { if (b.status === "pending") b.status = "unpaid"; });
-          matchedMisc.forEach(b => { if (b.status === "pending") b.status = "unpaid"; });
+          matchedMisc.forEach(b => {
+            if (b.status === "pending") {
+              b.status = "unpaid";
+              b.orderId = undefined;
+              delete (b as any).pendingCartInstallmentAmount;
+              delete (b as any).pendingCartInstallmentNote;
+            }
+          });
           matchedSavings.forEach(t => { if (t.status === "pending") t.status = "failed"; });
           actionTaken = true;
           if (matchedSpp.length > 0) persistEntities("sppBills", matchedSpp).catch(err => console.error("Error persisting expired cart SPP to MySQL:", err));

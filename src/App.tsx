@@ -1131,6 +1131,7 @@ export default function App() {
               ? {
                   ...m,
                   status: 'paid',
+                  paidAmount: Number(m.amount || 0),
                   paidAt: nowIso,
                   paymentMethod: detail.paymentMethod || 'Manual Teller (Sekolah)',
                   orderId: detail.orderId || m.orderId
@@ -1138,6 +1139,84 @@ export default function App() {
               : m
           )
         );
+      }
+
+      if (Array.isArray(detail.miscInstallments) && detail.miscInstallments.length > 0) {
+        const instByBillId = new Map<string, any>();
+        const savingsDeductionByStudent = new Map<string, number>();
+        const withdrawalTxs: SavingsTransaction[] = [];
+
+        detail.miscInstallments.forEach((inst: any, idx: number) => {
+          const amt = Math.round(Number(inst?.amount || 0));
+          if (inst?.billId && amt > 0) {
+            instByBillId.set(inst.billId, { ...inst, amount: amt });
+            if (inst.paymentSource === 'savings' && inst.studentId) {
+              savingsDeductionByStudent.set(
+                inst.studentId,
+                (savingsDeductionByStudent.get(inst.studentId) || 0) + amt
+              );
+              withdrawalTxs.push({
+                id: detail.orderId ? `${detail.orderId}-inst-sav-${idx}` : `sav-inst-${Date.now()}-${idx}`,
+                studentId: inst.studentId,
+                type: 'withdrawal',
+                amount: amt,
+                status: 'success',
+                createdAt: nowIso,
+                paymentMethod: 'Potong Tabungan (Kolektif)',
+                notes: inst.note ? `Cicilan ${inst.billTitle || 'Lain-lain'} (${inst.note})` : `Cicilan ${inst.billTitle || 'Lain-lain'}`
+              });
+            }
+          }
+        });
+
+        if (instByBillId.size > 0) {
+          setMiscBillsList(prev =>
+            prev.map(m => {
+              const entry = instByBillId.get(m.id);
+              if (!entry) return m;
+              const prevPaid = Math.max(0, Number(m.paidAmount || 0));
+              const totalAmt = Math.max(0, Number(m.amount || 0));
+              const nextPaid = Math.min(totalAmt, prevPaid + entry.amount);
+              const isNowPaid = nextPaid >= totalAmt;
+              const method = entry.paymentSource === 'savings'
+                ? 'Potong Tabungan (Kolektif)'
+                : (detail.paymentMethod || 'Manual Teller (Kolektif)');
+              const prevInsts = Array.isArray(m.installments) ? m.installments : [];
+              return {
+                ...m,
+                paidAmount: nextPaid,
+                status: isNowPaid ? 'paid' : 'unpaid',
+                paidAt: nowIso,
+                paymentMethod: method,
+                orderId: isNowPaid ? (detail.orderId || m.orderId) : undefined,
+                installments: [
+                  ...prevInsts,
+                  {
+                    id: `inst-opt-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+                    amount: entry.amount,
+                    paidAt: nowIso,
+                    paymentMethod: method,
+                    orderId: detail.orderId,
+                    note: entry.note
+                  }
+                ]
+              };
+            })
+          );
+        }
+
+        if (savingsDeductionByStudent.size > 0) {
+          setStudentsList(prev =>
+            prev.map(s =>
+              savingsDeductionByStudent.has(s.id)
+                ? { ...s, savingsBalance: Math.max(0, (s.savingsBalance || 0) - (savingsDeductionByStudent.get(s.id) || 0)) }
+                : s
+            )
+          );
+        }
+        if (withdrawalTxs.length > 0) {
+          setStudentTransactions(prev => [...withdrawalTxs, ...prev]);
+        }
       }
 
       if (Array.isArray(detail.savingsDeposits) && detail.savingsDeposits.length > 0) {

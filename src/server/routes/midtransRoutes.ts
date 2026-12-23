@@ -4208,12 +4208,26 @@ export function createMidtransRouter(deps: MidtransRouterDeps): Router {
       billIds = [], 
       sppBillIds = [], 
       miscBillIds = [], 
+      miscInstallments = [],
       savingsDeposits = [], 
       studentId: reqStudentId 
     } = req.body;
 
     const rawBillIds: any[] = Array.isArray(billIds) ? billIds : [];
     const rawSppIds: any[] = Array.isArray(sppBillIds) ? sppBillIds : [];
+    const rawMiscInstallments: Array<{ billId: string; amount: number; note?: string }> = Array.isArray(miscInstallments)
+      ? miscInstallments
+          .map((item: any) => ({
+            billId: String(item?.billId || "").trim(),
+            amount: Math.round(Number(item?.amount || 0)),
+            note: item?.note ? String(item.note).trim() : undefined
+          }))
+          .filter((item) => Boolean(item.billId) && Number.isFinite(item.amount) && item.amount > 0)
+      : [];
+    const installmentAmountByBillId = new Map<string, { amount: number; note?: string }>();
+    rawMiscInstallments.forEach((item) => {
+      installmentAmountByBillId.set(item.billId, { amount: item.amount, note: item.note });
+    });
     const rawMiscIds: any[] = Array.isArray(miscBillIds) ? miscBillIds : [];
     const rawSavings: any[] = Array.isArray(savingsDeposits) ? savingsDeposits : [];
 
@@ -4223,10 +4237,14 @@ export function createMidtransRouter(deps: MidtransRouterDeps): Router {
       (rawSppIds.includes(b.id) || (rawBillIds.includes(b.id) && !b.id.startsWith("misc-") && !b.id.startsWith("sav-")))
     );
 
-    // Filter unpaid Misc bills
+    // Filter unpaid Misc bills (including miscInstallments)
     const selectedMisc = miscBills.filter(m =>
       m.status !== "paid" &&
-      (rawMiscIds.includes(m.id) || (rawBillIds.includes(m.id) && (m.id.startsWith("misc-") || miscBills.some(x => x.id === m.id))))
+      (
+        installmentAmountByBillId.has(m.id) ||
+        rawMiscIds.includes(m.id) ||
+        (rawBillIds.includes(m.id) && (m.id.startsWith("misc-") || miscBills.some(x => x.id === m.id)))
+      )
     );
 
     // Extract Savings deposits from savingsDeposits AND from billIds strings (e.g. savings-deposit-timestamp-amount)
@@ -4282,9 +4300,16 @@ export function createMidtransRouter(deps: MidtransRouterDeps): Router {
     });
     selectedMisc.forEach(m => {
       const remaining = Math.max(0, Math.round(Number(m.amount || 0) - Number(m.paidAmount || 0)));
-      const price = remaining > 0 ? remaining : Math.max(0, Math.round(Number(m.amount || 0)));
+      const customInst = installmentAmountByBillId.get(m.id);
+      const baseRemaining = remaining > 0 ? remaining : Math.max(0, Math.round(Number(m.amount || 0)));
+      const price = customInst && m.allowInstallment
+        ? Math.min(baseRemaining, Math.max(1, customInst.amount))
+        : baseRemaining;
       if (price > 0) {
-        const label = Number(m.paidAmount || 0) > 0 ? `Sisa ${m.title}` : m.title;
+        const isPartial = price < baseRemaining;
+        const label = isPartial
+          ? `Cicilan ${m.title}`
+          : (Number(m.paidAmount || 0) > 0 ? `Sisa ${m.title}` : m.title);
         itemDetails.push({ id: m.id.slice(0, 45), price, quantity: 1, name: label.slice(0, 45) });
       }
     });
@@ -4309,7 +4334,19 @@ export function createMidtransRouter(deps: MidtransRouterDeps): Router {
     }
 
     selectedSpp.forEach(b => { b.orderId = orderId; b.status = "pending"; });
-    selectedMisc.forEach(m => { m.orderId = orderId; m.status = "pending"; });
+    selectedMisc.forEach(m => {
+      m.orderId = orderId;
+      m.status = "pending";
+      const customInst = installmentAmountByBillId.get(m.id);
+      if (customInst && m.allowInstallment) {
+        const remaining = Math.max(0, Math.round(Number(m.amount || 0) - Number(m.paidAmount || 0)));
+        (m as any).pendingCartInstallmentAmount = Math.min(remaining > 0 ? remaining : Math.round(Number(m.amount || 0)), customInst.amount);
+        if (customInst.note) (m as any).pendingCartInstallmentNote = customInst.note;
+      } else {
+        delete (m as any).pendingCartInstallmentAmount;
+        delete (m as any).pendingCartInstallmentNote;
+      }
+    });
     const createdCartSavings: SavingsTransaction[] = [];
     selectedSavings.forEach(s => {
       const trans: SavingsTransaction = {

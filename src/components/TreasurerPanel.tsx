@@ -4,9 +4,9 @@ import {
   BookOpen, Plus, Trash2, Edit3, TrendingUp, TrendingDown, RefreshCw, 
   LogOut, DollarSign, Calendar, Tag, FileText, Search, Printer, 
   Download, Building2, CheckCircle2, AlertTriangle, ArrowUpRight, 
-  ArrowDownRight, Wallet, UserCheck, Percent, HelpCircle, Eye, Key,
+  ArrowDownRight, Wallet, UserCheck, Percent, HelpCircle, Eye, EyeOff, Key,
   LayoutGrid, Home, Smartphone, Apple, FileSpreadsheet, Database, X, Store,
-  Calculator, Delete
+  Calculator, Delete, Lock, Unlock, ShieldCheck
 } from 'lucide-react';
 import { 
   BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, 
@@ -1066,6 +1066,113 @@ export default function TreasurerPanel({
   const [pwdError, setPwdError] = useState<string | null>(null);
   const [pwdSuccess, setPwdSuccess] = useState<string | null>(null);
   const [isChangingPwd, setIsChangingPwd] = useState(false);
+
+  // Database Settings Lock states (memory-only unlock state so reload always re-locks)
+  const [isDbSettingsUnlocked, setIsDbSettingsUnlocked] = useState(false);
+  const [isDbLockUsingDefault, setIsDbLockUsingDefault] = useState(false);
+  const [dbLockPasswordInput, setDbLockPasswordInput] = useState('');
+  const [showDbLockPasswordInput, setShowDbLockPasswordInput] = useState(false);
+  const [dbLockError, setDbLockError] = useState<string | null>(null);
+  const [isVerifyingDbLock, setIsVerifyingDbLock] = useState(false);
+
+  // Change Database Lock Password modal states
+  const [showChangeDbLockModal, setShowChangeDbLockModal] = useState(false);
+  const [dbLockCurrentPwd, setDbLockCurrentPwd] = useState('');
+  const [dbLockNewPwd, setDbLockNewPwd] = useState('');
+  const [dbLockConfirmPwd, setDbLockConfirmPwd] = useState('');
+  const [showChangeDbLockPwds, setShowChangeDbLockPwds] = useState(false);
+  const [dbLockChangeError, setDbLockChangeError] = useState<string | null>(null);
+  const [dbLockChangeSuccess, setDbLockChangeSuccess] = useState<string | null>(null);
+  const [isSavingDbLockPwd, setIsSavingDbLockPwd] = useState(false);
+
+  const handleUnlockDbSettings = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setDbLockError(null);
+    const trimmed = dbLockPasswordInput.trim();
+    if (!trimmed) {
+      setDbLockError('Masukkan password kunci pengaturan database terlebih dahulu.');
+      return;
+    }
+    setIsVerifyingDbLock(true);
+    try {
+      const res = await fetch('/api/treasurer/db-lock/verify', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ password: trimmed })
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setDbLockError(data.error || 'Password kunci database salah.');
+      } else {
+        setIsDbSettingsUnlocked(true);
+        setIsDbLockUsingDefault(Boolean(data.isDefault));
+        setDbLockPasswordInput('');
+        setShowDbLockPasswordInput(false);
+        setDbLockError(null);
+      }
+    } catch {
+      setDbLockError('Gagal menghubungi server untuk verifikasi kunci database.');
+    } finally {
+      setIsVerifyingDbLock(false);
+    }
+  };
+
+  const handleLockDbSettings = () => {
+    setIsDbSettingsUnlocked(false);
+    setDbLockPasswordInput('');
+    setDbLockError(null);
+    setShowDbLockPasswordInput(false);
+    setShowChangeDbLockModal(false);
+  };
+
+  const handleChangeDbLockPassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setDbLockChangeError(null);
+    setDbLockChangeSuccess(null);
+
+    if (!dbLockCurrentPwd.trim()) {
+      setDbLockChangeError('Password kunci saat ini wajib diisi.');
+      return;
+    }
+    if (dbLockNewPwd.trim().length < 4) {
+      setDbLockChangeError('Password kunci baru minimal 4 karakter.');
+      return;
+    }
+    if (dbLockNewPwd.trim() !== dbLockConfirmPwd.trim()) {
+      setDbLockChangeError('Konfirmasi password kunci baru tidak cocok.');
+      return;
+    }
+
+    setIsSavingDbLockPwd(true);
+    try {
+      const res = await fetch('/api/treasurer/db-lock/change-password', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          currentPassword: dbLockCurrentPwd.trim(),
+          newPassword: dbLockNewPwd.trim()
+        })
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setDbLockChangeError(data.error || 'Gagal memperbarui password kunci database.');
+      } else {
+        setDbLockChangeSuccess(data.message || 'Password kunci pengaturan database berhasil diperbarui.');
+        setIsDbLockUsingDefault(false);
+        setDbLockCurrentPwd('');
+        setDbLockNewPwd('');
+        setDbLockConfirmPwd('');
+        setTimeout(() => {
+          setShowChangeDbLockModal(false);
+          setDbLockChangeSuccess(null);
+        }, 1200);
+      }
+    } catch {
+      setDbLockChangeError('Terjadi kesalahan jaringan saat menyimpan password kunci database.');
+    } finally {
+      setIsSavingDbLockPwd(false);
+    }
+  };
 
   const handleChangePassword = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -2490,6 +2597,11 @@ export default function TreasurerPanel({
               >
                 <Database size={13} className="text-emerald-400" />
                 <span>MySQL / phpMyAdmin</span>
+                {isDbSettingsUnlocked ? (
+                  <Unlock size={11} className="text-emerald-300" />
+                ) : (
+                  <Lock size={11} className="text-amber-400" />
+                )}
               </button>
               <button
                 type="button"
@@ -2646,6 +2758,11 @@ export default function TreasurerPanel({
             >
               <Database size={13} className="text-emerald-500" />
               <span>Database MySQL</span>
+              {isDbSettingsUnlocked ? (
+                <Unlock size={11} className="text-emerald-400" />
+              ) : (
+                <Lock size={11} className="text-amber-500" />
+              )}
             </button>
           </div>
         </div>
@@ -4082,7 +4199,119 @@ export default function TreasurerPanel({
           )}
 
           {activeTab === 'database_mysql' && (
-            <TreasurerMysqlSettings schoolIdentity={schoolIdentity} />
+            !isDbSettingsUnlocked ? (
+              <div className="max-w-md mx-auto w-full my-6">
+                <div className="bg-white border border-slate-200 rounded-2xl shadow-lg overflow-hidden">
+                  <div className="bg-slate-900 px-6 py-5 text-white flex items-center gap-3.5">
+                    <div className="w-11 h-11 rounded-xl bg-amber-500/15 border border-amber-400/30 flex items-center justify-center text-amber-400 shrink-0">
+                      <Lock size={22} />
+                    </div>
+                    <div>
+                      <h2 className="text-base font-extrabold tracking-tight">Pengaturan Database Terkunci</h2>
+                      <p className="text-xs text-slate-300 mt-0.5">
+                        Akses konfigurasi MySQL &amp; phpMyAdmin dilindungi password
+                      </p>
+                    </div>
+                  </div>
+
+                  <form onSubmit={handleUnlockDbSettings} className="p-6 flex flex-col gap-4">
+                    <p className="text-xs text-slate-600 leading-relaxed">
+                      Masukkan password kunci pengaturan database untuk membuka pengaturan koneksi, sinkronisasi, dan ekspor database.
+                    </p>
+
+                    {dbLockError && (
+                      <div className="flex items-start gap-2 p-3 bg-rose-50 border border-rose-200 text-rose-700 rounded-xl text-xs font-semibold">
+                        <AlertTriangle size={15} className="shrink-0 mt-0.5" />
+                        <span>{dbLockError}</span>
+                      </div>
+                    )}
+
+                    <div>
+                      <label htmlFor="treasurer-db-lock-input" className="block text-[11px] font-bold text-slate-500 uppercase tracking-wider mb-1.5">
+                        Password Kunci Database
+                      </label>
+                      <div className="relative">
+                        <input
+                          id="treasurer-db-lock-input"
+                          type={showDbLockPasswordInput ? 'text' : 'password'}
+                          value={dbLockPasswordInput}
+                          onChange={(e) => {
+                            setDbLockPasswordInput(e.target.value);
+                            if (dbLockError) setDbLockError(null);
+                          }}
+                          autoComplete="off"
+                          autoFocus
+                          placeholder="Masukkan password kunci database..."
+                          className="w-full pl-3.5 pr-10 py-2.5 text-sm font-semibold text-slate-800 bg-slate-50 border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-emerald-500 focus:border-emerald-500 transition-all"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setShowDbLockPasswordInput(prev => !prev)}
+                          className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1.5 text-slate-400 hover:text-slate-700 cursor-pointer"
+                          title={showDbLockPasswordInput ? 'Sembunyikan password' : 'Tampilkan password'}
+                        >
+                          {showDbLockPasswordInput ? <EyeOff size={16} /> : <Eye size={16} />}
+                        </button>
+                      </div>
+                    </div>
+
+                    <button
+                      type="submit"
+                      disabled={isVerifyingDbLock}
+                      className="w-full py-2.5 px-4 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white font-bold text-sm rounded-xl shadow-sm flex items-center justify-center gap-2 cursor-pointer transition-all"
+                    >
+                      <Unlock size={16} />
+                      <span>{isVerifyingDbLock ? 'Memverifikasi...' : 'Buka Kunci Database'}</span>
+                    </button>
+                  </form>
+                </div>
+              </div>
+            ) : (
+              <div className="flex flex-col gap-4">
+                <div className="bg-emerald-50 border border-emerald-200 rounded-2xl px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div className="flex items-center gap-2.5">
+                    <div className="w-8 h-8 rounded-lg bg-emerald-600 text-white flex items-center justify-center shrink-0">
+                      <ShieldCheck size={16} />
+                    </div>
+                    <div>
+                      <p className="text-xs font-extrabold text-emerald-950">Pengaturan Database Terbuka</p>
+                      <p className="text-[11px] text-emerald-700">
+                        {isDbLockUsingDefault
+                          ? 'Masih menggunakan password default. Disarankan mengubah password kunci demi keamanan.'
+                          : 'Kunci akan otomatis aktif kembali saat halaman dimuat ulang atau keluar.'}
+                      </p>
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setDbLockChangeError(null);
+                        setDbLockChangeSuccess(null);
+                        setDbLockCurrentPwd('');
+                        setDbLockNewPwd('');
+                        setDbLockConfirmPwd('');
+                        setShowChangeDbLockPwds(false);
+                        setShowChangeDbLockModal(true);
+                      }}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-white hover:bg-emerald-100/70 text-emerald-800 border border-emerald-300 font-bold text-xs rounded-xl cursor-pointer transition-all"
+                    >
+                      <Key size={13} />
+                      <span>Ubah Password Kunci</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleLockDbSettings}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-slate-900 hover:bg-slate-800 text-white font-bold text-xs rounded-xl cursor-pointer transition-all"
+                    >
+                      <Lock size={13} />
+                      <span>Kunci Kembali</span>
+                    </button>
+                  </div>
+                </div>
+                <TreasurerMysqlSettings schoolIdentity={schoolIdentity} />
+              </div>
+            )
           )}
 
         </main>
@@ -4803,6 +5032,121 @@ export default function TreasurerPanel({
                     className="flex-1 py-1.5 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white rounded-xl font-bold cursor-pointer transition-all text-center"
                   >
                     {isChangingPwd ? 'Menyimpan...' : 'Simpan Sandi'}
+                  </button>
+                </div>
+              </form>
+            </motion.div>
+          </div>
+        )}
+      </AnimatePresence>
+
+      {/* Change Database Lock Password Modal */}
+      <AnimatePresence>
+        {showChangeDbLockModal && (
+          <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/65 backdrop-blur-xs print:hidden">
+            <motion.div
+              initial={{ scale: 0.95, opacity: 0 }}
+              animate={{ scale: 1, opacity: 1 }}
+              exit={{ scale: 0.95, opacity: 0 }}
+              className="bg-white border text-left border-slate-200 w-full max-w-sm rounded-2xl overflow-hidden shadow-2xl"
+            >
+              <div className="p-4 bg-slate-950 border-b border-slate-800 text-white flex items-center justify-between">
+                <div className="flex items-center gap-2">
+                  <div className="p-1.5 rounded-lg bg-amber-950 border border-amber-800 text-amber-400">
+                    <Lock size={14} />
+                  </div>
+                  <div>
+                    <h3 className="font-extrabold text-xs tracking-tight">Ubah Password Kunci Database</h3>
+                    <p className="text-[9px] text-slate-400 font-bold uppercase tracking-wider">Keamanan Pengaturan Database</p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowChangeDbLockModal(false)}
+                  className="p-1.5 hover:bg-slate-800 rounded-lg text-slate-400 hover:text-white cursor-pointer transition-all text-xs"
+                >
+                  &times;
+                </button>
+              </div>
+
+              <form onSubmit={handleChangeDbLockPassword} className="p-5 flex flex-col gap-3.5 text-xs font-semibold">
+                {dbLockChangeError && (
+                  <div className="p-3 bg-rose-50 border border-rose-200 text-rose-800 rounded-xl text-[11px] font-bold">
+                    {dbLockChangeError}
+                  </div>
+                )}
+
+                {dbLockChangeSuccess && (
+                  <div className="p-3 bg-emerald-50 border border-emerald-200 text-emerald-800 rounded-xl text-[11px] font-bold">
+                    {dbLockChangeSuccess}
+                  </div>
+                )}
+
+                <div>
+                  <label className="block text-[9px] font-bold text-slate-400 uppercase mb-1">PASSWORD KUNCI SAAT INI</label>
+                  <input
+                    type={showChangeDbLockPwds ? 'text' : 'password'}
+                    required
+                    autoComplete="off"
+                    placeholder="Masukkan password kunci saat ini"
+                    value={dbLockCurrentPwd}
+                    onChange={(e) => setDbLockCurrentPwd(e.target.value)}
+                    className="w-full p-2.5 border border-slate-200 rounded-xl text-slate-800 bg-slate-50/50"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-[9px] font-bold text-slate-400 uppercase mb-1">PASSWORD KUNCI BARU</label>
+                  <input
+                    type={showChangeDbLockPwds ? 'text' : 'password'}
+                    required
+                    minLength={4}
+                    maxLength={64}
+                    autoComplete="off"
+                    placeholder="Minimal 4 karakter"
+                    value={dbLockNewPwd}
+                    onChange={(e) => setDbLockNewPwd(e.target.value)}
+                    className="w-full p-2.5 border border-slate-200 rounded-xl text-slate-800"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-[9px] font-bold text-slate-400 uppercase mb-1">KONFIRMASI PASSWORD BARU</label>
+                  <input
+                    type={showChangeDbLockPwds ? 'text' : 'password'}
+                    required
+                    autoComplete="off"
+                    placeholder="Ulangi password kunci baru"
+                    value={dbLockConfirmPwd}
+                    onChange={(e) => setDbLockConfirmPwd(e.target.value)}
+                    className="w-full p-2.5 border border-slate-200 rounded-xl text-slate-800"
+                  />
+                </div>
+
+                <label className="flex items-center gap-2 text-[11px] text-slate-600 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={showChangeDbLockPwds}
+                    onChange={(e) => setShowChangeDbLockPwds(e.target.checked)}
+                    className="rounded border-slate-300"
+                  />
+                  <span>Tampilkan password</span>
+                </label>
+
+                <div className="flex gap-2.5 pt-2 border-t border-slate-100">
+                  <button
+                    type="button"
+                    onClick={() => setShowChangeDbLockModal(false)}
+                    className="flex-1 py-2 border border-slate-200 hover:bg-slate-50 text-slate-700 rounded-xl font-bold cursor-pointer transition-all text-center"
+                  >
+                    Batal
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={isSavingDbLockPwd}
+                    className="flex-1 py-2 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white rounded-xl font-bold cursor-pointer transition-all text-center"
+                  >
+                    {isSavingDbLockPwd ? 'Menyimpan...' : 'Simpan Password'}
                   </button>
                 </div>
               </form>

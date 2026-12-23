@@ -4,6 +4,7 @@ dotenv.config();
 import express from "express";
 import path from "path";
 import fs from "fs";
+import crypto from "crypto";
 import multer from "multer";
 import compression from "compression";
 
@@ -452,6 +453,7 @@ let whatsappConfig = {
 // Treasurer/Bendahara Credentials Config
 let treasurerConfig: {
   password: string;
+  dbLockPasswordHash?: string;
   categories?: Array<{ name: string; type: 'incoming' | 'outgoing' | 'both' }>;
   id?: string;
 } = {
@@ -6877,6 +6879,123 @@ async function startServer() {
     broadcastNotification(notification);
 
     res.json({ success: true, message: "Kata sandi Bendahara sukses disimpan." });
+  });
+
+  // Database Settings Lock (Pengaturan Database Bendahara) - Default password: "1234"
+  const DEFAULT_TREASURER_DB_LOCK_PASSWORD = process.env.TREASURER_DB_LOCK_DEFAULT_PASSWORD || "1234";
+  const dbLockFailedAttempts = new Map<string, { count: number; resetAt: number }>();
+
+  const hashDbLockPassword = (plainPassword: string): string => {
+    const salt = crypto.randomBytes(16).toString("hex");
+    const derived = crypto.scryptSync(plainPassword, salt, 64).toString("hex");
+    return `${salt}:${derived}`;
+  };
+
+  const verifyDbLockPassword = (candidate: string): boolean => {
+    const storedHash = treasurerConfig.dbLockPasswordHash;
+    if (storedHash && storedHash.includes(":")) {
+      const [salt, expectedHex] = storedHash.split(":");
+      if (!salt || !expectedHex) return false;
+      try {
+        const candidateDerived = crypto.scryptSync(candidate, salt, 64);
+        const expectedBuf = Buffer.from(expectedHex, "hex");
+        if (candidateDerived.length !== expectedBuf.length) return false;
+        return crypto.timingSafeEqual(candidateDerived, expectedBuf);
+      } catch {
+        return false;
+      }
+    }
+    const candidateDigest = crypto.createHash("sha256").update(candidate).digest();
+    const defaultDigest = crypto.createHash("sha256").update(DEFAULT_TREASURER_DB_LOCK_PASSWORD).digest();
+    return crypto.timingSafeEqual(candidateDigest, defaultDigest);
+  };
+
+  app.post("/api/treasurer/db-lock/verify", async (req, res) => {
+    const clientIp = String(req.ip || req.socket?.remoteAddress || "unknown");
+    const now = Date.now();
+    const attempt = dbLockFailedAttempts.get(clientIp);
+    if (attempt && attempt.resetAt > now && attempt.count >= 10) {
+      return res.status(429).json({
+        error: "Terlalu banyak percobaan gagal. Silakan tunggu beberapa menit lalu coba lagi."
+      });
+    }
+
+    const rawPassword = req.body?.password;
+    if (typeof rawPassword !== "string" || !rawPassword.trim()) {
+      return res.status(400).json({ error: "Password kunci database wajib diisi." });
+    }
+
+    try {
+      const mysqlCfg = await getConfigFromMysql("treasurerConfig");
+      if (mysqlCfg && typeof mysqlCfg === "object") Object.assign(treasurerConfig, mysqlCfg);
+    } catch (_) {}
+
+    if (verifyDbLockPassword(rawPassword.trim())) {
+      dbLockFailedAttempts.delete(clientIp);
+      return res.json({
+        success: true,
+        isDefault: !treasurerConfig.dbLockPasswordHash,
+        message: "Pengaturan database berhasil dibuka."
+      });
+    }
+
+    const nextCount = attempt && attempt.resetAt > now ? attempt.count + 1 : 1;
+    dbLockFailedAttempts.set(clientIp, {
+      count: nextCount,
+      resetAt: attempt && attempt.resetAt > now ? attempt.resetAt : now + 5 * 60 * 1000
+    });
+    return res.status(401).json({ error: "Password kunci database salah. Silakan coba lagi." });
+  });
+
+  app.post("/api/treasurer/db-lock/change-password", async (req, res) => {
+    const clientIp = String(req.ip || req.socket?.remoteAddress || "unknown");
+    const now = Date.now();
+    const attempt = dbLockFailedAttempts.get(clientIp);
+    if (attempt && attempt.resetAt > now && attempt.count >= 10) {
+      return res.status(429).json({
+        error: "Terlalu banyak percobaan gagal. Silakan tunggu beberapa menit lalu coba lagi."
+      });
+    }
+
+    const rawCurrent = req.body?.currentPassword;
+    const rawNew = req.body?.newPassword;
+
+    if (typeof rawCurrent !== "string" || !rawCurrent.trim()) {
+      return res.status(400).json({ error: "Password kunci saat ini wajib diisi." });
+    }
+    if (typeof rawNew !== "string" || rawNew.trim().length < 4 || rawNew.trim().length > 64) {
+      return res.status(400).json({ error: "Password kunci baru minimal 4 karakter dan maksimal 64 karakter." });
+    }
+
+    try {
+      const mysqlCfg = await getConfigFromMysql("treasurerConfig");
+      if (mysqlCfg && typeof mysqlCfg === "object") Object.assign(treasurerConfig, mysqlCfg);
+    } catch (_) {}
+
+    if (!verifyDbLockPassword(rawCurrent.trim())) {
+      const nextCount = attempt && attempt.resetAt > now ? attempt.count + 1 : 1;
+      dbLockFailedAttempts.set(clientIp, {
+        count: nextCount,
+        resetAt: attempt && attempt.resetAt > now ? attempt.resetAt : now + 5 * 60 * 1000
+      });
+      return res.status(401).json({ error: "Password kunci saat ini tidak sesuai." });
+    }
+
+    dbLockFailedAttempts.delete(clientIp);
+    treasurerConfig.dbLockPasswordHash = hashDbLockPassword(rawNew.trim());
+    await saveConfigToMysql("treasurerConfig", treasurerConfig).catch(() => {});
+    saveState();
+
+    const notification: RealtimeNotification = {
+      id: `notif-dblock-treasurer-${Date.now()}`,
+      title: "Kunci Pengaturan Database Diperbarui 🔒",
+      message: "Password kunci pengaturan database di portal Bendahara telah diperbarui.",
+      type: "warning",
+      createdAt: new Date().toISOString()
+    };
+    broadcastNotification(notification);
+
+    return res.json({ success: true, message: "Password kunci pengaturan database berhasil diperbarui." });
   });
 
   app.post("/api/admin/treasurer/reset-password", async (req, res) => {

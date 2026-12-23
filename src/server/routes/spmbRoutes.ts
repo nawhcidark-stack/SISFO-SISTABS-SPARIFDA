@@ -3335,7 +3335,7 @@ export function createSpmbRouter(deps: SpmbRouterDeps): Router {
       const { 
         nisn, fullName, gender, sessionId, parentPhone, phone, whatsapp, noHp, 
         parentName, originSchool, schoolOrigin, schoolOriginType, registrationType, email,
-        address, dusun, rt, rw, village, district, city, postalCode 
+        address, dusun, rt, rw, village, district, city, postalCode, paymentMode 
       } = req.body;
       
       const rawNisn = String(nisn || "").replace(/\D/g, "");
@@ -3553,6 +3553,54 @@ export function createSpmbRouter(deps: SpmbRouterDeps): Router {
           candidate.documentsFolderName = initFldName;
           candidate.googleDriveLink = initFolder;
         } catch (_) {}
+      }
+
+      const isCashSchoolMode = String(paymentMode || "").trim().toLowerCase() === "cash_school";
+
+      if (isCashSchoolMode) {
+        candidate.tokenPaymentMethod = "Tunai (Pembayaran di Sekolah)";
+        candidate.tokenPaymentType = "cash_school";
+        candidate.tokenPaymentStatus = "pending";
+        candidate.isCashAtSchool = true;
+        candidate.cashSelectedAt = new Date().toISOString();
+        candidate.tokenSnapExpired = false;
+
+        // Tenggang waktu pembayaran tunai di sekolah: 3 hari (72 jam)
+        const threeDaysLater = new Date(Date.now() + 3 * 24 * 60 * 60 * 1000);
+        const y = threeDaysLater.getFullYear();
+        const mo = String(threeDaysLater.getMonth() + 1).padStart(2, '0');
+        const da = String(threeDaysLater.getDate()).padStart(2, '0');
+        const ho = String(threeDaysLater.getHours()).padStart(2, '0');
+        const mi = String(threeDaysLater.getMinutes()).padStart(2, '0');
+        const se = String(threeDaysLater.getSeconds()).padStart(2, '0');
+        const expiryStr = `${y}-${mo}-${da} ${ho}:${mi}:${se}`;
+
+        candidate.tokenExpiryTime = expiryStr;
+        candidate.cashPaymentDeadline = expiryStr;
+        candidate.updatedAt = new Date().toISOString();
+
+        try {
+          await directSaveEntityToMysql("spmb_candidates", candidate);
+        } catch (err: any) {
+          console.warn("[MySQL SPMB Cash Candidate Save Warning]:", err?.message || err);
+        }
+        saveState();
+
+        return res.json({
+          success: true,
+          isCashAtSchool: true,
+          orderId,
+          candidate,
+          tokenFee,
+          expiryTime: expiryStr,
+          message: `Pendaftaran awal dengan pembayaran Tunai di Sekolah berhasil! Batas waktu pembayaran token 3 hari (s.d. ${expiryStr} WIB).`
+        });
+      }
+
+      // Reset cash flag if user explicitly chose Midtrans online
+      candidate.isCashAtSchool = false;
+      if (candidate.tokenPaymentType === "cash_school") {
+        candidate.tokenPaymentType = undefined;
       }
 
       try {

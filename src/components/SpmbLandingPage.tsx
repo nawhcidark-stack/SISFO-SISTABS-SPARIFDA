@@ -163,6 +163,7 @@ export default function SpmbLandingPage({
   });
   const [regError, setRegError] = useState<string | null>(null);
   const [isProcessingTokenPay, setIsProcessingTokenPay] = useState<boolean>(false);
+  const [tokenSubmitMode, setTokenSubmitMode] = useState<'midtrans' | 'cash_school' | null>(null);
 
   // Candidate Portal / Check Status State (Step 2-5)
   const [searchNisn, setSearchNisn] = useState<string>('');
@@ -1096,9 +1097,8 @@ export default function SpmbLandingPage({
     }
   };
 
-  // 1. Step 1: Submit Initial Form and Trigger Token Midtrans Payment (Rp 50.000)
-  const handleRegisterTokenPay = async (e: React.FormEvent) => {
-    e.preventDefault();
+  // 1. Step 1: Submit Initial Form and Trigger Token Payment (Midtrans Online OR Tunai di Sekolah)
+  const submitInitialRegistration = async (paymentMode: 'midtrans' | 'cash_school') => {
     setRegError(null);
 
     // Validasi apakah sistem pendaftaran SPMB sedang dibuka
@@ -1147,6 +1147,7 @@ export default function SpmbLandingPage({
     }
 
     setIsProcessingTokenPay(true);
+    setTokenSubmitMode(paymentMode);
 
     try {
       const formattedFullName = regForm.fullName.trim().toUpperCase();
@@ -1176,6 +1177,7 @@ export default function SpmbLandingPage({
         district: toProperCase(regForm.district || ''),
         city: toProperCase(regForm.city || 'Pasuruan'),
         postalCode: (regForm.postalCode || '67156').trim(),
+        paymentMode,
         origin: window.location.origin
       };
 
@@ -1197,7 +1199,7 @@ export default function SpmbLandingPage({
         setActiveCandidate(resData.candidate);
         setFullForm(initializeFullFormData(resData.candidate));
         setSearchNisn(resData.candidate.nisn);
-        
+
         QRCode.toDataURL(`SPMB-${resData.candidate.nisn}-${resData.candidate.fullName}`, {
           margin: 1,
           width: 140,
@@ -1206,6 +1208,29 @@ export default function SpmbLandingPage({
 
         setActiveTab('portal');
         setPortalTab('form');
+        return;
+      }
+
+      // Direct Cash at School registration (Tenggang waktu 3 hari)
+      if (paymentMode === 'cash_school' || resData.isCashAtSchool) {
+        const savedCandidate = resData.candidate;
+        setActiveCandidate(savedCandidate);
+        setSearchNisn(savedCandidate.nisn);
+        try {
+          localStorage.setItem('spmb_saved_nisn', savedCandidate.nisn);
+        } catch (_) {}
+        setIsPayModalOpen(false);
+        setSnapToken(null);
+        setSnapOrderId(null);
+        setExpiredNotice(null);
+        setPortalError(null);
+        setActiveTab('portal');
+        setPortalTab('status');
+
+        // Langsung tampilkan modal Bukti / Tagihan Pembayaran Tunai untuk dicetak & dibawa ke sekolah
+        setReceiptModalCandidate(savedCandidate);
+        setReceiptModalType('token');
+        setIsReceiptModalOpen(true);
         return;
       }
 
@@ -1226,10 +1251,21 @@ export default function SpmbLandingPage({
       }, 400);
     } catch (err: any) {
       console.error('Error starting registration payment:', err);
-      setRegError(err.message || 'Terjadi kesalahan sistem saat menghubungi payment gateway Midtrans.');
+      setRegError(
+        err.message ||
+          (paymentMode === 'cash_school'
+            ? 'Terjadi kesalahan saat memproses pendaftaran pembayaran tunai di sekolah.'
+            : 'Terjadi kesalahan sistem saat menghubungi payment gateway Midtrans.')
+      );
     } finally {
       setIsProcessingTokenPay(false);
+      setTokenSubmitMode(null);
     }
+  };
+
+  const handleRegisterTokenPay = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await submitInitialRegistration('midtrans');
   };
 
   // 2. Step 2: Handle Midtrans Payment Success (Token or Re-Registration) with automatic retry for gateway propagation delay
@@ -2971,17 +3007,17 @@ export default function SpmbLandingPage({
               </div>
 
               {/* Token Fee Summary Box */}
-              <div className="p-4 rounded-2xl bg-emerald-50 border border-emerald-200 flex items-center justify-between">
+              <div className="p-4 rounded-2xl bg-emerald-50 border border-emerald-200 flex items-center justify-between gap-3">
                 <div>
-                  <p className="text-xs font-bold text-emerald-900 m-0">Biaya Token Pendaftaran Online:</p>
-                  <p className="text-[11px] text-slate-600 m-0">Pembayaran aman via QRIS, Transfer Bank, atau E-Wallet (Midtrans)</p>
+                  <p className="text-xs font-bold text-emerald-900 m-0">Biaya Token Pendaftaran SPMB:</p>
+                  <p className="text-[11px] text-slate-600 m-0">Dapat dibayar online via QRIS / Transfer Bank / E-Wallet (Midtrans) atau Tunai langsung di Loket Sekolah</p>
                 </div>
-                <span className="text-xl font-black text-emerald-700">
+                <span className="text-xl font-black text-emerald-700 shrink-0">
                   Rp {(config?.registrationTokenFee || 50000).toLocaleString('id-ID')}
                 </span>
               </div>
 
-              {/* Submit Button */}
+              {/* Submit Buttons: 2 Pilihan Pembayaran Token (Midtrans Online & Tunai di Sekolah) */}
               {(() => {
                 const currentSession = config?.sessions?.find(s => s.id === regForm.sessionId);
                 const isSessionInactive = !config?.isOpen || (currentSession && currentSession.isActive === false);
@@ -3013,7 +3049,7 @@ export default function SpmbLandingPage({
                         <span>Perhatian Penting Batas Waktu Pembayaran:</span>
                       </div>
                       <p className="text-[11px] text-slate-700 leading-relaxed m-0">
-                        Harap segera selesaikan pembayaran token pendaftaran via Midtrans online setelah formulir dikirim. <strong>Jika tidak langsung dibayarkan sesuai jangka waktu yang ditentukan maka data akan dihapus dan Calon Murid wajib mengisi ulang formulir.</strong>
+                        Pilih metode pembayaran token di bawah ini: <strong>Midtrans Online</strong> (QRIS/VA/E-Wallet) atau <strong>Bayar Tunai di Sekolah</strong> (tenggang waktu 3 hari). <strong>Jika tidak dibayarkan sesuai jangka waktu yang ditentukan maka data akan dihapus dan Calon Murid wajib mengisi ulang formulir.</strong>
                       </p>
                       <div className="p-2.5 bg-white/90 border border-amber-200 rounded-xl flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                         <p className="text-[11px] text-emerald-900 font-bold m-0">
@@ -3031,23 +3067,44 @@ export default function SpmbLandingPage({
                       </div>
                     </div>
 
-                    <button
-                      type="submit"
-                      disabled={isProcessingTokenPay}
-                      className="w-full py-3.5 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white font-black text-sm rounded-2xl shadow-md shadow-emerald-600/20 flex items-center justify-center gap-2 transition-all cursor-pointer"
-                    >
-                      {isProcessingTokenPay ? (
-                        <>
-                          <RefreshCw size={16} className="animate-spin" />
-                          <span>Memproses pendaftaran calon murid...</span>
-                        </>
-                      ) : (
-                        <>
-                          <CreditCard size={16} />
-                          <span>Bayar Token Rp {(config?.registrationTokenFee || 50000).toLocaleString('id-ID')} via Midtrans</span>
-                        </>
-                      )}
-                    </button>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <button
+                        type="submit"
+                        disabled={isProcessingTokenPay}
+                        className="w-full py-3.5 px-4 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white font-black text-xs sm:text-sm rounded-2xl shadow-md shadow-emerald-600/20 flex items-center justify-center gap-2 transition-all cursor-pointer"
+                      >
+                        {isProcessingTokenPay && tokenSubmitMode === 'midtrans' ? (
+                          <>
+                            <RefreshCw size={16} className="animate-spin shrink-0" />
+                            <span>Menghubungkan Midtrans...</span>
+                          </>
+                        ) : (
+                          <>
+                            <CreditCard size={16} className="shrink-0" />
+                            <span>Bayar Token Rp {(config?.registrationTokenFee || 50000).toLocaleString('id-ID')} via Midtrans</span>
+                          </>
+                        )}
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => submitInitialRegistration('cash_school')}
+                        disabled={isProcessingTokenPay}
+                        className="w-full py-3.5 px-4 bg-gradient-to-r from-amber-600 to-amber-700 hover:from-amber-700 hover:to-amber-800 disabled:opacity-50 text-white font-black text-xs sm:text-sm rounded-2xl shadow-md shadow-amber-600/20 flex items-center justify-center gap-2 transition-all cursor-pointer"
+                      >
+                        {isProcessingTokenPay && tokenSubmitMode === 'cash_school' ? (
+                          <>
+                            <RefreshCw size={16} className="animate-spin shrink-0" />
+                            <span>Memproses Tunai di Sekolah...</span>
+                          </>
+                        ) : (
+                          <>
+                            <Building size={16} className="shrink-0" />
+                            <span>Bayar Token Tunai di Sekolah</span>
+                          </>
+                        )}
+                      </button>
+                    </div>
                   </div>
                 );
               })()}

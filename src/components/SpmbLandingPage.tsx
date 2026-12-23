@@ -3071,17 +3071,22 @@ export default function SpmbLandingPage({
                       <button
                         type="submit"
                         disabled={isProcessingTokenPay}
-                        className="w-full py-3.5 px-4 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white font-black text-xs sm:text-sm rounded-2xl shadow-md shadow-emerald-600/20 flex items-center justify-center gap-2 transition-all cursor-pointer"
+                        className="w-full py-3.5 px-4 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white rounded-2xl shadow-md shadow-emerald-600/20 flex flex-col items-center justify-center gap-1 transition-all cursor-pointer text-center"
                       >
                         {isProcessingTokenPay && tokenSubmitMode === 'midtrans' ? (
-                          <>
+                          <div className="flex items-center justify-center gap-2 font-black text-xs sm:text-sm">
                             <RefreshCw size={16} className="animate-spin shrink-0" />
                             <span>Menghubungkan Midtrans...</span>
-                          </>
+                          </div>
                         ) : (
                           <>
-                            <CreditCard size={16} className="shrink-0" />
-                            <span>Bayar Token Rp {(config?.registrationTokenFee || 50000).toLocaleString('id-ID')} via Midtrans</span>
+                            <div className="flex items-center justify-center gap-2 font-black text-xs sm:text-sm">
+                              <CreditCard size={16} className="shrink-0" />
+                              <span>Bayar Token Rp {(config?.registrationTokenFee || 50000).toLocaleString('id-ID')} via Midtrans</span>
+                            </div>
+                            <span className="text-[10.5px] font-medium text-emerald-100 leading-tight">
+                              Pembayaran via QRIS, GoPay, VA
+                            </span>
                           </>
                         )}
                       </button>
@@ -3090,17 +3095,22 @@ export default function SpmbLandingPage({
                         type="button"
                         onClick={() => submitInitialRegistration('cash_school')}
                         disabled={isProcessingTokenPay}
-                        className="w-full py-3.5 px-4 bg-gradient-to-r from-amber-600 to-amber-700 hover:from-amber-700 hover:to-amber-800 disabled:opacity-50 text-white font-black text-xs sm:text-sm rounded-2xl shadow-md shadow-amber-600/20 flex items-center justify-center gap-2 transition-all cursor-pointer"
+                        className="w-full py-3.5 px-4 bg-gradient-to-r from-amber-600 to-amber-700 hover:from-amber-700 hover:to-amber-800 disabled:opacity-50 text-white rounded-2xl shadow-md shadow-amber-600/20 flex flex-col items-center justify-center gap-1 transition-all cursor-pointer text-center"
                       >
                         {isProcessingTokenPay && tokenSubmitMode === 'cash_school' ? (
-                          <>
+                          <div className="flex items-center justify-center gap-2 font-black text-xs sm:text-sm">
                             <RefreshCw size={16} className="animate-spin shrink-0" />
                             <span>Memproses Tunai di Sekolah...</span>
-                          </>
+                          </div>
                         ) : (
                           <>
-                            <Building size={16} className="shrink-0" />
-                            <span>Bayar Token Tunai di Sekolah</span>
+                            <div className="flex items-center justify-center gap-2 font-black text-xs sm:text-sm">
+                              <Building size={16} className="shrink-0" />
+                              <span>Bayar Token Tunai di Sekolah</span>
+                            </div>
+                            <span className="text-[10.5px] font-medium text-amber-100 leading-tight">
+                              Pembayaran pada Teller Sekolah
+                            </span>
                           </>
                         )}
                       </button>
